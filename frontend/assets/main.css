@@ -307,6 +307,9 @@ th.num {
 .timeline .what {
   overflow-wrap: anywhere;
 }
+.timeline .what code {
+  margin-left: 6px;
+}
 
 .alert {
   padding: 9px 14px;
