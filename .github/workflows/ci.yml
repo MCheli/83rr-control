@@ -63,7 +63,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           load: true
-      - name: Smoke test (read-only root fs, no cluster: healthz 200, sources degrade, page served)
+      - name: Smoke test (read-only root fs, no cluster - healthz 200, sources degrade, page served)
         env:
           IMAGE: ghcr.io/mcheli/83rr-control:ci-${{ github.sha }}
         run: |
