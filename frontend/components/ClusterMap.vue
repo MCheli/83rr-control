@@ -98,12 +98,15 @@ function podKey(p: any): string {
 
 // ?pod=<namespace>/<name> opens that pod's details, so a view can be linked.
 const wantedPod = ref<string | null>(null)
+const router = useRouter()
+const route = useRoute()
+// Through the router (not history.replaceState) so Vue Router's history state stays intact.
 watch(selectedUid, () => {
-  const url = new URL(window.location.href)
   const p = selected.value
-  if (p) url.searchParams.set('pod', podKey(p))
-  else url.searchParams.delete('pod')
-  history.replaceState(null, '', url.toString())
+  const query = { ...route.query }
+  if (p) query.pod = podKey(p)
+  else delete query.pod
+  router.replace({ query })
 })
 watch(data, () => {
   if (!wantedPod.value) return
@@ -320,6 +323,10 @@ const tipStyle = computed(() => {
 function healthWord(p: any): string {
   return { ok: 'Healthy', warn: 'Not ready', bad: 'Failing', done: 'Completed' }[p.health as string] ?? p.health
 }
+// Actions apply to the pod's Argo CD application (shared confirm dialog + toasts from the layout).
+const actionApp = computed(() => (selected.value?.app_source === 'argocd' ? selected.value.app : (selected.value?.argocd ? selected.value.app : null)))
+const actions = useActions(actionApp)
+
 function grafana(p: any): string {
   return data.value?.grafana_url ?? 'https://dashboard.ops.markcheli.com'
 }
@@ -350,7 +357,7 @@ function grafana(p: any): string {
           </span>
         </div>
         <div class="map-updated dim">
-          <span class="live-dot" :class="{ off: fetchError }" />
+          <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
           {{ fetchError ? 'offline' : lastUpdated ? `live · updated ${ago(new Date(lastUpdated).toISOString(), now)}` : 'loading…' }}
         </div>
       </div>
@@ -513,13 +520,547 @@ function grafana(p: any): string {
           <div class="mono dim small img">{{ c.image }}</div>
         </div>
 
+        <div v-if="actions.available.value.length || actions.can('resume_autosync')" class="d-actions">
+          <button v-if="actions.can('sync')" class="btn" @click="actions.request('sync')">Sync</button>
+          <button v-if="actions.can('restart')" class="btn" @click="actions.request('restart')">Restart</button>
+          <button v-if="actions.can('rollback')" class="btn" @click="actions.request('rollback')">Roll back</button>
+          <button v-if="!actions.autosync.value && actions.can('resume_autosync')" class="btn btn-primary" @click="actions.request('resume_autosync')">Resume auto-sync</button>
+        </div>
+        <div v-if="actionApp && !actions.autosync.value" class="d-note">Pinned to an earlier revision: auto-sync paused.</div>
+
         <div class="d-links">
+          <NuxtLink v-if="actionApp" :to="`/apps/${actionApp}`">App details →</NuxtLink>
           <a v-if="selected.argocd_url" :href="selected.argocd_url" target="_blank" rel="noopener">Open in Argo CD ↗</a>
           <a :href="grafana(selected)" target="_blank" rel="noopener">Grafana dashboards ↗</a>
         </div>
-        <div class="dim small" style="margin-top: 10px">Read-only view. Nothing here changes the cluster.</div>
+        <div v-if="!actions.signedIn.value" class="dim small" style="margin-top: 10px">Read-only view. Sign in to sync, restart or roll back this app.</div>
       </aside>
     </Transition>
     <div v-if="selected && narrow" class="scrim" @click="selectedUid = null" />
   </div>
 </template>
+
+<style scoped>
+/* ------------------------------------------------------------ cluster map
+   The map stage is always dark (the heat colours are built to glow on it); its palette is the
+   console's dark theme so it reads the same in either theme. */
+
+.map-tab,
+.details {
+  --m-bg: #0e1015;
+  --m-panel: #12141a;
+  --m-panel-2: #181b23;
+  --m-border: #232733;
+  --m-text: #e8eaf0;
+  --m-dim: #7d8494;
+}
+.small {
+  font-size: 12px;
+}
+.mono {
+  font-family: var(--font-mono);
+}
+.d-close {
+  border: 1px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.map-stage {
+  position: relative;
+  background:
+    radial-gradient(1200px 500px at 20% -10%, rgb(139 92 246 / 8%), transparent 60%),
+    radial-gradient(900px 500px at 100% 110%, rgb(6 182 212 / 6%), transparent 60%),
+    var(--m-bg);
+  color: var(--m-text);
+  border: 1px solid var(--m-border);
+  border-radius: 12px;
+  padding: 16px 18px 18px;
+  box-shadow: var(--glow);
+  color-scheme: dark;
+}
+.map-stage .dim {
+  color: var(--m-dim);
+}
+.map-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px 16px;
+  flex-wrap: wrap;
+}
+.map-title strong {
+  font-size: 16px;
+  margin-right: 8px;
+}
+.map-title .dim {
+  font-size: 13px;
+}
+.map-updated {
+  font-size: 12.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.metric-bar {
+  display: flex;
+  gap: 6px;
+  margin: 12px 0 10px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.metric-bar::-webkit-scrollbar {
+  display: none;
+}
+.metric-bar button {
+  flex: none;
+  background: var(--m-panel);
+  color: var(--m-dim);
+  border: 1px solid var(--m-border);
+  border-radius: 999px;
+  padding: 5px 14px;
+  transition: all 0.15s ease;
+  font-size: 13px;
+}
+.metric-bar button:hover {
+  background: var(--m-panel-2);
+  color: var(--m-text);
+}
+.metric-bar button.on {
+  background: rgb(139 92 246 / 18%);
+  border-color: #8b5cf6;
+  color: var(--m-text);
+  font-weight: 650;
+}
+
+.legend-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  font-size: 12.5px;
+  margin-bottom: 6px;
+}
+.legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+.legend .sw,
+.ranked .sw {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  flex: none;
+}
+.legend .sw + .sw,
+.legend .sw {
+  margin-left: 6px;
+}
+.legend .sw:first-child {
+  margin-left: 0;
+}
+.sw.nodata {
+  background: #23272e;
+  outline: 1px dashed #4a515c;
+  outline-offset: -1px;
+}
+.sw.hatched {
+  background: repeating-linear-gradient(45deg, #ffd3b0 0 3px, #5a4a40 3px 5px);
+}
+.ramp-wrap {
+  width: 220px;
+}
+.ramp {
+  height: 10px;
+  border-radius: 5px;
+}
+.ticks {
+  display: flex;
+  justify-content: space-between;
+  color: var(--m-dim);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  margin-top: 2px;
+}
+.legend-what {
+  flex: 1 1 260px;
+}
+
+.map-banner {
+  margin: 8px 0 0;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  background: rgb(250 178 25 / 12%);
+  color: #fac35a;
+}
+.map-banner.bad {
+  background: rgb(208 59 59 / 15%);
+  color: #f08a8a;
+}
+
+.map-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 260px;
+  gap: 16px;
+  margin-top: 8px;
+}
+.honeycomb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 22px;
+  min-height: 200px;
+}
+.cluster {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 100%;
+}
+.cluster svg {
+  max-width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.cluster figcaption {
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.3;
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  max-width: 180px;
+}
+.cluster .ns {
+  font-weight: 600;
+  color: var(--m-text);
+  overflow-wrap: anywhere;
+}
+.cluster .warnmark {
+  color: #fab219;
+}
+.tile {
+  cursor: pointer;
+}
+.tile .hex {
+  stroke: rgb(255 255 255 / 7%);
+  stroke-width: 1;
+  transition:
+    fill 0.9s ease,
+    stroke 0.2s ease;
+}
+.tile .hex.nodata {
+  stroke: #4a515c;
+  stroke-dasharray: 3 2;
+}
+.tile.done .hex {
+  opacity: 0.55;
+}
+.tile:hover .hex {
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+.tile.sel .hex {
+  stroke: #fff;
+  stroke-width: 2.5;
+}
+.tile .alarm {
+  fill: #d03b3b;
+  stroke: #0d1015;
+  stroke-width: 1.5;
+  animation: alarm 1.6s ease-in-out infinite;
+}
+@keyframes alarm {
+  50% { opacity: 0.35; }
+}
+
+.ranked {
+  background: var(--m-panel);
+  border: 1px solid var(--m-border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  align-self: start;
+}
+.ranked-title {
+  font-weight: 600;
+  font-size: 13px;
+  margin-bottom: 6px;
+}
+.ranked ol {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.ranked li {
+  display: grid;
+  grid-template-columns: 12px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 4px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.ranked li:hover,
+.ranked li.sel {
+  background: var(--m-panel-2);
+}
+.ranked .rn {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ranked .rv {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.ranked .explain {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--m-border);
+  line-height: 1.45;
+}
+.ranked .explain strong {
+  color: var(--m-text);
+  font-weight: 600;
+}
+
+.tip {
+  position: absolute;
+  z-index: 5;
+  width: 250px;
+  pointer-events: none;
+  background: rgb(20 25 34 / 96%);
+  border: 1px solid #333c4a;
+  border-radius: 10px;
+  padding: 9px 11px;
+  font-size: 12.5px;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 45%);
+  backdrop-filter: blur(6px);
+}
+.tip-name {
+  font-weight: 650;
+}
+.tip-pod {
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tip-main {
+  margin: 6px 0;
+  font-size: 13.5px;
+}
+.tip-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 10px;
+  margin-top: 4px;
+}
+.tip-grid > span:nth-child(odd) {
+  color: var(--m-dim);
+}
+.dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  vertical-align: 1px;
+}
+.dot.big {
+  width: 11px;
+  height: 11px;
+}
+
+.details {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 46;
+  width: min(420px, 100vw);
+  overflow-y: auto;
+  background: var(--m-panel);
+  color: var(--m-text);
+  border-left: 1px solid var(--m-border);
+  box-shadow: -20px 0 50px rgb(0 0 0 / 40%);
+  padding: 16px 18px 24px;
+  color-scheme: dark;
+}
+.details .dim {
+  color: var(--m-dim);
+}
+.d-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.d-app {
+  font-size: 19px;
+  font-weight: 700;
+}
+.d-pod {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.d-close {
+  background: var(--m-panel-2);
+  color: var(--m-text);
+  border-color: var(--m-border);
+  height: 32px;
+  width: 32px;
+  padding: 0;
+  flex: none;
+}
+.d-status {
+  margin: 12px 0;
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.d-stats {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+.d-stats > div {
+  background: var(--m-panel-2);
+  border: 1px solid var(--m-border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.d-stats .k {
+  color: var(--m-dim);
+  font-size: 12px;
+}
+.d-stats .v {
+  font-size: 17px;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+.d-note {
+  margin-top: 8px;
+  font-size: 12.5px;
+  color: #fac35a;
+}
+.d-list {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 6px 10px;
+  margin: 14px 0;
+  font-size: 13px;
+}
+.d-list dt {
+  color: var(--m-dim);
+}
+.d-list dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.d-sub {
+  font-weight: 600;
+  margin: 6px 0;
+}
+.d-container {
+  padding: 6px 0;
+  border-top: 1px solid var(--m-border);
+  font-size: 13px;
+}
+.d-container .img {
+  overflow-wrap: anywhere;
+  margin-top: 2px;
+}
+.d-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.d-links {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+}
+.d-links a {
+  border: 1px solid rgb(139 92 246 / 35%);
+  background: rgb(139 92 246 / 12%);
+  color: #c4b5fd;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 13px;
+}
+.d-links a:hover {
+  background: rgb(139 92 246 / 22%);
+  text-decoration: none;
+}
+.slide-enter-active,
+.slide-leave-active {
+  transition:
+    transform 0.25s ease,
+    opacity 0.25s ease;
+}
+.slide-enter-from,
+.slide-leave-to {
+  transform: translateX(30px);
+  opacity: 0;
+}
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  background: rgb(0 0 0 / 45%);
+}
+
+@media (max-width: 900px) {
+  .map-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .map-stage {
+    padding: 12px;
+    border-radius: 12px;
+  }
+  .honeycomb {
+    gap: 8px 14px;
+    justify-content: center;
+  }
+  .ramp-wrap {
+    width: 180px;
+  }
+  .details {
+    top: auto;
+    left: 0;
+    width: 100vw;
+    max-height: 82vh;
+    border-left: 0;
+    border-top: 1px solid var(--m-border);
+    border-radius: 16px 16px 0 0;
+  }
+  .slide-enter-from,
+  .slide-leave-to {
+    transform: translateY(40px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tile .hex,
+  .slide-enter-active,
+  .slide-leave-active {
+    transition: none;
+  }
+  .tile .alarm {
+    animation: none;
+  }
+}
+</style>

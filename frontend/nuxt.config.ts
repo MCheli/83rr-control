@@ -1,28 +1,40 @@
+import tailwindcss from '@tailwindcss/vite'
+
 // Statically generated single-page app; FastAPI serves .output/public and the /api routes.
+// `npm run dev` proxies /api and /auth to CONTROL_API_TARGET (default: a local backend on :8000;
+// point it at the live page with CONTROL_API_TARGET=http://192.168.1.179:30220).
+const apiTarget = (process.env.CONTROL_API_TARGET || 'http://127.0.0.1:8000').replace(/\/$/, '')
+
 export default defineNuxtConfig({
   ssr: false,
   devtools: { enabled: false },
   telemetry: false,
   compatibilityDate: '2025-07-15',
-  css: ['~/assets/main.css'],
+  css: ['uplot/dist/uPlot.min.css', '~/assets/main.css'],
+  vite: { plugins: [tailwindcss()] },
   app: {
+    pageTransition: { name: 'page', mode: 'out-in' },
     head: {
       title: '83rr control',
-      htmlAttrs: { lang: 'en' },
+      htmlAttrs: { lang: 'en', 'data-theme': 'dark' },
       meta: [
-        { name: 'viewport', content: 'width=device-width, initial-scale=1' },
-        { name: 'color-scheme', content: 'light dark' },
+        { name: 'viewport', content: 'width=device-width, initial-scale=1, viewport-fit=cover' },
+        { name: 'color-scheme', content: 'dark light' },
+        { name: 'theme-color', content: '#0a0b0f' },
         { name: 'robots', content: 'noindex' },
       ],
       link: [
         {
           rel: 'icon',
-          href: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%232563eb'/><path d='M4 11V5h2l2 3 2-3h2v6' stroke='white' fill='none' stroke-width='1.6'/></svg>",
+          href: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%238b5cf6'/><stop offset='1' stop-color='%2306b6d4'/></linearGradient></defs><rect width='16' height='16' rx='4' fill='url(%23g)'/><path d='M4 11V5h2l2 3 2-3h2v6' stroke='white' fill='none' stroke-width='1.6'/></svg>",
         },
       ],
     },
   },
   nitro: {
-    devProxy: { '/api': { target: 'http://127.0.0.1:8000/api', changeOrigin: true } },
+    devProxy: {
+      '/api': { target: `${apiTarget}/api`, changeOrigin: true },
+      '/auth': { target: `${apiTarget}/auth`, changeOrigin: true },
+    },
   },
 })
