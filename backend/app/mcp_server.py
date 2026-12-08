@@ -7,7 +7,7 @@ it to the action service (ActionsClient), which alone has write rights and keeps
 its own allowlist, admission policies and audit log.
 
 Sign-in is the shared mcp_oauth module (app/vendor/mcp_oauth, MCheli/mcp-oauth
-v0.1.0): Google, the same allowlist as the page (CONTROL_ALLOWED_EMAILS), tokens
+v0.1.1): Google, the same allowlist as the page (CONTROL_ALLOWED_EMAILS), tokens
 in SQLite on the history volume. The page's own /auth/callback hands MCP
 sign-ins to it first (auth.py). One agent key (CONTROL_MCP_AGENT_KEY_SHA256, the
 key itself is in 1Password) lets scripts call /mcp as CONTROL_MCP_AGENT_EMAIL.

@@ -24,7 +24,7 @@ jobs:
           cache-dependency-path: backend/requirements*.txt
       - run: pip install -r backend/requirements-dev.txt
       - name: Vendored mcp_oauth is the released copy
-        run: python backend/app/vendor/mcp_oauth/check_vendored.py --version 0.1.0
+        run: python backend/app/vendor/mcp_oauth/check_vendored.py --version 0.1.1
       - name: Lint
         working-directory: backend
         run: ruff check .
