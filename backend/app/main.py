@@ -1,7 +1,9 @@
-"""83rr control: read-only status page for the R630 homelab (k3s + Argo CD).
+"""83rr control: status page for the R630 homelab (k3s + Argo CD).
 
-The API never writes anything: every source is read with get/list or a plain
-HTTP GET, cached ~20 s, and reported as unavailable when it fails.
+The read API never writes anything: every source is read with get/list or a
+plain HTTP GET, cached ~20 s, and reported as unavailable when it fails.
+Actions (UI and the MCP connector, mcp_server.py) are signed and forwarded to
+the action service, the only component with write rights.
 """
 
 import logging
@@ -14,18 +16,19 @@ from .auth import register as register_auth
 from .config import settings
 from .dashboard import Dashboard
 from .data import DataBoard
+from .mcp_server import mount as mount_mcp
 from .routes_data import data_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 
-def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None) -> FastAPI:
+def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None,
+               mcp: bool = True) -> FastAPI:
     app = FastAPI(title="83rr control", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.dashboard = dashboard or Dashboard(settings)
     # v2 data endpoints (cp2-data); the history collector runs only in the real app.
-    app.include_router(
-        data_router(data or DataBoard(app.state.dashboard, start_collector=dashboard is None))
-    )
+    app.state.data = data or DataBoard(app.state.dashboard, start_collector=dashboard is None)
+    app.include_router(data_router(app.state.data))
 
     def board() -> Dashboard:
         return app.state.dashboard
@@ -68,6 +71,11 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
 
     # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
     register_auth(app)
+
+    # The MCP connector (control.markcheli.com/mcp); off until sign-in is configured.
+    if mcp:
+        mount_mcp(app, app.state.dashboard, app.state.data, app.state.auth_settings,
+                  app.state.actions_client)
 
     @app.get("/api/{rest:path}", include_in_schema=False)
     def api_not_found(rest: str) -> JSONResponse:

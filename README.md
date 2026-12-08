@@ -233,7 +233,9 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
   :8000 and lets it reach only DNS, the Kubernetes API, Prometheus, ntfy,
   Uptime Kuma (:3001), OpenSearch (:9200), the Dependency-Track API (:8080)
   and the edge on 192.168.1.179:443.
-- No ingress, DNS name or Cloudflare route: LAN only.
+- The page is LAN only. The one public route is control.markcheli.com, where
+  the edge passes only the MCP connector's paths (see "MCP connector" below);
+  every `/mcp` call needs a token from the Google sign-in or the agent key.
 - v2 sources are read-only too: OpenSearch gets only `_search` (its
   security plugin is off in this cluster, so the client code is the guard;
   `tests/test_data.py` fails on any other request), Kuma only its public
@@ -255,6 +257,49 @@ to a separate action service (`actions/`, image
 ServiceAccount, admission policies, an allowlist and an audit log. Design,
 endpoints, scope proof and tests: [actions/README.md](actions/README.md).
 
+## MCP connector (claude.ai)
+
+`https://control.markcheli.com/mcp`: the control plane as a claude.ai custom
+connector (`backend/app/mcp_server.py`, official `mcp` SDK). The public host
+(homelab-k8s `apps/edge`, `public-mcp-connectors.conf`) exposes only `/mcp`,
+the OAuth endpoints, `/consent`, `/auth/callback` and `/.well-known/oauth-*`;
+the page itself stays LAN-only on server.ops.
+
+- **Sign-in**: the shared OAuth server vendored from MCheli/mcp-oauth
+  (`backend/app/vendor/mcp_oauth`, v0.1.0; CI runs `check_vendored.py`; never
+  edit the copy, re-vendor). Google with the page's own OAuth client and
+  allowlist (`CONTROL_ALLOWED_EMAILS`). Google returns to the page's existing
+  `/auth/callback`, which hands MCP sign-ins to `handle_google_callback_if_mcp`
+  first; the page's own login falls through unchanged. Tokens are SQLite on
+  the history volume (`/var/lib/control/mcp_oauth.db`, tables `mcp_oauth_*`).
+- **Agent key**: one bearer key for scripts (1Password, vault Agents, "Control
+  MCP agent key"); the app holds only its SHA-256 and maps it to
+  `CONTROL_MCP_AGENT_EMAIL`.
+- **Read tools** (same data as the API): `control_summary`, `control_apps`,
+  `control_deploys`, `control_workloads`, `control_host`, `control_alerts`,
+  `control_links`, `control_map`, `control_uptime`, `control_certs`,
+  `control_backups`, `control_security`, `control_logs`, `control_metrics`,
+  `control_history`, `control_actions_catalog`, `control_audit`,
+  `control_audit_entry`, and `alerts_recent` (moved from homelab-mcp: same
+  name, parameters and behaviour; reads ntfy as claude-reader with
+  `CONTROL_NTFY_TOKEN`).
+- **Write tools**: `control_sync`, `control_restart`, `control_rollback`,
+  `control_resume_autosync`. Each signs its request with the caller's email
+  and goes through the action service exactly like the page's buttons, so its
+  allowlist, protected list, admission policies and audit log all apply; the
+  audit reason starts with `[MCP (<client>)]` or `[MCP agent key]`.
+
+| Variable | Default |
+|---|---|
+| `CONTROL_MCP_PUBLIC_URL` | `https://control.markcheli.com` |
+| `CONTROL_MCP_GOOGLE_REDIRECT_URI` | `<public URL>/auth/callback` (registered on the Google client) |
+| `CONTROL_MCP_DB` | `/var/lib/control/mcp_oauth.db` |
+| `CONTROL_MCP_AGENT_KEY_SHA256` | empty → no agent key |
+| `CONTROL_MCP_AGENT_EMAIL` | the first `CONTROL_ALLOWED_EMAILS` address |
+| `CONTROL_MCP_ENABLED` | `true`; `/mcp` is mounted only when Google sign-in is configured |
+| `CONTROL_TZ` | `America/New_York` (alerts_recent times) |
+| `FORWARDED_ALLOW_IPS` | uvicorn: proxies trusted for `X-Forwarded-For` (the Deployment sets the pod network) |
+
 ## Roadmap (v2)
 
 - **Actions**: deploy, sync, restart and roll back an app, behind a separate
@@ -267,7 +312,5 @@ endpoints, scope proof and tests: [actions/README.md](actions/README.md).
 - **Off-site backup detail**: snapshot count, repository size and the
   weekly restore-test result need `offsite-backup.sh` (83rr-poweredge) to
   write them as textfile metrics; the API already has the fields.
-- **Claude connector tools**: expose the same read-only summary to the
-  claude.ai homelab connector (homelab-mcp) as `control_*` tools.
 - Grafana firing alerts as a second alert source (needs a read-only Grafana
   service account token).

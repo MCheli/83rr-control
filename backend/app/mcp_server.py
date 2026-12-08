@@ -1,0 +1,358 @@
+"""The Control plane MCP connector: https://control.markcheli.com/mcp.
+
+Read tools return what the page's read-only API returns (same Dashboard and
+DataBoard, same caches). Write tools never touch the cluster themselves: like
+the page's own actions API they sign a request with the caller's email and send
+it to the action service (ActionsClient), which alone has write rights and keeps
+its own allowlist, admission policies and audit log.
+
+Sign-in is the shared mcp_oauth module (app/vendor/mcp_oauth, MCheli/mcp-oauth
+v0.1.0): Google, the same allowlist as the page (CONTROL_ALLOWED_EMAILS), tokens
+in SQLite on the history volume. The page's own /auth/callback hands MCP
+sign-ins to it first (auth.py). One agent key (CONTROL_MCP_AGENT_KEY_SHA256, the
+key itself is in 1Password) lets scripts call /mcp as CONTROL_MCP_AGENT_EMAIL.
+
+Configuration: CONTROL_MCP_PUBLIC_URL (https://control.markcheli.com),
+CONTROL_MCP_GOOGLE_REDIRECT_URI (<public>/auth/callback), CONTROL_MCP_DB
+(/var/lib/control/mcp_oauth.db), CONTROL_MCP_AGENT_KEY_SHA256,
+CONTROL_MCP_AGENT_EMAIL, CONTROL_TZ (America/New_York). /mcp is mounted only
+when Google sign-in is configured (auth.py AuthSettings.configured).
+"""
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import anyio
+import httpx
+from fastapi import FastAPI
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from sqlalchemy import create_engine
+
+from . import signing
+from .actions_api import ACTIONS, NAME, ActionsClient
+from .alerts import ALERTS_DESCRIPTION, AlertsError, NtfyReader, alerts_recent
+from .auth import AuthSettings
+from .dashboard import Dashboard
+from .data import METRICS, RANGES, BadRequest, DataBoard
+from .vendor.mcp_oauth import OAuthConfig, OAuthStore, current_email, current_token, mount_mcp
+
+log = logging.getLogger(__name__)
+
+READ = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True,
+                       open_world_hint=False)
+WRITE = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+                        open_world_hint=False)
+DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
+                              open_world_hint=False)
+
+INSTRUCTIONS = """\
+83rr control: Mark's homelab control plane (the R630, k3s + Argo CD). control_summary \
+is the place to start; the other control_* read tools give one area each (apps, deploys, \
+workloads, host, uptime, certificates, backups, security, logs, metrics, history), and \
+alerts_recent reads the alerts that reach Mark's phone (ntfy, last 72 hours). The write \
+tools (control_sync, control_restart, control_rollback, control_resume_autosync) go through \
+the control-actions service with the caller's email: only allowlisted apps, every request \
+audited (control_audit). Actions start and return at once with status "pending"; \
+control_audit_entry(audit_id) shows how they finished.\
+"""
+
+AUDITED = (
+    "Runs through the control-actions service as the signed-in user: only apps on its "
+    "allowlist (control_actions_catalog), never Argo CD, the edge, monitoring or this console; "
+    "every request, refused or not, is written to its audit log (control_audit). Returns "
+    "{audit_id, status, detail}; status is \"pending\" while the health gate runs, so check "
+    "control_audit_entry(audit_id) for the outcome."
+)
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def agent_key_verifier(key_sha256: str, email: str):
+    """api_key_verifier for the one agent key: its SHA-256 hex -> email."""
+    want = key_sha256.strip().lower()
+
+    def verify(token: str) -> str | None:
+        if not want or not email or not token:
+            return None
+        got = hashlib.sha256(token.encode()).hexdigest()
+        return email if hmac.compare_digest(got, want) else None
+
+    return verify
+
+
+def _via() -> str:
+    tok = current_token()
+    if tok is None:
+        return "MCP"
+    if tok.via == "api_key":
+        return "MCP agent key"
+    return f"MCP ({tok.client_name or tok.client_id or 'connector'})"[:80]
+
+
+def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
+                 ntfy: NtfyReader | None, tz: ZoneInfo) -> MCPServer:
+    server = MCPServer(name="83rr-control", instructions=INSTRUCTIONS)
+
+    async def read(fn, *args) -> dict:
+        try:
+            return await anyio.to_thread.run_sync(fn, *args)
+        except BadRequest as exc:
+            raise ToolError(str(exc)) from exc
+
+    def pick(listing: dict, key: str, name: str | None) -> dict:
+        if not name:
+            return listing
+        return {**listing, key: [r for r in listing.get(key) or [] if r.get("name") == name]}
+
+    # ---- read ---------------------------------------------------------------
+
+    @server.tool(annotations=READ)
+    async def control_summary() -> dict[str, Any]:
+        """Overall homelab health at a glance: Argo CD app counts by sync and health, pods
+        (not ready, restarting, total restarts), host CPU/memory and fullest disk, and alert
+        counts for the last 24 hours. Start here. Read-only."""
+        return await read(dashboard.summary)
+
+    @server.tool(annotations=READ)
+    async def control_apps(app: str | None = None) -> dict[str, Any]:
+        """Every Argo CD Application: sync and health status, revision, image(s), last sync,
+        auto-sync state and pods. app: one Application name to return only that one.
+        Read-only."""
+        return pick(await read(dashboard.apps), "apps", app)
+
+    @server.tool(annotations=READ)
+    async def control_deploys() -> dict[str, Any]:
+        """Recent deploys: Argo CD sync history across apps (revision, image, when, result),
+        newest first. Read-only."""
+        return await read(dashboard.deploys)
+
+    @server.tool(annotations=READ)
+    async def control_workloads(app: str | None = None) -> dict[str, Any]:
+        """Pods by namespace (phase, readiness, restarts, age, CPU and memory use), the k3s
+        node and recent Kubernetes events. app: a namespace to return only its pods.
+        Read-only."""
+        return pick(await read(dashboard.workloads), "namespaces", app)
+
+    @server.tool(annotations=READ)
+    async def control_host() -> dict[str, Any]:
+        """The R630 host from Prometheus: CPU, memory, load, filesystems, network and uptime,
+        plus the 15 pods using the most memory. Read-only."""
+        return await read(dashboard.host)
+
+    @server.tool(annotations=READ)
+    async def control_alerts() -> dict[str, Any]:
+        """The control page's alerts panel: the latest ntfy homelab alerts with counts. For
+        filtering by time, priority or text use alerts_recent. Read-only."""
+        return await read(dashboard.alerts)
+
+    @server.tool(annotations=READ)
+    async def control_links() -> dict[str, Any]:
+        """Links to the homelab's other consoles (Argo CD, Grafana, OpenSearch Dashboards,
+        Uptime Kuma, ntfy, Dependency-Track...). Read-only."""
+        return await read(dashboard.links)
+
+    @server.tool(annotations=READ)
+    async def control_map() -> dict[str, Any]:
+        """The cluster map: namespaces with their workloads, replica sets and pods and each
+        one's CPU/memory use, as the page's Map draws it. Large; prefer control_workloads
+        for a list. Read-only."""
+        return await read(dashboard.map)
+
+    @server.tool(annotations=READ)
+    async def control_uptime() -> dict[str, Any]:
+        """Uptime Kuma: up/down counts and every monitor's status, 24-hour and 30-day uptime
+        and recent heartbeats, down monitors first. Read-only."""
+        return await read(data.uptime)
+
+    @server.tool(annotations=READ)
+    async def control_certs() -> dict[str, Any]:
+        """TLS certificates served by the edge: host, issuer and days until expiry.
+        Read-only."""
+        return await read(data.certs)
+
+    @server.tool(annotations=READ)
+    async def control_backups() -> dict[str, Any]:
+        """Backups: the nightly NAS backup, the off-site restic backup to R2 and the AI
+        Context sync jobs, each with last success, age and whether it is overdue. Read-only."""
+        return await read(data.backups)
+
+    @server.tool(annotations=READ)
+    async def control_security() -> dict[str, Any]:
+        """Security: Dependency-Track findings (portfolio and per project, critical first),
+        fail2ban bans (24 h / 7 d, currently banned IPs) and Postgres auth failures from
+        OpenSearch. Read-only."""
+        return await read(data.security)
+
+    @server.tool(annotations=READ)
+    async def control_logs() -> dict[str, Any]:
+        """Log summary from OpenSearch: error and warning counts for the last hour and 24
+        hours, in total and per app (noisiest first), with OpenSearch Discover links.
+        Read-only."""
+        return await read(data.logs_summary)
+
+    @server.tool(annotations=READ, description=(
+        f"Time series from Prometheus. metric: one of {', '.join(METRICS)}. range: one of "
+        f"{', '.join(RANGES)} (default 1h). app: a namespace, for pod_cpu/pod_memory only "
+        "(per pod instead of the top namespaces). Points are [unix time, value]. Read-only."
+    ))
+    async def control_metrics(metric: str, range: str = "1h", app: str | None = None
+                              ) -> dict[str, Any]:
+        return await read(data.metrics_series, metric, range, app or None)
+
+    @server.tool(annotations=READ)
+    async def control_history(kind: str, days: int = 7) -> dict[str, Any]:
+        """Event history kept by the control page (90 days, longer than ntfy's 72 hours or
+        Argo CD's last 10 syncs). kind: alerts, deploys or restarts. days: 1-90 (default 7).
+        Returns per-day counts and the events. Read-only."""
+        if kind not in ("alerts", "deploys", "restarts"):
+            raise ToolError("kind must be alerts, deploys or restarts")
+        return await read(data.history, kind, days)
+
+    if ntfy is not None:
+        async def alerts_recent_tool(since: str = "24h", min_priority: int = 1, limit: int = 50,
+                                     contains: str | None = None, include_noise: bool = True
+                                     ) -> dict[str, Any]:
+            try:
+                return await alerts_recent(ntfy, tz, since, min_priority, limit, contains,
+                                           include_noise)
+            except AlertsError as exc:
+                raise ToolError(str(exc)) from exc
+
+        server.add_tool(alerts_recent_tool, name="alerts_recent",
+                        description=ALERTS_DESCRIPTION.strip(), annotations=READ)
+
+    # ---- action service -----------------------------------------------------
+
+    async def call(method: str, path: str, body: dict | None = None,
+                   params: dict | None = None) -> tuple[int, Any]:
+        email = current_email()
+        raw = json.dumps(body, sort_keys=True).encode() if body is not None else b""
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: actions.call(method, path, email, raw, params=params)
+            )
+        except (httpx.HTTPError, signing.SignatureError) as exc:
+            raise ToolError(f"action service unavailable: {type(exc).__name__}") from exc
+
+    async def act(app: str, action: str, reason: str | None, revision_id: int | None = None
+                  ) -> dict[str, Any]:
+        if not NAME.match(app or "") or action not in ACTIONS:
+            raise ToolError("unknown app or action")
+        body: dict = {"reason": f"[{_via()}] {reason or ''}".strip()[:500]}
+        if revision_id is not None:
+            body["revision_id"] = revision_id
+        status, data_ = await call("POST", f"/v1/actions/{app}/{action}", body)
+        out = data_ if isinstance(data_, dict) else {"detail": str(data_)[:300]}
+        return {**out, "http_status": status}
+
+    @server.tool(annotations=READ)
+    async def control_actions_catalog() -> dict[str, Any]:
+        """What the write tools may act on: each allowlisted app with its sync/health,
+        auto-sync state (pinned = paused by a rollback), whether an action is running, and its
+        rollback revisions (ids for control_rollback); plus the protected apps that can never
+        be acted on. Read-only."""
+        status, out = await call("GET", "/v1/catalog")
+        if status != 200:
+            raise ToolError(f"action service answered HTTP {status}: {out}")
+        return out
+
+    @server.tool(annotations=READ)
+    async def control_audit(limit: int = 50) -> dict[str, Any]:
+        """The action service's audit log, newest first: who ran which action on which app,
+        when, why, and how it ended (pending, ok, error, refused). limit 1-500 (default 50).
+        Read-only."""
+        status, out = await call("GET", "/v1/audit", params={"limit": max(1, min(limit, 500))})
+        if status != 200:
+            raise ToolError(f"action service answered HTTP {status}: {out}")
+        return out if isinstance(out, dict) else {"entries": out}
+
+    @server.tool(annotations=READ)
+    async def control_audit_entry(audit_id: int) -> dict[str, Any]:
+        """One audit log entry by id, e.g. to see how an action you started finished.
+        Read-only."""
+        status, out = await call("GET", f"/v1/audit/{int(audit_id)}")
+        if status != 200:
+            raise ToolError(f"action service answered HTTP {status}: {out}")
+        return out
+
+    # ---- write --------------------------------------------------------------
+
+    async def control_sync(app: str, reason: str | None = None) -> dict[str, Any]:
+        return await act(app, "sync", reason)
+
+    async def control_restart(app: str, reason: str | None = None) -> dict[str, Any]:
+        return await act(app, "restart", reason)
+
+    async def control_rollback(app: str, revision_id: int, reason: str | None = None
+                               ) -> dict[str, Any]:
+        return await act(app, "rollback", reason, revision_id)
+
+    async def control_resume_autosync(app: str, reason: str | None = None) -> dict[str, Any]:
+        return await act(app, "resume_autosync", reason)
+
+    server.add_tool(control_sync, annotations=WRITE, description=(
+        "Sync an Argo CD Application now (with hooks) to its target revision, then wait for "
+        "Synced + Healthy. app: the Application name; reason: why (kept in the audit log). "
+        + AUDITED))
+    server.add_tool(control_restart, annotations=WRITE, description=(
+        "Rollout-restart every Deployment and StatefulSet of an app (new pods, same image), "
+        "then wait until the rollout is done. app: the Application name; reason: why. "
+        + AUDITED))
+    server.add_tool(control_rollback, annotations=DESTRUCTIVE, description=(
+        "Roll an app back to an earlier Argo CD revision, as Argo CD's own rollback does: "
+        "auto-sync is paused first (so Image Updater won't undo it) and stays paused until "
+        "control_resume_autosync. revision_id: an id from control_actions_catalog's revisions. "
+        "reason: why. " + AUDITED))
+    server.add_tool(control_resume_autosync, annotations=WRITE, description=(
+        "Resume auto-sync on an app a rollback paused (pinned), so Argo CD and Image Updater "
+        "bring it back to the latest revision; waits for Synced. app: the Application name; "
+        "reason: why. " + AUDITED))
+
+    return server
+
+
+def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings,
+          actions: ActionsClient, *, engine=None, identity_fetcher=None,
+          ntfy: NtfyReader | None = None, agent_key_sha256: str | None = None,
+          agent_email: str | None = None):
+    """Mount /mcp and its authorization server on `app`; None when sign-in isn't configured."""
+    if not cfg.configured or _env("CONTROL_MCP_ENABLED", "true").lower() == "false":
+        log.info("MCP connector off (Google sign-in not configured)")
+        return None
+    public = _env("CONTROL_MCP_PUBLIC_URL", "https://control.markcheli.com").rstrip("/")
+    tz = ZoneInfo(_env("CONTROL_TZ", "America/New_York"))
+    if ntfy is None and dashboard.settings.ntfy_token:
+        ntfy = NtfyReader(base_url=dashboard.settings.ntfy_url, topic=dashboard.settings.ntfy_topic,
+                          token=dashboard.settings.ntfy_token)
+    key_hash = agent_key_sha256 if agent_key_sha256 is not None else _env(
+        "CONTROL_MCP_AGENT_KEY_SHA256")
+    email = (agent_email or _env("CONTROL_MCP_AGENT_EMAIL")
+             or (cfg.allowed_emails[0] if cfg.allowed_emails else "")).lower()
+    config = OAuthConfig(
+        app_name="83rr control",
+        public_base_url=public,
+        google_client_id=cfg.client_id,
+        google_client_secret=cfg.client_secret,
+        google_redirect_uri=_env("CONTROL_MCP_GOOGLE_REDIRECT_URI", f"{public}/auth/callback"),
+        state_secret=cfg.session_secret.decode(),
+        is_allowed=cfg.email_allowed,
+        api_key_verifier=agent_key_verifier(key_hash, email) if key_hash else None,
+        scope="control",
+        token_prefix="ctl",
+        identity_fetcher=identity_fetcher,
+    )
+    if engine is None:
+        db = _env("CONTROL_MCP_DB", "/var/lib/control/mcp_oauth.db")
+        engine = create_engine(f"sqlite:///{db}")
+    store = OAuthStore(engine, table_prefix="mcp_oauth_")
+    server = build_server(dashboard, data, actions, ntfy, tz)
+    return mount_mcp(app, server, config, store)

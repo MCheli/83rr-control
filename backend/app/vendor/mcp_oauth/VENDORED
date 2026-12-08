@@ -1,0 +1,7 @@
+Vendored from https://github.com/MCheli/mcp-oauth -- do not edit this copy.
+version: 0.1.0
+tag: v0.1.0
+commit: 219c0abf339ae86763c2f5154190fa2bb2b004ae
+vendored-at: 2026-12-08T11:40:00Z
+update: ~/repos/mcp-oauth/vendor.sh <this-dir's-parent>   (after checking out the new tag)
+verify: python mcp_oauth/check_vendored.py --version 0.1.0

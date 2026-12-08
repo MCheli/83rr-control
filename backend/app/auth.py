@@ -13,6 +13,9 @@ the session at all; /api/actions/* and /api/audit (actions_api.py) require it.
 Configuration (Secret control-page-auth): CONTROL_GOOGLE_CLIENT_ID,
 CONTROL_GOOGLE_CLIENT_SECRET, CONTROL_ALLOWED_EMAILS, CONTROL_SESSION_SECRET;
 CONTROL_OAUTH_REDIRECT_URI defaults to https://server.ops.markcheli.com/auth/callback.
+
+The MCP connector's sign-ins (mcp_server.py, https://control.markcheli.com)
+return to the same /auth/callback route; mcp_oauth handles those first.
 """
 
 import base64
@@ -32,6 +35,9 @@ import httpx
 import jwt
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from starlette.concurrency import run_in_threadpool
+
+from .vendor.mcp_oauth import handle_google_callback_if_mcp
 
 log = logging.getLogger(__name__)
 
@@ -251,7 +257,15 @@ def login(request: Request):
 
 
 @router.get("/auth/callback")
-def callback(request: Request, code: str = "", state: str = "", error: str = ""):
+async def callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    # The MCP connector's Google sign-ins (control.markcheli.com) come back here
+    # too; mcp_oauth finishes those and returns None for the page's own login.
+    if (resp := await handle_google_callback_if_mcp(request)) is not None:
+        return resp
+    return await run_in_threadpool(page_callback, request, code, state, error)
+
+
+def page_callback(request: Request, code: str, state: str, error: str):
     cfg: AuthSettings = request.app.state.auth_settings
     if not cfg.configured:
         return _error_page(503, "Sign-in is not configured on this server.")

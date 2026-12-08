@@ -3,3 +3,6 @@ uvicorn
 httpx
 kubernetes
 pyjwt[crypto]
+# MCP connector (app/mcp_server.py) and the vendored mcp_oauth.
+mcp>=2.3,<3
+sqlalchemy>=2
