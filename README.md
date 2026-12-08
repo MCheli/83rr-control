@@ -38,8 +38,13 @@ browser ──▶ NodePort 30220 ──▶ control-page pod (FastAPI, uvicorn, u
                                  ├─ Kubernetes API  (ServiceAccount control-page: get/list/watch only)
                                  │    applications.argoproj.io, pods, nodes, events
                                  ├─ Prometheus       http://prometheus.prometheus.svc:9090 (no auth)
-                                 └─ ntfy             http://ntfy.ntfy.svc/homelab/json?poll=1&since=72h
-                                                      (read-only user claude-reader, token from a Secret)
+                                 ├─ ntfy             http://ntfy.ntfy.svc/homelab/json?poll=1&since=72h
+                                 │                    (read-only user claude-reader, token from a Secret)
+                                 ├─ Uptime Kuma      status-page JSON + badges (public, no key)
+                                 ├─ OpenSearch       _search only (logs, backup heartbeats, fail2ban, auth)
+                                 ├─ Dependency-Track GET /api/v1/project (VIEW_PORTFOLIO key from a Secret)
+                                 ├─ edge nginx       TLS handshakes on 192.168.1.179:443 (certificate expiry)
+                                 └─ SQLite           /var/lib/control/history.db (PVC): 90-day event history
 ```
 
 - `backend/app/sources.py`: one reader per source; raises on failure.
@@ -66,6 +71,19 @@ smoke test pass on `main`. Argo CD Image Updater follows the digest behind
 | Prometheus | node CPU/memory/filesystems/load/uptime (node-exporter), UPS (`homelab_ups_*` textfile metrics), RAID (`node_md_*`), EDAC; per-pod CPU/memory from cAdvisor's pod cgroups, matched to pods by UID | in-cluster service |
 | ntfy | topic `homelab`, last 72 h | JSON poll as `claude-reader` (read-only) |
 
+v2 sources (`backend/app/sources_v2/`, combined in `backend/app/data.py`,
+routes in `backend/app/routes_data.py`):
+
+| Source | What | How |
+|---|---|---|
+| Prometheus (range) | CPU, memory, disk I/O (`sd*`), host NIC traffic, load; CPU/memory per namespace or per pod | `query_range`, step 30 s (1 h) / 3 min (6 h) / 10 min (24 h) / 1 h (7 d), so 7 days is ~170 points per series. node-exporter runs in the pod network, so NIC counters come from the kubelet cAdvisor root cgroup (`id="/"`, `eno*`) |
+| Uptime Kuma | every monitor on the status page `homelab`: status, 24 h uptime, last 100 checks (latency), 30-day uptime | the public status-page JSON and the `/api/badge/<id>/uptime/720` badge, both what status.markcheli.com already publishes: no login, no API key |
+| Certificates | issuer, notAfter, days left, whether the certificate covers the name | TLS handshake with SNI to the edge nginx (192.168.1.179:443) for every name in homelab-k8s `apps/edge/conf.d`; never read from Secrets. Cached 10 min |
+| Backups | NAS backup, R2 off-site backup, AI Context sync jobs, each CloudNativePG dump CronJob | cron textfile metrics (`homelab_cron_*`), kube-state-metrics (`kube_cronjob_*`) and the OpenSearch heartbeats `backup_completed` (with size) / `offsite_backup_completed`. restic is never run from here |
+| Security | fail2ban bans/finds and current bans, Postgres auth failures (24 h / 7 d), Dependency-Track portfolio and per-project findings | OpenSearch `event_type` fail2ban_* / pg_auth_failure; `deptrack_portfolio_*` textfile metrics; Dependency-Track `GET /api/v1/project` with a VIEW_PORTFOLIO-only key |
+| Logs | error/warn line counts per container over 1 h / 24 h, links into OpenSearch Dashboards | one OpenSearch `_search` with aggregations (`level`, `container_name`) |
+| History | alerts, Argo CD deploys (and failed syncs), pod restarts for 90 days | a background thread copies ntfy, the Application CRDs and pod restart state into SQLite (`/var/lib/control/history.db` on a 1 Gi local-path PVC) once a minute; keyed rows, so re-reading is a no-op; rows older than 90 days are pruned hourly |
+
 ### API
 
 All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
@@ -81,6 +99,18 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `/api/host` | host metrics + top pods by memory |
 | `/api/alerts` | ntfy messages, newest first |
 | `/api/links` | links out |
+| `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
+| `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
+| `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |
+| `/api/backups` | `{name, label, kind nas\|offsite\|sync\|db-dump, last_run, result ok\|failed\|stale\|never ran\|not run yet, age_hours, size, snapshots, last_restore_test}` |
+| `/api/security` | `{fail2ban: {bans_24h, bans_7d, found_24h, currently_banned, recent}, auth_failures: {postgres_24h, postgres_7d, by_namespace_24h, top_sources_24h}, dependency_track: {portfolio, projects: [{name, critical, high, medium, low}]}}` |
+| `/api/logs/summary` | per app `{error_1h, warn_1h, error_24h, warn_24h, lines_24h, errors_link, warnings_link}` and totals |
+| `/api/history/alerts?days=1..90` | stored alerts, newest first, plus `per_day` counts (default 7 days) |
+| `/api/history/deploys?days=1..90` | stored deploys (`result` Succeeded, or Failed/Error for failed syncs) |
+| `/api/history/restarts?days=1..90` | stored container restarts (pod, container, reason, exit code) |
+
+Bad parameters answer 400. Pages with several sources carry a `sources`
+block with one entry per source.
 
 ### Configuration
 
@@ -93,6 +123,16 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `CONTROL_NTFY_SINCE` | `72h` (what ntfy keeps) |
 | `CONTROL_CACHE_TTL` | `20` seconds |
 | `CONTROL_HTTP_TIMEOUT` | `5` seconds |
+| `CONTROL_KUMA_URL` / `CONTROL_KUMA_SLUG` | `http://uptime-kuma.uptime-kuma.svc.cluster.local:3001` / `homelab` |
+| `CONTROL_CERT_CONNECT_HOST` / `CONTROL_CERT_PORT` | `192.168.1.179` / `443` (the edge's hostPort) |
+| `CONTROL_CERT_HOSTS` | comma-separated names; default: every name the edge serves |
+| `CONTROL_OPENSEARCH_URL` / `CONTROL_OPENSEARCH_INDEX` | `http://opensearch.opensearch.svc.cluster.local:9200` / `logs-homelab-*` |
+| `CONTROL_DASHBOARDS_URL` | `https://logs.ops.markcheli.com` (deep links) |
+| `CONTROL_DEPTRACK_URL` | `http://deptrack-apiserver.deptrack.svc.cluster.local:8080` |
+| `CONTROL_DEPTRACK_API_KEY` | empty → per-project findings say "not connected" (the portfolio totals still show) |
+| `CONTROL_HISTORY_DB` | `/var/lib/control/history.db`; history is off when its directory doesn't exist |
+| `CONTROL_HISTORY_DAYS` / `CONTROL_HISTORY_INTERVAL` | `90` days / `60` seconds |
+| `CONTROL_SLOW_CACHE_TTL` | `600` seconds (certificates, 30-day uptime, Dependency-Track projects) |
 
 ## Run locally
 
@@ -123,21 +163,33 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
   --as=system:serviceaccount:control-page:control-page` → `no`).
 - The pod runs as non-root with a read-only root filesystem, all
   capabilities dropped; its NetworkPolicy admits the LAN, the node and pods on
-  :8000 and lets it reach only DNS, the Kubernetes API, Prometheus and ntfy.
+  :8000 and lets it reach only DNS, the Kubernetes API, Prometheus, ntfy,
+  Uptime Kuma (:3001), OpenSearch (:9200), the Dependency-Track API (:8080)
+  and the edge on 192.168.1.179:443.
 - No ingress, DNS name or Cloudflare route: LAN only.
+- v2 sources are read-only too: OpenSearch gets only `_search` (its
+  security plugin is off in this cluster, so the client code is the guard;
+  `tests/test_data.py` fails on any other request), Kuma only its public
+  status-page JSON and badges, Dependency-Track a key whose team holds only
+  `VIEW_PORTFOLIO` (it gets 403 on `/api/v1/team`), certificates a TLS
+  handshake. The only thing the app writes is its SQLite history file.
+- Secrets (created out of band, never in git): `control-page-env`
+  (`CONTROL_NTFY_TOKEN`) and `control-page-data` (`CONTROL_DEPTRACK_API_KEY`;
+  1Password, vault Agents, "Dependency-Track read-only API key (83rr
+  control)"; Dependency-Track team "83rr-control (read-only)").
 
 ## Roadmap (v2)
 
 - **Actions**: deploy, sync, restart and roll back an app, behind a separate
   allowlisted deployer service (its own ServiceAccount with narrow write
   rights, an explicit app allowlist, an audit log); this page stays read-only.
-- **Uptime Kuma**: monitor states and response times once Kuma runs in k3s.
-- **Dependency-Track**: HIGH/CRITICAL findings per app image.
-- **Backups, fail2ban, certificates**: last backup result and age, current
-  bans, certificate expiry (Prometheus textfile metrics already exist for
-  some of these).
-- **Event store**: keep deploys, alerts and pod restarts beyond ntfy's 72 h
-  and Argo CD's 10-entry history (a small Postgres on CloudNativePG).
+- Done in v2 (backend): Uptime Kuma, Dependency-Track, backups, fail2ban
+  and auth failures, certificates, log summary, metric series and the
+  90-day event store (SQLite rather than Postgres: one writer, one small
+  table).
+- **Off-site backup detail**: snapshot count, repository size and the
+  weekly restore-test result need `offsite-backup.sh` (83rr-poweredge) to
+  write them as textfile metrics; the API already has the fields.
 - **Claude connector tools**: expose the same read-only summary to the
   claude.ai homelab connector (homelab-mcp) as `control_*` tools.
 - Grafana firing alerts as a second alert source (needs a read-only Grafana
