@@ -2,8 +2,10 @@
 import { History, LogIn, LogOut, Search, User } from '@lucide/vue'
 
 const now = useNow()
-const { me, signedIn, meStatus } = useAuth()
-const audit = useApi<any>('/api/audit?limit=200', { interval: 30_000 })
+const { me, signedIn, meStatus, authAvailable } = useAuth()
+// The audit log needs a session (401 otherwise).
+const audit = useApi<any>(() => (signedIn.value ? '/api/audit?limit=200' : null), { interval: 30_000 })
+const auditStatus = computed(() => (signedIn.value ? audit.status.value : 'ok'))
 const q = ref('')
 const result = ref('')
 
@@ -43,7 +45,7 @@ const actionLabel = (a: string) => ACTION_LABELS[a as keyof typeof ACTION_LABELS
         </div>
         <button class="btn ml-auto" @click="signOut().then(() => toast('info', 'Signed out'))"><LogOut class="h-3.5 w-3.5" /> Sign out</button>
       </template>
-      <template v-else-if="meStatus === 'ok'">
+      <template v-else-if="authAvailable">
         <span class="grid h-10 w-10 place-items-center rounded-full bg-surface-3 text-muted"><User class="h-5 w-5" /></span>
         <div>
           <div class="font-medium">Not signed in</div>
@@ -54,13 +56,13 @@ const actionLabel = (a: string) => ACTION_LABELS[a as keyof typeof ACTION_LABELS
       <template v-else>
         <span class="grid h-10 w-10 place-items-center rounded-full bg-surface-3 text-muted"><User class="h-5 w-5" /></span>
         <div>
-          <div class="font-medium">Sign-in not connected yet</div>
-          <div class="text-[12.5px] text-muted">Google sign-in and the action service are being added; until then the console is read-only.</div>
+          <div class="font-medium">{{ meStatus === 'ok' ? 'Sign-in not configured' : 'Sign-in not connected yet' }}</div>
+          <div class="text-[12.5px] text-muted">{{ meStatus === 'ok' ? 'The server has no Google OAuth client configured, so the console stays read-only.' : 'Google sign-in is not reachable on the server; the console stays read-only.' }}</div>
         </div>
       </template>
     </section>
 
-    <Panel title="Audit log" :icon="History" :status="audit.status.value" :src="audit.data.value?.source" :error="audit.entry.value.error" :rows="8" not-connected-detail="The audit log appears once the action service ships. Every action will be recorded here with who, what and the result.">
+    <Panel title="Audit log" :icon="History" :status="auditStatus" :src="audit.data.value?.source" :error="audit.entry.value.error" :rows="8" not-connected-detail="The audit log appears once the action service ships. Every action will be recorded here with who, what and the result.">
       <template #actions>
         <div class="relative">
           <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
@@ -85,7 +87,8 @@ const actionLabel = (a: string) => ACTION_LABELS[a as keyof typeof ACTION_LABELS
             </tr>
           </tbody>
         </table>
-        <EmptyState v-if="!filtered.length" compact title="No actions yet" detail="Nothing has been run from the console." />
+        <EmptyState v-if="!signedIn" compact title="Sign in to see the audit log" detail="The audit log is only shown to the signed-in owner." />
+        <EmptyState v-else-if="!filtered.length" compact title="No actions yet" detail="Nothing has been run from the console." />
       </div>
     </Panel>
   </div>

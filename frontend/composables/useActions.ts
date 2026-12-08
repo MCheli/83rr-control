@@ -69,7 +69,8 @@ export function useActions(app: MaybeRefOrGetter<string | null | undefined>) {
     signedIn,
     can,
     request,
-    autosync: computed(() => entry.value?.autosync !== false),
+    // `pinned`: auto-sync was on and a rollback paused it (an app that never auto-synced is not pinned).
+    autosync: computed(() => !(entry.value?.pinned ?? entry.value?.autosync === false)),
     revisions: computed(() => entry.value?.revisions ?? []),
     available: computed(() => (['sync', 'restart', 'rollback'] as ActionName[]).filter(can)),
   }

@@ -52,7 +52,8 @@ function appTone(a: any) {
   return worst(tone(a.health), tone(a.sync), a.restarts ? 'warn' : 'ok')
 }
 function pinned(a: any) {
-  return catalog.value?.apps?.[a.name]?.autosync === false
+  const e = catalog.value?.apps?.[a.name]
+  return !!(e?.pinned ?? e?.autosync === false)
 }
 </script>
 

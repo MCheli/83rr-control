@@ -148,7 +148,7 @@ const statusTone = computed(() => level.value)
             </Transition>
           </div>
           <a v-else-if="authAvailable" href="/auth/login" class="btn btn-primary"><LogIn class="h-3.5 w-3.5" /><span class="hidden sm:inline">Sign in with Google</span></a>
-          <span v-else class="btn hidden cursor-default opacity-60 xl:inline-flex" title="Sign-in is not connected on the server yet"><LogIn class="h-3.5 w-3.5" /> Sign-in soon</span>
+          <span v-else class="btn hidden cursor-default opacity-60 xl:inline-flex" title="Sign-in is not configured on the server: the console is read-only"><LogIn class="h-3.5 w-3.5" /> Read-only</span>
         </div>
       </header>
 

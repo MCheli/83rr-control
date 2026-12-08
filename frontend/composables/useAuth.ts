@@ -7,6 +7,7 @@ export interface Me {
   name?: string | null
   picture?: string | null
   csrf_token?: string | null
+  configured?: boolean
 }
 export interface Revision {
   id: string | number
@@ -17,9 +18,11 @@ export interface Revision {
 export interface CatalogApp {
   actions: string[]
   revisions?: Revision[]
-  autosync?: boolean
+  autosync?: boolean | null
+  pinned?: boolean
   protected?: boolean
   pinned_revision?: string | null
+  error?: string
 }
 export interface ActionResult {
   audit_id?: string | number
@@ -37,7 +40,8 @@ export function useAuth() {
     me: me.data,
     meStatus: me.status,
     signedIn,
-    authAvailable: computed(() => me.status.value === 'ok'),
+    /** /api/me answers and Google sign-in is configured on the server. */
+    authAvailable: computed(() => me.status.value === 'ok' && me.data.value?.configured !== false),
     catalog: catalog.data,
     refreshCatalog: catalog.refresh,
   }
