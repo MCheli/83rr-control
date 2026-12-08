@@ -98,12 +98,15 @@ function podKey(p: any): string {
 
 // ?pod=<namespace>/<name> opens that pod's details, so a view can be linked.
 const wantedPod = ref<string | null>(null)
+const router = useRouter()
+const route = useRoute()
+// Through the router (not history.replaceState) so Vue Router's history state stays intact.
 watch(selectedUid, () => {
-  const url = new URL(window.location.href)
   const p = selected.value
-  if (p) url.searchParams.set('pod', podKey(p))
-  else url.searchParams.delete('pod')
-  history.replaceState(null, '', url.toString())
+  const query = { ...route.query }
+  if (p) query.pod = podKey(p)
+  else delete query.pod
+  router.replace({ query })
 })
 watch(data, () => {
   if (!wantedPod.value) return
