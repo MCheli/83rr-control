@@ -266,7 +266,7 @@ the OAuth endpoints, `/consent`, `/auth/callback` and `/.well-known/oauth-*`;
 the page itself stays LAN-only on server.ops.
 
 - **Sign-in**: the shared OAuth server vendored from MCheli/mcp-oauth
-  (`backend/app/vendor/mcp_oauth`, v0.1.0; CI runs `check_vendored.py`; never
+  (`backend/app/vendor/mcp_oauth`, v0.1.1; CI runs `check_vendored.py`; never
   edit the copy, re-vendor). Google with the page's own OAuth client and
   allowlist (`CONTROL_ALLOWED_EMAILS`). Google returns to the page's existing
   `/auth/callback`, which hands MCP sign-ins to `handle_google_callback_if_mcp`
