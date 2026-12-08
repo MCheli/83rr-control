@@ -178,6 +178,16 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
   1Password, vault Agents, "Dependency-Track read-only API key (83rr
   control)"; Dependency-Track team "83rr-control (read-only)").
 
+## Actions and sign-in (v2)
+
+Sync, restart, rollback and resume auto-sync of allowlisted apps, behind a
+Google sign-in limited to Mark. The page's own backend still has no write
+rights: it signs each request (HMAC, 60 s window, single-use nonce) and hands it
+to a separate action service (`actions/`, image
+`ghcr.io/mcheli/83rr-control-actions`) with its own narrowly scoped
+ServiceAccount, admission policies, an allowlist and an audit log. Design,
+endpoints, scope proof and tests: [actions/README.md](actions/README.md).
+
 ## Roadmap (v2)
 
 - **Actions**: deploy, sync, restart and roll back an app, behind a separate
