@@ -12,13 +12,19 @@ from fastapi.staticfiles import StaticFiles
 
 from .config import settings
 from .dashboard import Dashboard
+from .data import DataBoard
+from .routes_data import data_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 
-def create_app(dashboard: Dashboard | None = None) -> FastAPI:
+def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None) -> FastAPI:
     app = FastAPI(title="83rr control", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.dashboard = dashboard or Dashboard(settings)
+    # v2 data endpoints (cp2-data); the history collector runs only in the real app.
+    app.include_router(
+        data_router(data or DataBoard(app.state.dashboard, start_collector=dashboard is None))
+    )
 
     def board() -> Dashboard:
         return app.state.dashboard
