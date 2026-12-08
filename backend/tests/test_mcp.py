@@ -1,0 +1,296 @@
+import base64
+import hashlib
+import json
+import re
+import secrets
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from conftest import make_dashboard, ntfy_handler
+from fastapi.testclient import TestClient
+from sqlalchemy.pool import StaticPool
+
+from app import mcp_server, signing
+from app.actions_api import ActionsClient
+from app.alerts import NtfyReader
+from app.auth import AuthSettings
+from app.main import create_app
+
+BASE = "https://control.markcheli.com"
+CLAUDE = "https://claude.ai/api/mcp/auth_callback"
+EMAIL = "mark@example.com"
+SIGNING = b"actions-signing-secret"
+AGENT_KEY = "ctl_agent_" + "k" * 40
+HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+
+READ_TOOLS = {
+    "control_summary", "control_apps", "control_deploys", "control_workloads", "control_host",
+    "control_alerts", "control_links", "control_map", "control_uptime", "control_certs",
+    "control_backups", "control_security", "control_logs", "control_metrics", "control_history",
+    "control_actions_catalog", "control_audit", "control_audit_entry", "alerts_recent",
+}
+WRITE_TOOLS = {"control_sync", "control_restart", "control_rollback", "control_resume_autosync"}
+
+
+class FakeActions:
+    def __init__(self):
+        self.calls = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        user, _ = signing.verify(SIGNING, request.method, request.url.path, request.headers,
+                                 request.content)
+        body = json.loads(request.content or b"{}")
+        self.calls.append((request.method, request.url.path, user, body))
+        if request.url.path == "/v1/catalog":
+            return httpx.Response(200, json={"apps": {"tasks-demo": {"actions": ["sync"]}},
+                                             "protected": ["edge"]})
+        if request.url.path == "/v1/audit":
+            return httpx.Response(200, json=[{"id": 1, "user": user}])
+        if request.url.path == "/v1/audit/7":
+            return httpx.Response(200, json={"id": 7, "result": "ok"})
+        if request.url.path.startswith("/v1/actions/edge/"):
+            return httpx.Response(403, json={"audit_id": 8, "status": "error",
+                                             "detail": "edge is protected"})
+        return httpx.Response(202, json={"audit_id": 7, "status": "pending", "detail": "started"})
+
+
+async def fake_google(code, _config):
+    return {"g-mark": {"sub": "1", "email": EMAIL, "email_verified": True},
+            "g-other": {"sub": "2", "email": "x@example.com", "email_verified": True}}[code]
+
+
+@pytest.fixture
+def env():
+    cfg = AuthSettings(client_id="cid", client_secret="cs", allowed_emails=(EMAIL,),
+                       session_secret=b"s" * 40, redirect_uri="https://server.test/auth/callback",
+                       cookie_secure=False)
+    actions = FakeActions()
+    app = create_app(make_dashboard(), mcp=False)
+    app.state.auth_settings = cfg
+    app.state.actions_client = ActionsClient(
+        "http://actions", SIGNING, httpx.Client(transport=httpx.MockTransport(actions.handler)))
+    engine = sa.create_engine("sqlite://", poolclass=StaticPool,
+                              connect_args={"check_same_thread": False})
+    ntfy = NtfyReader(base_url="http://ntfy", topic="homelab", token="tk_test",
+                      transport=httpx.MockTransport(ntfy_handler))
+    mount = mcp_server.mount(
+        app, app.state.dashboard, app.state.data, cfg, app.state.actions_client,
+        engine=engine, identity_fetcher=fake_google, ntfy=ntfy,
+        agent_key_sha256=hashlib.sha256(AGENT_KEY.encode()).hexdigest(), agent_email=EMAIL,
+    )
+    assert mount is not None
+    with TestClient(app, base_url=BASE, follow_redirects=False) as client:
+        yield client, actions
+
+
+def rpc(client, method, params=None, token=AGENT_KEY):
+    headers = {**HEADERS, "Authorization": f"Bearer {token}"}
+    init = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "pytest", "version": "1"}}}
+    r = client.post("/mcp", json=init, headers=headers)
+    if r.status_code != 200:
+        return r
+    headers["mcp-protocol-version"] = r.json()["result"]["protocolVersion"]
+    return client.post("/mcp", json={"jsonrpc": "2.0", "id": 2, "method": method,
+                                     "params": params or {}}, headers=headers)
+
+
+def call(client, name, token=AGENT_KEY, **arguments):
+    r = rpc(client, "tools/call", {"name": name, "arguments": arguments}, token=token)
+    assert r.status_code == 200, r.text
+    return r.json()["result"]
+
+
+def payload(result):
+    assert not result.get("isError"), result
+    return result.get("structuredContent") or json.loads(result["content"][0]["text"])
+
+
+def test_tool_list_reads_and_writes(env):
+    client, _ = env
+    r = rpc(client, "tools/list")
+    tools = {t["name"]: t for t in r.json()["result"]["tools"]}
+    assert set(tools) == READ_TOOLS | WRITE_TOOLS
+    for name in READ_TOOLS:
+        assert tools[name]["annotations"]["readOnlyHint"] is True, name
+        assert tools[name]["description"], name
+    for name in WRITE_TOOLS:
+        assert tools[name]["annotations"]["readOnlyHint"] is False, name
+        assert "audit log" in tools[name]["description"], name
+    assert tools["control_rollback"]["annotations"]["destructiveHint"] is True
+    assert tools["alerts_recent"]["description"].startswith("Recent homelab alerts")
+
+
+def test_agent_key_reads_summary(env):
+    client, _ = env
+    out = payload(call(client, "control_summary"))
+    assert {"apps", "pods", "host", "alerts"} <= set(out)
+
+
+def test_wrong_key_refused(env):
+    client, _ = env
+    r = rpc(client, "tools/list", token="nope")
+    assert r.status_code == 401
+
+
+def test_metadata_points_at_public_host(env):
+    client, _ = env
+    meta = client.get("/.well-known/oauth-protected-resource").json()
+    assert meta["resource"] == f"{BASE}/mcp"
+
+
+def test_apps_filter(env):
+    client, _ = env
+    everything = payload(call(client, "control_apps"))
+    name = everything["apps"][0]["name"]
+    one = payload(call(client, "control_apps", app=name))
+    assert [a["name"] for a in one["apps"]] == [name]
+
+
+def test_metrics_bad_input_is_tool_error(env):
+    client, _ = env
+    res = call(client, "control_metrics", metric="nope")
+    assert res["isError"] is True
+    assert "metric must be one of" in res["content"][0]["text"]
+
+
+def test_history_kind_checked(env):
+    client, _ = env
+    assert call(client, "control_history", kind="bogus")["isError"] is True
+
+
+def test_alerts_recent(env):
+    client, _ = env
+    out = payload(call(client, "alerts_recent", since="72h"))
+    assert out["summary"]["matching"] == 2
+    assert out["alerts"][0]["title"] == "Disk"
+    out = payload(call(client, "alerts_recent", since="24h", min_priority=4))
+    assert [a["id"] for a in out["alerts"]] == ["a1"]
+
+
+def test_sync_goes_through_action_service_as_caller(env):
+    client, actions = env
+    out = payload(call(client, "control_sync", app="tasks-demo", reason="test"))
+    assert out == {"audit_id": 7, "status": "pending", "detail": "started", "http_status": 202}
+    method, path, user, body = actions.calls[-1]
+    assert (method, path, user) == ("POST", "/v1/actions/tasks-demo/sync", EMAIL)
+    assert body == {"reason": "[MCP agent key] test"}
+
+
+def test_rollback_sends_revision(env):
+    client, actions = env
+    payload(call(client, "control_rollback", app="tasks-demo", revision_id=3))
+    assert actions.calls[-1][3] == {"reason": "[MCP agent key]", "revision_id": 3}
+
+
+def test_restart_and_resume(env):
+    client, actions = env
+    payload(call(client, "control_restart", app="tasks-demo"))
+    payload(call(client, "control_resume_autosync", app="tasks-demo"))
+    assert [c[1] for c in actions.calls[-2:]] == [
+        "/v1/actions/tasks-demo/restart", "/v1/actions/tasks-demo/resume_autosync"]
+
+
+def test_refusal_is_returned_not_hidden(env):
+    client, _ = env
+    out = payload(call(client, "control_restart", app="edge"))
+    assert out["http_status"] == 403 and out["detail"] == "edge is protected"
+
+
+def test_bad_app_name_never_reaches_service(env):
+    client, actions = env
+    res = call(client, "control_sync", app="../etc")
+    assert res["isError"] is True
+    assert actions.calls == []
+
+
+def test_catalog_and_audit(env):
+    client, actions = env
+    assert "tasks-demo" in payload(call(client, "control_actions_catalog"))["apps"]
+    assert payload(call(client, "control_audit", limit=5))["entries"][0]["user"] == EMAIL
+    assert payload(call(client, "control_audit_entry", audit_id=7))["result"] == "ok"
+
+
+def _pkce():
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode()).digest()
+    return verifier, base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+def _sign_in(client, google_code):
+    reg = client.post("/register", json={
+        "redirect_uris": [CLAUDE], "client_name": "Claude",
+        "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+        "token_endpoint_auth_method": "client_secret_post"}).json()
+    verifier, challenge = _pkce()
+    r = client.get("/authorize", params={
+        "client_id": reg["client_id"], "redirect_uri": CLAUDE, "response_type": "code",
+        "code_challenge": challenge, "code_challenge_method": "S256", "state": "st"})
+    assert r.status_code == 302, r.text
+    page = client.get(r.headers["location"])
+    form = dict(re.findall(r'name=(\w+) value="([^"]*)"', page.text))
+    r = client.post("/consent", data={"request": form["request"], "csrf": form["csrf"],
+                                      "action": "approve"})
+    assert r.status_code == 303, r.text
+    google = r.headers["location"]
+    assert parse_qs(urlsplit(google).query)["redirect_uri"] == [f"{BASE}/auth/callback"]
+    state = parse_qs(urlsplit(google).query)["state"][0]
+    # Google returns to the page's own /auth/callback, which hands it to mcp_oauth.
+    r = client.get("/auth/callback", params={"state": state, "code": google_code})
+    return reg, verifier, r
+
+
+def test_oauth_sign_in_through_page_callback(env):
+    client, actions = env
+    reg, verifier, r = _sign_in(client, "g-mark")
+    assert r.status_code == 302 and r.headers["location"].startswith(CLAUDE)
+    code = parse_qs(urlsplit(r.headers["location"]).query)["code"][0]
+    tok = client.post("/token", data={
+        "grant_type": "authorization_code", "code": code, "redirect_uri": CLAUDE,
+        "client_id": reg["client_id"], "client_secret": reg["client_secret"],
+        "code_verifier": verifier}).json()
+    assert tok["access_token"].startswith("ctla_")
+    payload(call(client, "control_sync", app="tasks-demo", token=tok["access_token"]))
+    assert actions.calls[-1][2] == EMAIL
+    assert actions.calls[-1][3]["reason"].startswith("[MCP (Claude)]")
+
+
+def test_oauth_sign_in_refuses_other_accounts(env):
+    client, _ = env
+    _, _, r = _sign_in(client, "g-other")
+    assert r.status_code == 302 and "error=access_denied" in r.headers["location"]
+
+
+def test_page_login_still_falls_through(env):
+    client, _ = env
+    r = client.get("/auth/callback", params={"state": "page-state", "code": "c"})
+    assert r.status_code == 400
+    assert "Sign-in expired" in r.text
+
+
+def test_not_mounted_without_sign_in():
+    app = create_app(make_dashboard())
+    with TestClient(app) as client:
+        assert client.post("/mcp", json={}).status_code in (404, 405)
+        assert client.get("/.well-known/oauth-protected-resource").status_code == 404
+
+
+def test_agent_key_verifier():
+    verify = mcp_server.agent_key_verifier(hashlib.sha256(b"abc").hexdigest(), EMAIL)
+    assert verify("abc") == EMAIL
+    assert verify("abd") is None
+    assert mcp_server.agent_key_verifier("", EMAIL)("abc") is None
+
+
+def test_ntfy_since_formats():
+    from app.alerts import AlertsError, ntfy_since
+    tz = ZoneInfo("America/New_York")
+    assert ntfy_since("1700000000", tz) == "1700000000"
+    assert ntfy_since("abcdefABCDEF", tz) == "abcdefABCDEF"
+    assert ntfy_since("2026-12-05T06:00", tz).isdigit()
+    with pytest.raises(AlertsError):
+        ntfy_since("yesterday-ish", tz)

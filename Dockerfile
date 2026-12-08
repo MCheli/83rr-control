@@ -36,4 +36,7 @@ USER 10001:10001
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 --start-period=10s \
   CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4).read()"]
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log"]
+# --proxy-headers: the MCP OAuth rate limits key on the client address from the
+# edge nginx's X-Forwarded-For. Which proxies are trusted comes from
+# FORWARDED_ALLOW_IPS (the Deployment sets the pod network; default 127.0.0.1).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--no-access-log", "--proxy-headers"]

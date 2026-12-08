@@ -5,7 +5,8 @@ pythonpath = [".", "tests"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-extend-exclude = ["tests/conftest.py"]
+# app/vendor: copies of other repos (check_vendored.py in CI), never edited here.
+extend-exclude = ["tests/conftest.py", "app/vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]
