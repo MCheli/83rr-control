@@ -63,6 +63,10 @@ onMounted(() => {
     const saved = localStorage.getItem('map-metric') as Metric | null
     if (saved && METRICS.some((m) => m.key === saved)) metric.value = saved
   } catch {}
+  const params = new URLSearchParams(window.location.search)
+  const m = params.get('metric') as Metric | null
+  if (m && METRICS.some((x) => x.key === m)) metric.value = m
+  wantedPod.value = params.get('pod')
   onResize()
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onKey)
@@ -75,6 +79,37 @@ onBeforeUnmount(() => {
   clearInterval(clockTimer)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKey)
+})
+
+// The workload a pod belongs to (`Deployment/deptrack-apiserver` -> `deptrack-apiserver`):
+// tells apart pods of the same app, e.g. an app and its database.
+function workload(p: any): string {
+  return p.owner?.split('/').slice(1).join('/') || p.name
+}
+// "workload · namespace", leaving out the namespace when it adds nothing.
+function label(p: any): { main: string; sub: string | null } {
+  const main = workload(p)
+  return { main, sub: main.startsWith(p.namespace) ? null : p.namespace }
+}
+
+function podKey(p: any): string {
+  return `${p.namespace}/${p.name}`
+}
+
+// ?pod=<namespace>/<name> opens that pod's details, so a view can be linked.
+const wantedPod = ref<string | null>(null)
+watch(selectedUid, () => {
+  const url = new URL(window.location.href)
+  const p = selected.value
+  if (p) url.searchParams.set('pod', podKey(p))
+  else url.searchParams.delete('pod')
+  history.replaceState(null, '', url.toString())
+})
+watch(data, () => {
+  if (!wantedPod.value) return
+  const p = allPods.value.find((x) => podKey(x) === wantedPod.value)
+  if (p) selectedUid.value = p.uid
+  wantedPod.value = null
 })
 
 function setMetric(m: Metric) {
@@ -176,7 +211,7 @@ const legendTicks = computed(() => {
 
 // ---------------------------------------------------------------- layout
 
-const size = computed(() => (narrow.value ? 13 : 19))
+const size = computed(() => (narrow.value ? 16 : 24))
 const GAP = 0.9
 
 const clusters = computed(() => {
@@ -405,7 +440,7 @@ function grafana(p: any): string {
           <ol v-if="ranked.length">
             <li v-for="p in ranked" :key="p.uid" @click="select(p)" :class="{ sel: p.uid === selectedUid }">
               <span class="sw" :style="{ background: tileFill(p) }" />
-              <span class="rn">{{ p.app }}<span class="dim"> · {{ p.namespace }}</span></span>
+              <span class="rn" :title="podKey(p)">{{ label(p).main }}<span v-if="label(p).sub" class="dim"> · {{ label(p).sub }}</span></span>
               <span class="rv">{{ metric === 'health' ? p.status : fmt(valueOf(p, metric), metric) }}<span v-if="metric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
             </li>
           </ol>
@@ -420,7 +455,7 @@ function grafana(p: any): string {
 
       <!-- Hover tooltip -->
       <div v-if="hover" class="tip" :style="tipStyle">
-        <div class="tip-name">{{ hover.pod.app }} <span class="dim">· {{ hover.pod.namespace }}</span></div>
+        <div class="tip-name">{{ label(hover.pod).main }} <span v-if="label(hover.pod).sub" class="dim">· {{ label(hover.pod).sub }}</span></div>
         <div class="mono dim tip-pod">{{ hover.pod.name }}</div>
         <div class="tip-main" v-if="metric !== 'health'">
           {{ metricInfo.label }}: <strong>{{ fmt(valueOf(hover.pod, metric), metric) }}</strong>
@@ -442,7 +477,7 @@ function grafana(p: any): string {
       <aside v-if="selected" class="details" role="dialog" :aria-label="`Details for ${selected.name}`">
         <div class="d-head">
           <div>
-            <div class="d-app">{{ selected.app }}</div>
+            <div class="d-app">{{ workload(selected) }}</div>
             <div class="mono dim d-pod">{{ selected.name }}</div>
           </div>
           <button class="d-close" @click="selectedUid = null" aria-label="Close">✕</button>

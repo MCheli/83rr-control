@@ -8,9 +8,41 @@ Live at **http://192.168.1.179:30220** (LAN only; the router forwards no port
 in the NodePort range). Deployed from
 [MCheli/homelab-k8s](https://github.com/MCheli/homelab-k8s) `apps/control-page/`.
 
-![screenshot](docs/screenshot.png)
+![cluster map, memory view](docs/map-memory.png)
 
 ## What the page shows
+
+### Map (home tab)
+
+A live honeycomb of the cluster: every pod is a hexagon, grouped by
+namespace (the label under each group gives its pod count and memory).
+
+- **Colour by** one metric at a time: **Memory** (working set), **CPU** (cores,
+  rate over 2m), **Network** (in + out, rate over 2m), **Health**
+  (green ready, amber not ready/pending, red crashing or failed, grey
+  completed), **Restarts**, **Since deploy** (when the running revision was
+  rolled out: the owning ReplicaSet's creation time, else the pod start).
+- Usage metrics use a one-hue orange heat scale, time since deploy a blue
+  one (newest brightest). Every scale is logarithmic so the biggest users
+  stand out without blacking out the rest; the legend shows min, middle and
+  max. The top values glow, failing pods carry a pulsing red dot in every view.
+- Host-network pods (Plex, the registry) report the whole node's traffic, so
+  in the network view they are hatched and left out of the scale.
+- Hover a tile for its numbers; click it for a details panel (containers,
+  images, limits, deploy time, Argo CD state) with links to the app in Argo CD
+  and to Grafana. `?pod=<namespace>/<name>` opens a pod's panel directly,
+  `?metric=cpu` picks the view. A "Biggest by …" list beside the map is the
+  same ranking as text.
+- Refreshes every 12 s; colours fade between values. Works at phone width
+  (the panel becomes a bottom sheet).
+
+| Details panel | Phone |
+|---|---|
+| ![details panel](docs/map-details.png) | ![phone](docs/map-phone.png) |
+
+### Overview tab
+
+The original status page (screenshot from before the map: `docs/screenshot.png`).
 
 - **Summary tiles**: apps synced / out of sync, healthy / degraded, alerts in
   the last 24 h (high priority = ntfy priority 4-5), pods restarting (in a
@@ -29,7 +61,8 @@ in the NodePort range). Deployed from
 - **Links** to Argo CD, Grafana, Prometheus, OpenSearch Dashboards, Uptime
   Kuma, Dependency-Track and ntfy.
 
-The page refreshes every 30 s; the backend caches each source about 20 s.
+The overview refreshes every 30 s; the backend caches each source about 20 s
+(the map's own sources about 10 s).
 
 ## Architecture
 
@@ -67,8 +100,8 @@ smoke test pass on `main`. Argo CD Image Updater follows the digest behind
 | Source | What | How |
 |---|---|---|
 | Argo CD | per-app sync, health, revision, operation state, images (`status.summary.images`), history | Application CRDs through the Kubernetes API (no Argo CD API, no Argo CD config change) |
-| Kubernetes | pods (phase, ready, restarts, age, image, owner), node conditions/capacity, Warning events | Kubernetes API |
-| Prometheus | node CPU/memory/filesystems/load/uptime (node-exporter), UPS (`homelab_ups_*` textfile metrics), RAID (`node_md_*`), EDAC; per-pod CPU/memory from cAdvisor's pod cgroups, matched to pods by UID | in-cluster service |
+| Kubernetes | pods (phase, ready, restarts, age, image, owner), ReplicaSets (rollout time), node conditions/capacity, Warning events | Kubernetes API |
+| Prometheus | node CPU/memory/filesystems/load/uptime (node-exporter), UPS (`homelab_ups_*` textfile metrics), RAID (`node_md_*`), EDAC; per-pod CPU/memory from cAdvisor's pod cgroups, matched to pods by UID; per-pod network rx/tx summed by the `namespace`/`pod` labels (without `lo`, `veth*`, `cni*`, `flannel*`) | in-cluster service |
 | ntfy | topic `homelab`, last 72 h | JSON poll as `claude-reader` (read-only) |
 
 v2 sources (`backend/app/sources_v2/`, combined in `backend/app/data.py`,
@@ -99,6 +132,7 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `/api/host` | host metrics + top pods by memory |
 | `/api/alerts` | ntfy messages, newest first |
 | `/api/links` | links out |
+| `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |
@@ -122,6 +156,7 @@ block with one entry per source.
 | `CONTROL_NTFY_TOKEN` | empty → alerts show "not connected" |
 | `CONTROL_NTFY_SINCE` | `72h` (what ntfy keeps) |
 | `CONTROL_CACHE_TTL` | `20` seconds |
+| `CONTROL_MAP_CACHE_TTL` | `10` seconds (pods, ReplicaSets and usage for `/api/map`) |
 | `CONTROL_HTTP_TIMEOUT` | `5` seconds |
 | `CONTROL_KUMA_URL` / `CONTROL_KUMA_SLUG` | `http://uptime-kuma.uptime-kuma.svc.cluster.local:3001` / `homelab` |
 | `CONTROL_CERT_CONNECT_HOST` / `CONTROL_CERT_PORT` | `192.168.1.179` / `443` (the edge's hostPort) |
