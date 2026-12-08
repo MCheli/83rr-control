@@ -69,7 +69,7 @@ const status = computed(() => (live.status.value === 'loading' ? 'loading' : liv
         <h1 class="text-[22px] font-semibold tracking-tight">Deploys</h1>
         <p class="text-[13px] text-muted">
           Every sync Argo CD recorded across apps
-          <span v-if="stored.status.value === 'notConnected'">(last 10 per app; longer history arrives with the stored-history endpoint)</span>.
+          <span v-if="isDisconnected(stored.entry.value)">(last 10 per app from Argo CD; the stored history is not connected)</span>.
         </p>
       </div>
       <div class="ml-auto flex flex-wrap items-center gap-2">
@@ -107,9 +107,9 @@ const status = computed(() => (live.status.value === 'loading' ? 'loading' : liv
         <div class="sticky top-14 z-10 border-b border-line bg-surface/95 px-4 py-2 text-[12px] font-semibold text-fg-2 backdrop-blur">
           {{ dayLabel(g.key) }} <span class="font-normal text-muted">· {{ g.items.length }} deploy{{ g.items.length > 1 ? 's' : '' }}</span>
         </div>
-        <ol class="relative ml-[4.25rem] border-l border-line">
+        <ol class="relative ml-[5.5rem] border-l border-line">
           <li v-for="d in g.items" :key="`${d.app}-${d.id}-${d.deployed_at}`" class="relative py-2.5 pr-4 pl-5">
-            <span class="absolute top-[18px] -left-[4.25rem] w-12 text-right text-[11.5px] text-muted tnum">{{ clock(d.deployed_at) }}</span>
+            <span class="absolute top-[14px] -left-[5.5rem] w-[4.5rem] text-right text-[11.5px] whitespace-nowrap text-muted tnum">{{ clock(d.deployed_at) }}</span>
             <span class="absolute top-[18px] -left-[5px] h-2.5 w-2.5 rounded-full ring-4 ring-surface" :class="`tone-${result(d)}`" style="background: var(--tone)" />
             <div class="flex flex-wrap items-center gap-2 text-[13px]">
               <NuxtLink :to="`/apps/${d.app}`" class="font-medium hover:text-accent">{{ d.app }}</NuxtLink>

@@ -31,7 +31,7 @@ const sampledOnly = computed(() => cpu.status.value === 'notConnected')
 
 const activeAlerts = computed(() =>
   groupAlerts(alertList.value)
-    .filter((g) => !g.resolved && g.maxPriority >= 3)
+    .filter((g) => groupState(g, now.value) === 'open' && g.maxPriority >= 3)
     .slice(0, 6),
 )
 const recentDeploys = computed(() => (deploys.data.value?.deploys ?? []).slice(0, 7))
@@ -200,12 +200,12 @@ const heroTone = computed(() => healthLevel.value)
             </div>
           </li>
         </ul>
-        <EmptyState v-if="!activeAlerts.length" compact title="All quiet" detail="No unresolved alerts in the last 72 h." />
+        <EmptyState v-if="!activeAlerts.length" compact title="All quiet" detail="No unresolved alerts in the last 24 h." />
       </Panel>
     </section>
 
     <!-- Uptime strip -->
-    <Panel title="Uptime" :icon="Activity" :status="uptime.status.value" :src="uptime.data.value?.source" :sub="monitors.length ? `${monitorsUp}/${monitors.length} monitors up` : null" not-connected-detail="Uptime Kuma monitors appear here once the uptime endpoint ships.">
+    <Panel title="Uptime" :icon="Activity" :status="uptime.status.value" :src="uptime.data.value?.sources?.kuma ?? uptime.data.value?.source":sub="monitors.length ? `${monitorsUp}/${monitors.length} monitors up` : null" not-connected-detail="Uptime Kuma monitors appear here once the uptime endpoint ships.">
       <template #actions><NuxtLink to="/uptime" class="text-[12px] font-normal text-muted hover:text-fg">Details →</NuxtLink></template>
       <div class="grid grid-cols-2 gap-2 p-4 sm:grid-cols-3 lg:grid-cols-6">
         <div v-for="m in monitors" :key="m.name" class="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-2" :class="`tone-${tone(m.status)}`">

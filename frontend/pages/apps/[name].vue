@@ -60,7 +60,7 @@ const deepLinks = computed(() => {
   const ns = app.value?.namespace ?? name.value
   const graf = logEntry.value?.links?.grafana ?? (base('Grafana') ? `${base('Grafana')}/explore` : null)
   if (graf) out.push({ name: 'Grafana', url: graf, what: 'Metrics for this namespace' })
-  const os = logEntry.value?.links?.opensearch ?? logEntry.value?.links?.logs ?? (base('OpenSearch Dashboards') ? `${base('OpenSearch Dashboards')}/app/discover#/?_a=(query:(language:kuery,query:'${encodeURIComponent(ns)}'))` : null)
+  const os = logEntry.value?.errors_link ?? (base('OpenSearch Dashboards') ? `${base('OpenSearch Dashboards')}/app/discover#/?_a=(query:(language:kuery,query:'${encodeURIComponent(ns)}'))` : null)
   if (os) out.push({ name: 'Logs', url: os, what: 'OpenSearch Dashboards, this app' })
   if (app.value?.repo?.includes('github.com')) out.push({ name: 'Manifests', url: `https://github.com/MCheli/homelab-k8s/tree/main/${app.value.path}`, what: app.value.path })
   return out
@@ -160,7 +160,7 @@ const totalMem = computed(() => (app.value?.pods ?? []).reduce((s: number, p: an
 
       <section class="grid gap-3 lg:grid-cols-5">
         <!-- Deploy history -->
-        <Panel title="Deploy history" :icon="Rocket" class="lg:col-span-3" :sub="histDeploys.status.value === 'ok' ? 'Argo CD + stored history' : 'last 10 from Argo CD'">
+        <Panel title="Deploy history" :icon="Rocket" class="lg:col-span-3" :sub="!isDisconnected(histDeploys.entry.value) ? 'Argo CD + stored history' : 'last 10 from Argo CD'">
           <ol class="relative ml-6 border-l border-line py-3">
             <li v-for="(d, i) in history" :key="`${d.revision}-${d.deployed_at}`" class="relative pr-4 pb-4 pl-5 last:pb-1">
               <span class="absolute top-1 -left-[5px] h-2.5 w-2.5 rounded-full border-2 border-surface" :class="i === 0 ? 'tone-ok' : 'tone-muted'" style="background: var(--tone)" />
@@ -191,8 +191,8 @@ const totalMem = computed(() => (app.value?.pods ?? []).reduce((s: number, p: an
           <!-- Logs summary -->
           <Panel title="Logs" :icon="ScrollText" :status="logs.status.value" :src="logs.data.value?.source" not-connected-detail="Error and warning counts arrive with the log summary endpoint.">
             <div v-if="logEntry" class="grid grid-cols-2 gap-3 p-4">
-              <div><div class="text-[12px] text-muted">Errors 1h / 24h</div><div class="mt-1 text-[18px] font-semibold tnum" :class="logEntry.errors_1h ? 'text-bad' : ''">{{ logEntry.errors_1h ?? '—' }} <span class="text-[13px] font-normal text-muted">/ {{ logEntry.errors_24h ?? '—' }}</span></div></div>
-              <div><div class="text-[12px] text-muted">Warnings 1h / 24h</div><div class="mt-1 text-[18px] font-semibold tnum" :class="logEntry.warns_1h ?? logEntry.warnings_1h ? 'text-warn' : ''">{{ logEntry.warns_1h ?? logEntry.warnings_1h ?? '—' }} <span class="text-[13px] font-normal text-muted">/ {{ logEntry.warns_24h ?? logEntry.warnings_24h ?? '—' }}</span></div></div>
+              <a :href="logEntry.errors_link" target="_blank" rel="noopener" class="block rounded-lg p-1 hover:bg-surface-2"><div class="text-[12px] text-muted">Errors 1h / 24h</div><div class="mt-1 text-[18px] font-semibold tnum" :class="logEntry.error_1h ? 'text-bad' : ''">{{ logEntry.error_1h ?? '—' }} <span class="text-[13px] font-normal text-muted">/ {{ logEntry.error_24h ?? '—' }}</span></div></a>
+              <a :href="logEntry.warnings_link" target="_blank" rel="noopener" class="block rounded-lg p-1 hover:bg-surface-2"><div class="text-[12px] text-muted">Warnings 1h / 24h</div><div class="mt-1 text-[18px] font-semibold tnum" :class="logEntry.warn_1h ? 'text-warn' : ''">{{ logEntry.warn_1h ?? '—' }} <span class="text-[13px] font-normal text-muted">/ {{ logEntry.warn_24h ?? '—' }}</span></div></a>
             </div>
             <EmptyState v-else compact detail="No log counts for this app." />
           </Panel>

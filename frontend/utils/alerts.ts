@@ -29,7 +29,18 @@ const RECOVERY = /\b(recovered|resolved|back up|is up|succeeded again|ok again)\
 const NOISE = /\b(failed|failing|recovered|resolved|firing|alerting|down|up|again|is|back)\b|\[(firing|resolved)(:\d+)?\]|[✅❌⚠️🔥]/gi
 
 export function isRecovery(a: Alert): boolean {
-  return RECOVERY.test(a.title ?? '') || (a.tags ?? []).some((t) => t === 'white_check_mark' || t === 'heavy_check_mark' || t === 'resolved')
+  const t = a.title ?? ''
+  // Uptime Kuma titles its recoveries "<monitor> Up [Uptime-Kuma]".
+  const kumaUp = /\bup\b/i.test(t) && !/\b(down|fail|failing|error)\b/i.test(t)
+  return RECOVERY.test(t) || kumaUp || (a.tags ?? []).some((x) => x === 'white_check_mark' || x === 'heavy_check_mark' || x === 'resolved')
+}
+
+/** An unresolved group whose last message is older than this is shown as "quiet", not open. */
+export const QUIET_AFTER_S = 24 * 3600
+
+export function groupState(g: AlertGroup, nowMs = Date.now()): 'resolved' | 'open' | 'quiet' {
+  if (g.resolved) return 'resolved'
+  return nowMs / 1000 - g.latest.epoch > QUIET_AFTER_S ? 'quiet' : 'open'
 }
 
 export function alertKey(a: Alert): string {

@@ -34,7 +34,9 @@ const avgLatency = computed(() => {
   const v = monitors.value.map((m) => m.latency_ms).filter((x) => x != null)
   return v.length ? v.reduce((a: number, b: number) => a + b, 0) / v.length : null
 })
+// status_page is Kuma's in-cluster address; prefer the public link from /api/links.
 const kuma = computed(() => (links.data.value?.links ?? []).find((l: any) => /kuma/i.test(l.name))?.url)
+const kumaSrc = computed(() => uptime.data.value?.sources?.kuma ?? uptime.data.value?.source ?? null)
 
 function uptimeTone(v: number | null) {
   return v == null ? 'muted' : v >= 99.9 ? 'ok' : v >= 99 ? 'warn' : 'bad'
@@ -72,12 +74,12 @@ function beatTone(b: any) {
       </section>
     </template>
 
-    <Panel title="Monitors" :icon="Activity" :status="uptime.status.value" :src="uptime.data.value?.source" :error="uptime.entry.value.error" :rows="8" not-connected-detail="Uptime Kuma monitor states, latency and uptime bars appear here once the /api/uptime endpoint ships.">
+    <Panel title="Monitors" :icon="Activity" :status="uptime.status.value" :src="kumaSrc" :error="uptime.entry.value.error" :rows="8" not-connected-detail="Uptime Kuma monitor states, latency and uptime bars appear here once the /api/uptime endpoint ships.">
       <div class="overflow-x-auto">
         <table class="tbl">
           <thead><tr><th>Monitor</th><th>Status</th><th class="w-40">Latency</th><th class="w-44">24 h</th><th class="w-44">30 d</th></tr></thead>
           <tbody>
-            <tr v-for="m in rows" :key="m.name">
+            <tr v-for="m in rows" :key="m.id ?? m.name">
               <td class="max-w-[280px]">
                 <div class="flex items-center gap-2"><span class="h-2 w-2 shrink-0 rounded-full" :class="[`tone-${tone(m.status)}`, m.status === 'down' ? 'live-dot' : '']" style="background: var(--tone)" /><span class="truncate font-medium">{{ m.name }}</span></div>
                 <div v-if="m.url" class="truncate pl-4 font-mono text-[11px] text-muted">{{ m.url }}</div>

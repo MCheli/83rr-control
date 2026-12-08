@@ -22,6 +22,7 @@ function fmt(v: number | null | undefined): string {
     case 'bytes':
       return bytes(v)
     case 'bytes/s':
+    case 'bytes_per_second':
     case 'B/s':
       return `${bytes(v)}/s`
     case 'cores':
@@ -83,6 +84,7 @@ function build() {
           value: (_u: uPlot, v: number | null) => fmt(v),
           fill: props.fill && props.series.length <= 3
             ? (u: uPlot) => {
+                if (!Number.isFinite(u.bbox.top) || !Number.isFinite(u.bbox.height)) return c + '22'
                 const g = u.ctx.createLinearGradient(0, u.bbox.top, 0, u.bbox.top + u.bbox.height)
                 g.addColorStop(0, c + '55')
                 g.addColorStop(1, c + '00')

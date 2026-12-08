@@ -9,7 +9,7 @@ const jobs = computed(() =>
     const age = j.age_hours ?? (j.last_run ? (Date.now() - Date.parse(j.last_run)) / 3600_000 : null)
     const res = String(j.result ?? j.status ?? '').toLowerCase()
     const bad = /fail|error/.test(res)
-    const t = bad ? 'bad' : age == null ? 'muted' : age > 48 ? 'bad' : age > 26 ? 'warn' : res ? 'ok' : 'muted'
+    const t = bad ? 'bad' : res === 'stale' || res === 'never ran' ? 'warn' : res === 'unknown' ? 'muted' : age == null ? 'muted' : age > 48 ? 'bad' : age > 26 ? 'warn' : res ? 'ok' : 'muted'
     return { ...j, age, res, t }
   }),
 )
@@ -45,20 +45,20 @@ function size(v: any) {
       <div class="card p-4"><div class="flex items-center gap-1.5 text-[12px] text-muted"><RotateCcw class="h-3.5 w-3.5" /> Last restore test</div><div class="mt-1 text-[26px] font-semibold">{{ lastRestore ? ago(lastRestore.at ?? lastRestore.time, now).replace(' ago', '') : '—' }}</div><div class="text-[12px] text-muted">{{ lastRestore?.result ?? (lastRestore ? 'ago' : 'none recorded') }}</div></div>
     </section>
 
-    <Panel title="Backup jobs" :icon="DatabaseBackup" :status="backups.status.value" :src="backups.data.value?.source" :error="backups.entry.value.error" :rows="5" not-connected-detail="Backup jobs (restic/R2, NAS) with last run, age, size and snapshot counts appear once the /api/backups endpoint ships.">
+    <Panel title="Backup jobs" :icon="DatabaseBackup" :status="backups.status.value" :src="backups.data.value?.sources?.prometheus ?? backups.data.value?.source" :error="backups.entry.value.error" :rows="5" not-connected-detail="Backup jobs (restic/R2, NAS) with last run, age, size and snapshot counts appear once the /api/backups endpoint ships.">
       <div class="grid gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
         <div v-for="j in jobs" :key="j.name" class="relative overflow-hidden rounded-xl border border-line bg-surface-2 p-4" :class="`tone-${j.t}`">
           <span class="absolute inset-x-0 top-0 h-0.5" style="background: var(--tone)" />
           <div class="flex items-center gap-2">
             <DatabaseBackup class="h-4 w-4" style="color: var(--tone)" />
-            <span class="font-medium">{{ j.name }}</span>
+            <span class="font-medium">{{ j.label ?? j.name }}</span>
             <Badge class="ml-auto" :tone="j.t" :label="j.result ?? j.status ?? 'unknown'" dot />
           </div>
           <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-[12.5px]">
             <div><dt class="text-muted">Last run</dt><dd :title="j.last_run">{{ ago(j.last_run, now) }}</dd></div>
             <div><dt class="text-muted">Age</dt><dd :class="j.t === 'ok' ? '' : 'text-' + j.t">{{ j.age != null ? duration(j.age * 3600) : '—' }}</dd></div>
             <div><dt class="text-muted">Size</dt><dd class="tnum">{{ size(j.size ?? j.size_bytes) }}</dd></div>
-            <div><dt class="text-muted">Snapshots</dt><dd class="tnum">{{ j.snapshots ?? '—' }}</dd></div>
+            <div><dt class="text-muted">{{ j.snapshots != null ? 'Snapshots' : 'Runs (30 d)' }}</dt><dd class="tnum">{{ j.snapshots ?? j.runs_30d ?? '—' }}</dd></div>
             <div class="col-span-2">
               <dt class="text-muted">Restore test</dt>
               <dd>

@@ -51,7 +51,8 @@ const filtered = computed(() => {
 const groups = computed(() =>
   groupAlerts(filtered.value).filter((g) => (showResolved.value || !g.resolved) && (prio.value ? g.maxPriority >= prio.value : true)),
 )
-const openCount = computed(() => groups.value.filter((g) => !g.resolved).length)
+const openCount = computed(() => groups.value.filter((g) => groupState(g, now.value) === 'open').length)
+const stateTone = { resolved: 'ok', open: 'warn', quiet: 'muted' } as const
 const bars = computed(() =>
   dayBuckets(filtered.value.filter((a) => !isRecovery(a)), Math.min(days.value, 30), (a) => a.time, (a) => (a.priority >= 4 ? 'bad' : a.priority === 3 ? 'warn' : 'info'), ['bad', 'warn', 'info']),
 )
@@ -71,7 +72,7 @@ function toggle(k: string) {
         <h1 class="text-[22px] font-semibold tracking-tight">Alerts</h1>
         <p class="text-[13px] text-muted">
           Everything that reached Mark's phone through ntfy, grouped by incident.
-          <span v-if="hist.status.value === 'notConnected'">Showing ntfy's last 72 h; stored history arrives with the history endpoint.</span>
+          <span v-if="isDisconnected(hist.entry.value)">Showing ntfy's last 72 h; the stored history is not connected.</span>
         </p>
       </div>
       <div class="ml-auto flex flex-wrap items-center gap-2">
@@ -90,7 +91,7 @@ function toggle(k: string) {
     </div>
 
     <section class="grid gap-3 md:grid-cols-4">
-      <div class="card p-4"><div class="text-[12px] text-muted">Open incidents</div><div class="mt-1 text-[26px] font-semibold" :class="openCount ? 'text-warn' : 'text-ok'"><CountUp :value="openCount" /></div><div class="text-[12px] text-muted">latest message not a recovery</div></div>
+      <div class="card p-4"><div class="text-[12px] text-muted">Open incidents</div><div class="mt-1 text-[26px] font-semibold" :class="openCount ? 'text-warn' : 'text-ok'"><CountUp :value="openCount" /></div><div class="text-[12px] text-muted">no recovery yet, active in the last 24 h</div></div>
       <div class="card p-4"><div class="text-[12px] text-muted">Alerts</div><div class="mt-1 text-[26px] font-semibold"><CountUp :value="filtered.length" /></div><div class="text-[12px] text-muted">{{ groups.length }} groups</div></div>
       <div class="card p-4"><div class="text-[12px] text-muted">High priority</div><div class="mt-1 text-[26px] font-semibold" :class="highCount ? 'text-bad' : ''"><CountUp :value="highCount" /></div><div class="text-[12px] text-muted">ntfy priority 4–5</div></div>
       <div class="card p-4"><div class="text-[12px] text-muted">Noisiest source</div><div class="mt-1 truncate text-[17px] font-semibold">{{ sources[0]?.[0] ?? '—' }}</div><div class="text-[12px] text-muted">{{ sources[0]?.[1] ?? 0 }} messages</div></div>
@@ -125,7 +126,7 @@ function toggle(k: string) {
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="text-[13.5px] font-medium">{{ g.title }}</span>
-                <Badge :tone="g.resolved ? 'ok' : 'warn'" :label="g.resolved ? 'resolved' : 'open'" />
+                <Badge :tone="stateTone[groupState(g, now)]" :label="groupState(g, now) === 'quiet' ? 'no recovery seen' : groupState(g, now)" />
                 <Badge v-if="g.maxPriority >= 4" tone="bad" :label="priorityLabel(g.maxPriority)" />
                 <Badge tone="muted" :label="g.source" />
               </div>

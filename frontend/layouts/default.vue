@@ -50,7 +50,9 @@ const statusTone = computed(() => level.value)
 </script>
 
 <template>
-  <div class="min-h-dvh bg-bg">
+  <div class="relative min-h-dvh bg-bg">
+    <!-- Paints the sidebar column down the whole page behind the fixed sidebar (long pages, full-page captures). -->
+    <div class="pointer-events-none absolute inset-y-0 left-0 hidden w-60 border-r border-line bg-bg-2 lg:block" />
     <!-- Sidebar -->
     <aside
       class="fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r border-line bg-bg-2 transition-transform duration-200 lg:translate-x-0"

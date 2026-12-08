@@ -137,6 +137,11 @@ export function lastUpdated(): number | null {
   return max
 }
 
+/** True when the endpoint is missing or its payload says its (only) source is not available. */
+export function isDisconnected(e: { status: ApiStatus; data: any }): boolean {
+  return e.status === 'notConnected' || (e.status === 'ok' && e.data?.source?.available === false)
+}
+
 export function sourceNote(src?: Src | null): string | null {
   if (!src) return null
   if (!src.available) return `Unavailable: ${src.error ?? 'unknown error'}`

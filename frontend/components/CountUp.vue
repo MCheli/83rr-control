@@ -6,12 +6,19 @@ const props = withDefaults(defineProps<{ value: number | null | undefined; digit
 })
 const shown = ref<number | null>(null)
 let raf = 0
+let settle: ReturnType<typeof setTimeout> | undefined
 
 function animate(to: number) {
   cancelAnimationFrame(raf)
+  clearTimeout(settle)
   const from = shown.value ?? 0
   const start = performance.now()
   const dur = 600
+  // rAF pauses in background tabs: make sure the final value always lands.
+  settle = setTimeout(() => {
+    cancelAnimationFrame(raf)
+    shown.value = to
+  }, dur + 100)
   const step = (now: number) => {
     const k = Math.min(1, (now - start) / dur)
     const e = 1 - Math.pow(1 - k, 3)
@@ -29,7 +36,10 @@ watch(
   },
   { immediate: true },
 )
-onBeforeUnmount(() => cancelAnimationFrame(raf))
+onBeforeUnmount(() => {
+  cancelAnimationFrame(raf)
+  clearTimeout(settle)
+})
 </script>
 
 <template>

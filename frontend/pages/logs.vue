@@ -31,11 +31,13 @@ const tools = computed(() => {
   const want = ['Grafana', 'OpenSearch Dashboards', 'Prometheus']
   const out = want.map((n) => ls.find((l) => l.name === n)).filter(Boolean)
   if (extra && typeof extra === 'object' && !Array.isArray(extra))
-    for (const [k, v] of Object.entries(extra)) if (typeof v === 'string' && !out.some((o: any) => o.url === v)) out.push({ name: upper(k.replace(/_/g, ' ')), url: v, what: 'From the log summary' })
+    for (const [k, v] of Object.entries(extra))
+      if (typeof v === 'string' && !out.some((o: any) => o.url.replace(/\/$/, '') === v.replace(/\/$/, '')))
+        out.push({ name: k === 'errors_24h' ? 'All errors, 24 h' : upper(k.replace(/_/g, ' ')), url: v, what: 'OpenSearch Discover' })
   return out as { name: string; url: string; what: string }[]
 })
 function appLink(r: any): string | null {
-  return r.links?.opensearch ?? r.links?.logs ?? r.link ?? r.url ?? null
+  return r.errors_link ?? r.links?.opensearch ?? r.links?.logs ?? r.link ?? r.url ?? null
 }
 </script>
 

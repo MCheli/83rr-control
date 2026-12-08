@@ -76,7 +76,10 @@ export function tone(status?: string | null): string {
     case 'running':
     case 'warning':
     case 'stale':
+    case 'never ran':
       return 'warn'
+    case 'maintenance':
+      return 'info'
     case 'Degraded':
     case 'Missing':
     case 'Failed':

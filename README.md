@@ -12,6 +12,34 @@ in the NodePort range). Deployed from
 
 ## What the page shows
 
+A dark-first console with a left sidebar, a top bar with one global status
+pill ("All systems healthy" or the worst open issue), a command palette
+(<kbd>⌘K</kbd> or <kbd>/</kbd>: jump to any tab, any app, any link) and a
+light/dark toggle. Every tab is a real URL, so it can be bookmarked or shared,
+and works down to phone width. Full-page screenshots of every tab are in
+[`docs/screenshots/`](docs/screenshots/).
+
+| Tab | URL | What it shows |
+|---|---|---|
+| **Map** (home) | `/` | Live honeycomb of every pod, grouped by namespace, coloured by memory, CPU, network, health, restarts or time since deploy; click a tile for details and the app's actions |
+| **Overview** | `/overview` | Health hero with the open issues, KPI tiles with sparklines (apps healthy, pods, alerts 24 h, CPU, memory, fullest disk), live CPU/memory/network charts, recent deploys, active alerts, Uptime Kuma strip, quick links |
+| **Apps** | `/apps` | Every Argo CD application as a grid or table: search, health/sync filter chips, sort by name, last deploy or restarts; problems float to the top |
+| App detail | `/apps/<name>` | Status header with Sync / Restart / Roll back (signed in only), the "pinned: auto-sync paused" banner with Resume, pods table, per-app CPU and memory charts (1h–7d), deploy history with image and revision, log error/warning counts, alerts that mention the app, links to Argo CD, Grafana, logs and manifests |
+| **Deploys** | `/deploys` | Timeline across apps grouped by day, deploys-per-day chart, filter by app, window up to 90 days (Argo CD's last 10 per app plus the stored history) |
+| **Alerts** | `/alerts` | ntfy alerts grouped into incidents (a failure and its recovery are one row; open, resolved or "no recovery seen" after 24 h), alerts per day by priority, filters by priority and source, search, expandable message history, up to 90 days |
+| **Infrastructure** | `/infrastructure` | CPU, memory, load, network and disk I/O charts with a 1h/6h/24h/7d picker, filesystems with fill bars, RAID, ECC, UPS (charge, load, runtime), node conditions, top pods by memory, Warning events, pods needing attention |
+| **Uptime** | `/uptime` | Uptime Kuma monitors: status, latency sparkline, 24 h and 30 d uptime bars |
+| **Security** | `/security` | Certificate days-left for every public and `*.ops` host, fail2ban bans per jail and current bans, Postgres auth failures by source, Dependency-Track findings per image |
+| **Backups** | `/backups` | Every backup job (NAS, restic to R2, database dumps, AI Context): result, last run, age, size, runs, restore test |
+| **Logs & metrics** | `/logs` | Error and warning counts per container over 1 h / 24 h with Discover deep links, plus Grafana, OpenSearch Dashboards and Prometheus |
+| **Activity** | `/activity` | Sign-in state and the audit log of every action (who, app, action, parameters, result) |
+
+Data refreshes every 30 s (the map every 12 s); the backend caches each source
+about 20 s. A source that fails, or an endpoint that is not deployed yet, shows
+"not connected" or "unavailable" in its own panel and never breaks the page.
+
+![Overview tab](docs/screenshot.png)
+
 ### Map (home tab)
 
 A live honeycomb of the cluster: every pod is a hexagon, grouped by
@@ -40,29 +68,32 @@ namespace (the label under each group gives its pod count and memory).
 |---|---|
 | ![details panel](docs/map-details.png) | ![phone](docs/map-phone.png) |
 
-### Overview tab
+### Frontend layout
 
-The original status page (screenshot from before the map: `docs/screenshot.png`).
+Nuxt 3 pages in `frontend/pages/`, the shell in `layouts/default.vue`,
+Tailwind v4 design tokens in `assets/main.css` (Inter and JetBrains Mono are
+bundled; no font CDN), uPlot for time series, Lucide icons.
 
-- **Summary tiles**: apps synced / out of sync, healthy / degraded, alerts in
-  the last 24 h (high priority = ntfy priority 4-5), pods restarting (in a
-  crash or pull loop, or restarted in the last hour) and not ready, node CPU,
-  memory and the fullest of `/`, `/data`, `/storage`.
-- **Apps**: every Argo CD Application with sync, health, image tag, last
-  deploy, pods ready and restarts. Click a row for its pods (status, restarts,
-  age, CPU/memory, owner), the last sync operation and its deploy history.
-- **Deploys**: every app's Argo CD history merged into one timeline, newest
-  first (revision, the image Image Updater set, who started it).
-- **Recent alerts**: the ntfy topic `homelab` for the last 72 h (everything
-  that reached Mark's phone: Grafana, OpenSearch monitors, Uptime Kuma, cron,
-  Dependency-Track, the UPS).
-- **Host**: CPU, memory, disks, load, uptime, UPS, RAID (md), ECC (EDAC)
-  errors, node conditions, top pods by memory and recent Warning events.
-- **Links** to Argo CD, Grafana, Prometheus, OpenSearch Dashboards, Uptime
-  Kuma, Dependency-Track and ntfy.
-
-The overview refreshes every 30 s; the backend caches each source about 20 s
-(the map's own sources about 10 s).
+- `composables/useApi.ts`: one shared, polled cache per API path. A 404 or a
+  top-level `{available: false}` is "not connected"; pages light up by
+  themselves once the endpoint ships.
+- `composables/useAuth.ts`: `/api/me` and `/api/actions/catalog`.
+- Reusable for any view that needs app actions (the map's detail panel uses
+  them):
+  - `useActions(app)` (`composables/useActions.ts`): takes an app name (ref or
+    getter) and returns `can(action)` (signed in, the catalog lists the action,
+    the app isn't protected), `request(action)` (opens the shared confirm
+    dialog), `available`, `autosync`, `revisions` and the catalog `entry`.
+    `action` is `sync | restart | rollback | resume_autosync`.
+  - `<ActionConfirm />`: mounted once in the layout; no props. It names the
+    app, the action and what it will do, asks for a revision and the typed app
+    name for a rollback, takes an optional reason, sends `X-CSRF-Token` from
+    `/api/me`, toasts the result and refreshes every panel.
+  - `toast(tone, title, detail?)` (`composables/useToast.ts`) with
+    `<Toasts />` in the layout; `tone` is `ok | bad | warn | info`.
+- Building blocks: `Panel` (header + loading / not connected / error / stale
+  states), `KpiTile`, `Sparkline`, `TimeChart`, `RangePicker`, `DayBars`,
+  `FillBar`, `Badge`, `CountUp`, `EmptyState`, `CommandPalette`.
 
 ## Architecture
 
@@ -183,6 +214,7 @@ CONTROL_PROMETHEUS_URL=http://localhost:9090 .venv/bin/uvicorn app.main:app --re
 cd frontend
 npm ci
 npm run dev
+npm run dev:live                        # same UI against the live API (LAN): http://127.0.0.1:3300
 npm run build && npm run build:check   # what CI runs
 
 # or the whole image

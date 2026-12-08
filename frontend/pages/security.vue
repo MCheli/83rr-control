@@ -15,33 +15,26 @@ function certTone(d: number | null, err?: string | null) {
   return d == null ? 'muted' : d < 7 ? 'bad' : d < 21 ? 'warn' : 'ok'
 }
 
+// /api/security: fail2ban {bans_24h, bans_7d, bans_24h_by_jail, currently_banned:[{jail, ip, since}], recent},
+// auth_failures {postgres_24h, postgres_7d, by_namespace_24h, top_sources_24h:[{ip, count}]}.
+const logsSrc = computed(() => sec.data.value?.sources?.opensearch ?? sec.data.value?.source ?? null)
 const f2b = computed(() => sec.data.value?.fail2ban ?? null)
-const bans = computed<any[]>(() => {
-  const b = f2b.value?.bans ?? f2b.value?.banned
-  return Array.isArray(b) ? b : []
-})
-const banCount = computed(() => {
-  const b = f2b.value?.bans ?? f2b.value?.banned
-  return typeof b === 'number' ? b : (f2b.value?.total_banned ?? f2b.value?.current ?? bans.value.length)
-})
-const jails = computed<any[]>(() => {
-  const j = f2b.value?.jails
+const bans = computed<any[]>(() => listOf(f2b.value, 'currently_banned', 'bans', 'banned'))
+const banCount = computed(() => (f2b.value ? bans.value.length : null))
+const jails = computed(() => {
+  const j = f2b.value?.bans_24h_by_jail ?? f2b.value?.jails
   if (Array.isArray(j)) return j
-  if (j && typeof j === 'object') return Object.entries(j).map(([name, v]: any) => ({ name, ...(typeof v === 'object' ? v : { banned: v }) }))
-  return []
+  return j && typeof j === 'object' ? Object.entries(j).map(([name, n]) => ({ name, n: Number(n) })) : []
 })
 const auth = computed(() => sec.data.value?.auth_failures ?? null)
 const authCount = computed(() => {
   const a = auth.value
   if (a == null) return null
   if (typeof a === 'number') return a
-  if (Array.isArray(a)) return a.length
-  return a.last_24h ?? a.count ?? a.total ?? null
+  return a.postgres_24h ?? a.last_24h ?? a.count ?? null
 })
-const authList = computed<any[]>(() => {
-  const a = auth.value
-  return Array.isArray(a) ? a : Array.isArray(a?.recent) ? a.recent : Array.isArray(a?.events) ? a.events : []
-})
+const authList = computed<any[]>(() => listOf(auth.value, 'top_sources_24h', 'recent', 'events'))
+const authByNs = computed(() => Object.entries(auth.value?.by_namespace_24h ?? {}) as [string, number][])
 const dt = computed(() => sec.data.value?.dependency_track ?? null)
 const projects = computed<any[]>(() =>
   listOf(dt.value, 'projects')
@@ -50,6 +43,9 @@ const projects = computed<any[]>(() =>
 )
 const vulnTotals = computed(() =>
   projects.value.reduce((t, p) => ({ critical: t.critical + p.critical, high: t.high + p.high, medium: t.medium + p.medium, low: t.low + p.low }), { critical: 0, high: 0, medium: 0, low: 0 }),
+)
+const vt = computed(() =>
+  projects.value.length || !dt.value?.portfolio ? vulnTotals.value : { critical: dt.value.portfolio.critical ?? 0, high: dt.value.portfolio.high ?? 0 },
 )
 const maxVuln = computed(() => Math.max(1, ...projects.value.map((p) => p.critical + p.high + p.medium + p.low)))
 const soonest = computed(() => certRows.value[0])
@@ -71,16 +67,16 @@ const soonest = computed(() => certRows.value[0])
       <div class="card p-4">
         <div class="flex items-center gap-1.5 text-[12px] text-muted"><ShieldAlert class="h-3.5 w-3.5" /> Banned IPs</div>
         <div class="mt-1 text-[26px] font-semibold"><CountUp :value="sec.status.value === 'ok' ? banCount : null" /></div>
-        <div class="text-[12px] text-muted">{{ jails.length ? `${jails.length} jails` : 'fail2ban' }}</div>
+        <div class="text-[12px] text-muted">{{ f2b ? `${f2b.bans_24h ?? 0} bans in 24 h · ${f2b.bans_7d ?? 0} in 7 d` : 'fail2ban' }}</div>
       </div>
       <div class="card p-4" :class="authCount ? 'tone-warn' : 'tone-muted'">
         <div class="flex items-center gap-1.5 text-[12px] text-muted"><KeyRound class="h-3.5 w-3.5" /> Auth failures</div>
         <div class="mt-1 text-[26px] font-semibold"><CountUp :value="authCount" /></div>
-        <div class="text-[12px] text-muted">last 24 h</div>
+        <div class="text-[12px] text-muted">Postgres, last 24 h<span v-if="auth?.postgres_7d != null"> · {{ auth.postgres_7d }} in 7 d</span></div>
       </div>
-      <div class="card p-4" :class="vulnTotals.critical ? 'tone-bad' : vulnTotals.high ? 'tone-warn' : 'tone-ok'">
+      <div class="card p-4" :class="vt.critical ? 'tone-bad' : vt.high ? 'tone-warn' : 'tone-ok'">
         <div class="flex items-center gap-1.5 text-[12px] text-muted"><Bug class="h-3.5 w-3.5" /> Critical / high CVEs</div>
-        <div class="mt-1 text-[26px] font-semibold" style="color: var(--tone)">{{ dt ? `${vulnTotals.critical} / ${vulnTotals.high}` : '—' }}</div>
+        <div class="mt-1 text-[26px] font-semibold" style="color: var(--tone)">{{ dt ? `${vt.critical} / ${vt.high}` : '—' }}</div>
         <div class="text-[12px] text-muted">{{ projects.length ? `across ${projects.length} images` : 'Dependency-Track' }}</div>
       </div>
     </section>
@@ -107,14 +103,14 @@ const soonest = computed(() => certRows.value[0])
     </Panel>
 
     <section class="grid gap-3 lg:grid-cols-2">
-      <Panel title="fail2ban" :icon="ShieldAlert" :status="sec.status.value" :src="sec.data.value?.source" :error="sec.entry.value.error" not-connected-detail="Current bans per jail appear once the /api/security endpoint ships.">
-        <div v-if="jails.length" class="grid grid-cols-2 gap-2 p-4">
-          <div v-for="j in jails" :key="j.name" class="rounded-lg border border-line bg-surface-2 p-3">
-            <div class="font-mono text-[12.5px]">{{ j.name }}</div>
-            <div class="mt-1 text-[20px] font-semibold tnum">{{ j.banned ?? j.current ?? j.bans ?? 0 }}</div>
-            <div class="text-[11.5px] text-muted">banned now<span v-if="j.total != null"> · {{ j.total }} total</span></div>
+      <Panel title="fail2ban" :icon="ShieldAlert" :status="sec.status.value" :src="logsSrc" :error="sec.entry.value.error" not-connected-detail="Current bans per jail appear once the /api/security endpoint ships.">
+        <div v-if="jails.length" class="flex flex-wrap gap-2 px-4 pt-4">
+          <div v-for="j in jails" :key="j.name" class="rounded-lg border border-line bg-surface-2 px-3 py-2">
+            <div class="font-mono text-[12px] text-muted">{{ j.name }}</div>
+            <div class="text-[18px] font-semibold tnum">{{ j.n }} <span class="text-[11.5px] font-normal text-muted">bans 24 h</span></div>
           </div>
         </div>
+        <div class="px-4 pt-3 pb-1 text-[12px] font-medium text-muted">Banned now</div>
         <div v-if="bans.length" class="max-h-72 overflow-y-auto">
           <table class="tbl">
             <thead><tr><th>IP</th><th>Jail</th><th>Since</th></tr></thead>
@@ -127,22 +123,25 @@ const soonest = computed(() => certRows.value[0])
             </tbody>
           </table>
         </div>
-        <EmptyState v-if="!jails.length && !bans.length" compact title="No bans" detail="fail2ban has no active bans." />
+        <EmptyState v-else compact title="No active bans" detail="fail2ban is not banning anyone right now." />
       </Panel>
 
-      <Panel title="Authentication failures" :icon="KeyRound" :status="sec.status.value" :src="sec.data.value?.source">
-        <div v-if="authList.length" class="max-h-80 divide-y divide-line/60 overflow-y-auto">
+      <Panel title="Authentication failures" :icon="KeyRound" :status="sec.status.value" :src="logsSrc" sub="Postgres, 24 h">
+        <div v-if="authByNs.length" class="flex flex-wrap gap-2 px-4 pt-4">
+          <Badge v-for="[ns, n] in authByNs" :key="ns" tone="warn">{{ ns }} · {{ n }}</Badge>
+        </div>
+        <div v-if="authList.length" class="max-h-80 divide-y divide-line/60 overflow-y-auto pt-2">
           <div v-for="(a, i) in authList.slice(0, 50)" :key="i" class="flex items-center gap-3 px-4 py-2 text-[12.5px]">
             <span class="font-mono">{{ a.ip ?? a.source ?? '—' }}</span>
             <span class="text-muted">{{ a.service ?? a.user ?? a.jail ?? '' }}</span>
-            <span class="ml-auto text-muted">{{ a.at || a.time ? ago(a.at ?? a.time, now) : a.count ? `×${a.count}` : '' }}</span>
+            <span class="ml-auto text-muted tnum">{{ a.count != null ? `×${a.count}` : a.at || a.time ? ago(a.at ?? a.time, now) : '' }}</span>
           </div>
         </div>
-        <EmptyState v-else compact :title="authCount ? `${authCount} failures` : 'No failures'" :detail="authCount ? 'No per-event detail in this payload.' : 'No authentication failures recorded.'" />
+        <EmptyState v-else compact :title="authCount ? `${authCount} failures` : 'No failures'" :detail="authCount ? 'No per-source detail.' : 'No authentication failures in the last 24 h.'" />
       </Panel>
     </section>
 
-    <Panel title="Dependency-Track findings" :icon="Bug" :status="sec.status.value === 'ok' && !dt ? 'notConnected' : sec.status.value" :src="dt?.source" not-connected-detail="Per-image CVE counts appear once Dependency-Track is connected.">
+    <Panel title="Dependency-Track findings" :icon="Bug" :status="sec.status.value === 'ok' && !dt ? 'notConnected' : sec.status.value" :src="sec.data.value?.sources?.deptrack_projects ?? sec.data.value?.sources?.deptrack_portfolio" not-connected-detail="Per-image CVE counts appear once Dependency-Track is connected.">
       <template #actions>
         <span class="flex items-center gap-3 text-[11.5px] font-normal text-muted">
           <span class="flex items-center gap-1"><span class="tone-bad h-2 w-2 rounded-sm" style="background: var(--tone)" />critical</span>
