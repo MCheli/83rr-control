@@ -24,6 +24,7 @@ class KubeSource:
     def __init__(self) -> None:
         self._core = None
         self._custom = None
+        self._apps = None
         self._error: str | None = None
 
     def _clients(self):
@@ -36,6 +37,7 @@ class KubeSource:
                 config.load_kube_config()
             self._core = client.CoreV1Api()
             self._custom = client.CustomObjectsApi()
+            self._apps = client.AppsV1Api()
         return self._core, self._custom
 
     @staticmethod
@@ -58,6 +60,12 @@ class KubeSource:
     def nodes(self) -> list[dict]:
         core, _ = self._clients()
         return self._json(core.list_node(_preload_content=False)).get("items", [])
+
+    def replicasets(self) -> list[dict]:
+        """ReplicaSets, for when each Deployment's current revision was rolled out."""
+        self._clients()
+        resp = self._apps.list_replica_set_for_all_namespaces(_preload_content=False)
+        return self._json(resp).get("items", [])
 
     def warning_events(self) -> list[dict]:
         core, _ = self._clients()

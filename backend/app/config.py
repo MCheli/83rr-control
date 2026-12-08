@@ -24,6 +24,10 @@ class Settings:
     ntfy_token: str = field(default_factory=lambda: _env("CONTROL_NTFY_TOKEN", ""))
     ntfy_since: str = field(default_factory=lambda: _env("CONTROL_NTFY_SINCE", "72h"))
     cache_ttl: float = field(default_factory=lambda: float(_env("CONTROL_CACHE_TTL", "20")))
+    # The map refreshes faster than the overview, so its sources have their own cache.
+    map_cache_ttl: float = field(
+        default_factory=lambda: float(_env("CONTROL_MAP_CACHE_TTL", "10"))
+    )
     http_timeout: float = field(default_factory=lambda: float(_env("CONTROL_HTTP_TIMEOUT", "5")))
     static_dir: Path = field(
         default_factory=lambda: Path(

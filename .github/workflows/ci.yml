@@ -70,7 +70,7 @@ jobs:
           docker run -d --name app --read-only --tmpfs /tmp -p 8000:8000 "$IMAGE"
           for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:8000/healthz && break; sleep 1; done
           curl -fsS http://127.0.0.1:8000/healthz
-          for p in summary apps deploys workloads host alerts links; do
+          for p in summary apps deploys workloads host alerts links map; do
             curl -fsS "http://127.0.0.1:8000/api/$p" > /dev/null || { docker logs app; exit 1; }
           done
           curl -fsS http://127.0.0.1:8000/ | grep -q '/_nuxt/'

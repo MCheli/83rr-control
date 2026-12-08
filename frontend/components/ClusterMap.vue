@@ -1,0 +1,490 @@
+<script setup lang="ts">
+import { ago, bytes, cores, duration, rate, when } from '~/utils/format'
+import {
+  FRESH,
+  HEAT,
+  NO_DATA,
+  STATUS,
+  cellCenter,
+  hexPoints,
+  makeScale,
+  position,
+  rampColor,
+  spiral,
+  valueAt,
+  type Metric,
+  type Scale,
+} from '~/utils/honeycomb'
+
+const REFRESH_MS = 12_000
+
+const METRICS: { key: Metric; label: string; what: string }[] = [
+  { key: 'memory', label: 'Memory', what: 'Memory in use right now (working set). Brighter = more memory.' },
+  { key: 'cpu', label: 'CPU', what: 'CPU used over the last 2 minutes, in cores. Brighter = busier.' },
+  { key: 'network', label: 'Network', what: 'Traffic in + out over the last 2 minutes. Brighter = more traffic.' },
+  { key: 'health', label: 'Health', what: 'Green = running and ready, amber = starting or not ready, red = crashing or failed.' },
+  { key: 'restarts', label: 'Restarts', what: 'How many times the pod’s containers have restarted. Brighter = more restarts.' },
+  { key: 'deploy', label: 'Since deploy', what: 'Time since the running version was rolled out. Brighter = deployed more recently.' },
+]
+
+const data = ref<any>(null)
+const fetchError = ref<string | null>(null)
+const lastUpdated = ref<number | null>(null)
+const now = ref(Date.now())
+const metric = ref<Metric>('memory')
+const selectedUid = ref<string | null>(null)
+const hover = ref<{ pod: any; x: number; y: number } | null>(null)
+const stage = ref<HTMLElement | null>(null)
+const narrow = ref(false)
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/map', { cache: 'no-store' })
+    if (!r.ok) throw new Error(`/api/map: HTTP ${r.status}`)
+    data.value = await r.json()
+    fetchError.value = null
+  } catch (e: any) {
+    fetchError.value = `Could not load the map (${e?.message ?? e})`
+  }
+  lastUpdated.value = Date.now()
+}
+
+function onResize() {
+  narrow.value = window.innerWidth < 640
+}
+function onKey(e: KeyboardEvent) {
+  if (e.key === 'Escape') selectedUid.value = null
+}
+
+let refreshTimer: ReturnType<typeof setInterval> | undefined
+let clockTimer: ReturnType<typeof setInterval> | undefined
+onMounted(() => {
+  try {
+    const saved = localStorage.getItem('map-metric') as Metric | null
+    if (saved && METRICS.some((m) => m.key === saved)) metric.value = saved
+  } catch {}
+  onResize()
+  window.addEventListener('resize', onResize)
+  window.addEventListener('keydown', onKey)
+  refresh()
+  refreshTimer = setInterval(refresh, REFRESH_MS)
+  clockTimer = setInterval(() => (now.value = Date.now()), 5_000)
+})
+onBeforeUnmount(() => {
+  clearInterval(refreshTimer)
+  clearInterval(clockTimer)
+  window.removeEventListener('resize', onResize)
+  window.removeEventListener('keydown', onKey)
+})
+
+function setMetric(m: Metric) {
+  metric.value = m
+  try {
+    localStorage.setItem('map-metric', m)
+  } catch {}
+}
+
+const metricInfo = computed(() => METRICS.find((m) => m.key === metric.value)!)
+const allPods = computed<any[]>(() => (data.value?.namespaces ?? []).flatMap((ns: any) => ns.pods))
+const selected = computed(() => allPods.value.find((p) => p.uid === selectedUid.value) ?? null)
+
+function net(p: any): number | null {
+  if (p.net_rx_bytes_per_s == null && p.net_tx_bytes_per_s == null) return null
+  return (p.net_rx_bytes_per_s ?? 0) + (p.net_tx_bytes_per_s ?? 0)
+}
+
+function valueOf(p: any, m: Metric): number | null {
+  switch (m) {
+    case 'memory':
+      return p.memory_bytes
+    case 'cpu':
+      return p.cpu_cores
+    case 'network':
+      return net(p)
+    case 'restarts':
+      return p.restarts
+    case 'deploy':
+      return p.deploy_age_seconds
+    default:
+      return null
+  }
+}
+
+function fmt(v: number | null | undefined, m: Metric): string {
+  if (v == null) return '—'
+  switch (m) {
+    case 'memory':
+      return bytes(v)
+    case 'cpu':
+      return cores(v)
+    case 'network':
+      return rate(v)
+    case 'restarts':
+      return String(Math.round(v))
+    case 'deploy':
+      return duration(v)
+    default:
+      return String(v)
+  }
+}
+
+// Host-network pods (Plex, the registry) report the whole node's traffic, so
+// they are left out of the network scale instead of washing everything else out.
+function inScale(p: any, m: Metric) {
+  return !(m === 'network' && p.host_network)
+}
+
+const scale = computed<Scale | null>(() => {
+  if (metric.value === 'health') return null
+  const vals = allPods.value
+    .filter((p) => inScale(p, metric.value))
+    .map((p) => valueOf(p, metric.value))
+    .filter((v): v is number => v != null)
+  return makeScale(vals, metric.value)
+})
+
+function tileT(p: any): number | null {
+  if (!scale.value) return null
+  const v = valueOf(p, metric.value)
+  if (v == null) return null
+  if (!inScale(p, metric.value)) return 1
+  return position(v, scale.value)
+}
+
+function tileFill(p: any): string {
+  if (metric.value === 'health') return STATUS[p.health] ?? NO_DATA
+  const t = tileT(p)
+  if (t == null) return NO_DATA
+  return rampColor(metric.value === 'deploy' ? FRESH : HEAT, t)
+}
+
+function glows(p: any): boolean {
+  if (metric.value === 'health') return p.health === 'bad'
+  const t = tileT(p)
+  return t != null && t >= 0.88 && inScale(p, metric.value)
+}
+
+const legendStops = computed(() => {
+  const ramp = metric.value === 'deploy' ? FRESH : HEAT
+  return `linear-gradient(90deg, ${ramp.join(', ')})`
+})
+const legendTicks = computed(() => {
+  const s = scale.value
+  if (!s) return []
+  return [0, 0.5, 1].map((t) => fmt(valueAt(t, s), metric.value))
+})
+
+// ---------------------------------------------------------------- layout
+
+const size = computed(() => (narrow.value ? 13 : 19))
+const GAP = 0.9
+
+const clusters = computed(() => {
+  const r = size.value
+  const list = (data.value?.namespaces ?? []).map((ns: any) => {
+    const cells = spiral(ns.pods.length)
+    const centers = cells.map(([q, rr]) => cellCenter(q, rr, r))
+    const xs = centers.map((c) => c[0])
+    const ys = centers.map((c) => c[1])
+    const pad = r + 3
+    const minX = Math.min(...xs) - pad
+    const minY = Math.min(...ys) - pad
+    const width = Math.max(...xs) - Math.min(...xs) + 2 * pad
+    const height = Math.max(...ys) - Math.min(...ys) + 2 * pad
+    return {
+      name: ns.name,
+      apps: ns.apps,
+      memory: ns.memory_bytes,
+      count: ns.pods.length,
+      unhealthy: ns.pods.filter((p: any) => p.health === 'bad' || p.health === 'warn').length,
+      viewBox: `${minX.toFixed(1)} ${minY.toFixed(1)} ${width.toFixed(1)} ${height.toFixed(1)}`,
+      width,
+      height,
+      tiles: ns.pods.map((p: any, i: number) => ({
+        pod: p,
+        points: hexPoints(centers[i][0], centers[i][1], r * GAP),
+        cx: centers[i][0],
+        cy: centers[i][1],
+      })),
+    }
+  })
+  // Biggest groups first, then by name, so positions stay put between refreshes.
+  list.sort((a: any, b: any) => b.count - a.count || a.name.localeCompare(b.name))
+  return list
+})
+
+// ---------------------------------------------------------------- side lists
+
+const ranked = computed(() => {
+  if (metric.value === 'health') {
+    const order: Record<string, number> = { bad: 0, warn: 1 }
+    return allPods.value
+      .filter((p) => p.health === 'bad' || p.health === 'warn')
+      .sort((a, b) => order[a.health] - order[b.health] || a.name.localeCompare(b.name))
+      .slice(0, 10)
+  }
+  const m = metric.value
+  const measured = allPods.value.filter((p) => valueOf(p, m) != null)
+  measured.sort((a, b) =>
+    m === 'deploy' ? valueOf(a, m)! - valueOf(b, m)! : valueOf(b, m)! - valueOf(a, m)!,
+  )
+  return measured.slice(0, 10)
+})
+
+const counts = computed(() => {
+  const c = { ok: 0, warn: 0, bad: 0, done: 0 }
+  for (const p of allPods.value) c[p.health as keyof typeof c]++
+  return c
+})
+
+function sourceNote(src?: any): string | null {
+  if (!src) return null
+  if (!src.available) return `unavailable (${src.error ?? 'unknown error'})`
+  if (src.stale) return `showing last good data (${src.error ?? ''})`
+  return null
+}
+const notes = computed(() => {
+  const s = data.value?.sources
+  if (!s) return []
+  const out: string[] = []
+  const pods = sourceNote(s.pods)
+  if (pods) out.push(`Pods: ${pods}`)
+  const metrics = sourceNote(s.metrics)
+  if (metrics) out.push(`Usage metrics: ${metrics}`)
+  const apps = sourceNote(s.applications)
+  if (apps) out.push(`Argo CD apps: ${apps}`)
+  const rs = sourceNote(s.replicasets)
+  if (rs) out.push(`Deploy times: ${rs}`)
+  return out
+})
+
+// ---------------------------------------------------------------- interaction
+
+function onEnter(e: MouseEvent, pod: any) {
+  if (narrow.value) return
+  moveTip(e, pod)
+}
+function moveTip(e: MouseEvent, pod: any) {
+  const box = stage.value?.getBoundingClientRect()
+  if (!box) return
+  hover.value = { pod, x: e.clientX - box.left, y: e.clientY - box.top }
+}
+function select(pod: any) {
+  hover.value = null
+  selectedUid.value = selectedUid.value === pod.uid ? null : pod.uid
+}
+
+const tipStyle = computed(() => {
+  const h = hover.value
+  if (!h || !stage.value) return {}
+  const w = stage.value.clientWidth
+  const left = h.x + 260 > w ? h.x - 252 : h.x + 14
+  return { left: `${Math.max(4, left)}px`, top: `${h.y + 14}px` }
+})
+
+function healthWord(p: any): string {
+  return { ok: 'Healthy', warn: 'Not ready', bad: 'Failing', done: 'Completed' }[p.health as string] ?? p.health
+}
+function grafana(p: any): string {
+  return data.value?.grafana_url ?? 'https://dashboard.ops.markcheli.com'
+}
+</script>
+
+<template>
+  <div class="map-tab">
+    <!-- Glow filter shared by every tile SVG on the page. -->
+    <svg width="0" height="0" style="position: absolute" aria-hidden="true">
+      <defs>
+        <filter id="tile-glow" x="-60%" y="-60%" width="220%" height="220%">
+          <feGaussianBlur stdDeviation="4" result="b" />
+          <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+        </filter>
+        <pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+          <line x1="0" y1="0" x2="0" y2="5" stroke="rgba(13,16,21,0.55)" stroke-width="2" />
+        </pattern>
+      </defs>
+    </svg>
+
+    <div class="map-stage" ref="stage" @mouseleave="hover = null">
+      <div class="map-head">
+        <div class="map-title">
+          <strong>Cluster map</strong>
+          <span v-if="data" class="dim">
+            {{ data.totals.pods }} pods · {{ data.namespaces.length }} namespaces
+            <template v-if="data.metrics_available"> · {{ bytes(data.totals.memory_bytes) }} memory · {{ cores(data.totals.cpu_cores) }} cores</template>
+          </span>
+        </div>
+        <div class="map-updated dim">
+          <span class="live-dot" :class="{ off: fetchError }" />
+          {{ fetchError ? 'offline' : lastUpdated ? `live · updated ${ago(new Date(lastUpdated).toISOString(), now)}` : 'loading…' }}
+        </div>
+      </div>
+
+      <div class="metric-bar" role="tablist" aria-label="Colour tiles by">
+        <button
+          v-for="m in METRICS"
+          :key="m.key"
+          role="tab"
+          :aria-selected="metric === m.key"
+          :class="{ on: metric === m.key }"
+          @click="setMetric(m.key)"
+        >
+          {{ m.label }}
+        </button>
+      </div>
+
+      <div class="legend-row">
+        <div class="legend" v-if="metric === 'health'">
+          <span class="sw" :style="{ background: STATUS.ok }" /> Healthy {{ counts.ok }}
+          <span class="sw" :style="{ background: STATUS.warn }" /> Not ready {{ counts.warn }}
+          <span class="sw" :style="{ background: STATUS.bad }" /> Failing {{ counts.bad }}
+          <span class="sw" :style="{ background: STATUS.done }" /> Completed {{ counts.done }}
+        </div>
+        <div class="legend" v-else>
+          <div class="ramp-wrap">
+            <div class="ramp" :style="{ background: legendStops }" />
+            <div class="ticks"><span v-for="(t, i) in legendTicks" :key="i">{{ t }}</span></div>
+          </div>
+          <span class="sw nodata" /> <span class="dim">no data</span>
+          <template v-if="metric === 'network'"><span class="sw hatched" /> <span class="dim">host network (node-wide)</span></template>
+        </div>
+        <div class="legend-what dim">{{ metricInfo.what }}</div>
+      </div>
+
+      <div v-if="fetchError" class="map-banner bad">{{ fetchError }}</div>
+      <div v-for="n in notes" :key="n" class="map-banner">{{ n }}</div>
+      <div v-if="data && metric !== 'health' && metric !== 'restarts' && metric !== 'deploy' && !data.metrics_available" class="map-banner">
+        No usage metrics from Prometheus right now, so tiles show no data for this view.
+      </div>
+
+      <div class="map-body">
+        <div class="honeycomb">
+          <figure v-for="c in clusters" :key="c.name" class="cluster">
+            <svg
+              :viewBox="c.viewBox"
+              :width="c.width"
+              :height="c.height"
+              role="img"
+              :aria-label="`Namespace ${c.name}: ${c.count} pods`"
+            >
+              <g
+                v-for="t in c.tiles"
+                :key="t.pod.uid"
+                class="tile"
+                :class="{ sel: t.pod.uid === selectedUid, done: t.pod.health === 'done' }"
+                @mouseenter="onEnter($event, t.pod)"
+                @mousemove="onEnter($event, t.pod)"
+                @mouseleave="hover = null"
+                @click="select(t.pod)"
+              >
+                <polygon
+                  :points="t.points"
+                  :style="{ fill: tileFill(t.pod) }"
+                  :filter="glows(t.pod) ? 'url(#tile-glow)' : undefined"
+                  class="hex"
+                  :class="{ nodata: tileFill(t.pod) === NO_DATA }"
+                />
+                <polygon v-if="metric === 'network' && t.pod.host_network" :points="t.points" fill="url(#hatch)" pointer-events="none" />
+                <circle v-if="t.pod.health === 'bad' && metric !== 'health'" :cx="t.cx" :cy="t.cy" :r="size * 0.22" class="alarm" pointer-events="none" />
+              </g>
+            </svg>
+            <figcaption>
+              <span class="ns">{{ c.name }}</span>
+              <span class="dim">{{ c.count }} pod{{ c.count === 1 ? '' : 's' }}<template v-if="c.memory"> · {{ bytes(c.memory) }}</template></span>
+              <span v-if="c.unhealthy" class="warnmark">{{ c.unhealthy }} need{{ c.unhealthy === 1 ? 's' : '' }} attention</span>
+            </figcaption>
+          </figure>
+          <div v-if="data && !clusters.length" class="dim" style="padding: 24px">No pods to show.</div>
+          <div v-if="!data && !fetchError" class="dim" style="padding: 24px">Loading the cluster…</div>
+        </div>
+
+        <aside class="ranked">
+          <div class="ranked-title">
+            {{ metric === 'health' ? 'Needs attention' : metric === 'deploy' ? 'Most recently deployed' : `Biggest by ${metricInfo.label.toLowerCase()}` }}
+          </div>
+          <ol v-if="ranked.length">
+            <li v-for="p in ranked" :key="p.uid" @click="select(p)" :class="{ sel: p.uid === selectedUid }">
+              <span class="sw" :style="{ background: tileFill(p) }" />
+              <span class="rn">{{ p.app }}<span class="dim"> · {{ p.namespace }}</span></span>
+              <span class="rv">{{ metric === 'health' ? p.status : fmt(valueOf(p, metric), metric) }}<span v-if="metric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
+            </li>
+          </ol>
+          <div v-else class="dim small">{{ metric === 'health' ? 'Every pod is healthy.' : 'No data yet.' }}</div>
+          <div v-if="metric === 'network' && ranked.some((p) => p.host_network)" class="dim small" style="margin-top: 6px">* host-network pod: the number is the whole node’s traffic.</div>
+          <p class="explain dim small">
+            Each hexagon is a <strong>pod</strong>: one running copy of an app. Pods are grouped by
+            <strong>namespace</strong>, the folder each app is deployed into. Hover a tile for numbers, click it for details.
+          </p>
+        </aside>
+      </div>
+
+      <!-- Hover tooltip -->
+      <div v-if="hover" class="tip" :style="tipStyle">
+        <div class="tip-name">{{ hover.pod.app }} <span class="dim">· {{ hover.pod.namespace }}</span></div>
+        <div class="mono dim tip-pod">{{ hover.pod.name }}</div>
+        <div class="tip-main" v-if="metric !== 'health'">
+          {{ metricInfo.label }}: <strong>{{ fmt(valueOf(hover.pod, metric), metric) }}</strong>
+          <span v-if="metric === 'network' && hover.pod.host_network" class="dim"> (node-wide)</span>
+        </div>
+        <div class="tip-grid">
+          <span>Status</span><span><span class="dot" :style="{ background: STATUS[hover.pod.health] }" /> {{ hover.pod.status }} · {{ hover.pod.ready }} ready</span>
+          <span>Memory</span><span>{{ bytes(hover.pod.memory_bytes) }}<span v-if="hover.pod.memory_limit_bytes" class="dim"> of {{ bytes(hover.pod.memory_limit_bytes) }}</span></span>
+          <span>CPU</span><span>{{ cores(hover.pod.cpu_cores) }}</span>
+          <span>Network</span><span>↓ {{ rate(hover.pod.net_rx_bytes_per_s) }} ↑ {{ rate(hover.pod.net_tx_bytes_per_s) }}</span>
+          <span>Restarts</span><span>{{ hover.pod.restarts }}</span>
+          <span>Deployed</span><span>{{ duration(hover.pod.deploy_age_seconds) }} ago</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Details panel -->
+    <Transition name="slide">
+      <aside v-if="selected" class="details" role="dialog" :aria-label="`Details for ${selected.name}`">
+        <div class="d-head">
+          <div>
+            <div class="d-app">{{ selected.app }}</div>
+            <div class="mono dim d-pod">{{ selected.name }}</div>
+          </div>
+          <button class="d-close" @click="selectedUid = null" aria-label="Close">✕</button>
+        </div>
+        <div class="d-status">
+          <span class="dot big" :style="{ background: STATUS[selected.health] }" />
+          <strong>{{ healthWord(selected) }}</strong>
+          <span class="dim">· {{ selected.status }} · {{ selected.ready }} containers ready</span>
+        </div>
+
+        <div class="d-stats">
+          <div><div class="k">Memory</div><div class="v">{{ bytes(selected.memory_bytes) }}</div><div class="dim small" v-if="selected.memory_limit_bytes">limit {{ bytes(selected.memory_limit_bytes) }}</div></div>
+          <div><div class="k">CPU</div><div class="v">{{ cores(selected.cpu_cores) }}</div><div class="dim small">{{ selected.cpu_limit_cores ? `limit ${cores(selected.cpu_limit_cores)}` : 'cores' }}</div></div>
+          <div><div class="k">Network in</div><div class="v">{{ rate(selected.net_rx_bytes_per_s) }}</div></div>
+          <div><div class="k">Network out</div><div class="v">{{ rate(selected.net_tx_bytes_per_s) }}</div></div>
+        </div>
+        <div v-if="selected.host_network" class="d-note">Uses the host’s network, so its traffic numbers are for the whole server, not just this pod.</div>
+
+        <dl class="d-list">
+          <dt>Namespace</dt><dd>{{ selected.namespace }}</dd>
+          <dt>App</dt><dd>{{ selected.app }} <span class="dim small">({{ selected.app_source === 'argocd' ? 'Argo CD application' : selected.app_source === 'label' ? 'from pod labels' : 'namespace name' }})</span></dd>
+          <template v-if="selected.argocd"><dt>Argo CD</dt><dd>{{ selected.argocd.sync }} · {{ selected.argocd.health }}<span class="dim small" v-if="selected.argocd.last_deployed"> · last sync {{ ago(selected.argocd.last_deployed, now) }}</span></dd></template>
+          <dt>Node</dt><dd>{{ selected.node ?? '—' }}</dd>
+          <dt>Owner</dt><dd>{{ selected.owner ?? '—' }}<span v-if="selected.revision" class="dim small"> · revision {{ selected.revision }}</span></dd>
+          <dt>Age</dt><dd>{{ duration(selected.age_seconds) }} <span class="dim small">(started {{ when(selected.created) }})</span></dd>
+          <dt>Deployed</dt><dd>{{ duration(selected.deploy_age_seconds) }} ago <span class="dim small">({{ when(selected.deployed_at) }}{{ selected.deploy_source === 'replicaset' ? '' : ', pod start' }})</span></dd>
+          <dt>Restarts</dt><dd>{{ selected.restarts }}<span v-if="selected.last_restart" class="dim small"> · last {{ ago(selected.last_restart, now) }}</span></dd>
+        </dl>
+
+        <div class="d-sub">Containers</div>
+        <div v-for="c in selected.containers" :key="c.name" class="d-container">
+          <div><span class="dot" :style="{ background: c.ready ? STATUS.ok : c.state === 'terminated' && selected.health === 'done' ? STATUS.done : STATUS.warn }" /> <strong>{{ c.name }}</strong> <span class="dim small">{{ c.reason ?? c.state ?? '' }} · {{ c.restarts }} restarts</span></div>
+          <div class="mono dim small img">{{ c.image }}</div>
+        </div>
+
+        <div class="d-links">
+          <a v-if="selected.argocd_url" :href="selected.argocd_url" target="_blank" rel="noopener">Open in Argo CD ↗</a>
+          <a :href="grafana(selected)" target="_blank" rel="noopener">Grafana dashboards ↗</a>
+        </div>
+        <div class="dim small" style="margin-top: 10px">Read-only view. Nothing here changes the cluster.</div>
+      </aside>
+    </Transition>
+    <div v-if="selected && narrow" class="scrim" @click="selectedUid = null" />
+  </div>
+</template>
