@@ -91,10 +91,10 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
             if not isinstance(params, dict):
                 raise ValueError
         except ValueError:
-            aid = audit.record(user, app_name, action, {}, "", "refused", "body is not a JSON object")
+            detail = "body is not a JSON object"
+            aid = audit.record(user, app_name, action, {}, "", "refused", detail)
             return JSONResponse(
-                {"audit_id": aid, "status": "error", "detail": "body is not a JSON object"},
-                status_code=400,
+                {"audit_id": aid, "status": "error", "detail": detail}, status_code=400
             )
         result = engine.run(user, app_name, action, params)
         log.info("%s %s/%s -> %s %s", user, app_name, action, result.status, result.audit_id)

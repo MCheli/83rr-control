@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from .auth import register as register_auth
 from .config import settings
 from .dashboard import Dashboard
 from .data import DataBoard
@@ -64,6 +65,9 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     @app.get("/api/map")
     def cluster_map() -> dict:
         return board().map()
+
+    # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
+    register_auth(app)
 
     @app.get("/api/{rest:path}", include_in_schema=False)
     def api_not_found(rest: str) -> JSONResponse:

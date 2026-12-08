@@ -83,7 +83,9 @@ class Settings:
             dict.fromkeys(ALWAYS_PROTECTED + _list("CONTROL_ACTIONS_PROTECTED", ()))
         )
     )
-    argocd_namespace: str = field(default_factory=lambda: _env("CONTROL_ACTIONS_ARGOCD_NS", "argocd"))
+    argocd_namespace: str = field(
+        default_factory=lambda: _env("CONTROL_ACTIONS_ARGOCD_NS", "argocd")
+    )
     db_path: Path = field(
         default_factory=lambda: Path(_env("CONTROL_ACTIONS_DB", "/data/audit.db"))
     )
