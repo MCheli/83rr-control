@@ -68,7 +68,15 @@ onBeforeUnmount(() => window.removeEventListener('hashchange', onHash))
         </button>
       </nav>
       <span class="spacer" />
-      <button @click="cycleTheme" :title="`Theme: ${theme}`">{{ theme === 'auto' ? 'Auto' : theme === 'dark' ? 'Dark' : 'Light' }}</button>
+      <button
+        class="theme-btn"
+        @click="cycleTheme"
+        :title="`Colour theme: ${theme === 'auto' ? 'follows your system setting' : theme}. Click to switch (auto → dark → light).`"
+        :aria-label="`Colour theme: ${theme}. Click to switch.`"
+      >
+        <span aria-hidden="true">{{ theme === 'auto' ? '◐' : theme === 'dark' ? '☾' : '☀' }}</span>
+        Theme: {{ theme }}
+      </button>
     </header>
 
     <ClusterMap v-if="tab === 'map'" />

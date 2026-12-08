@@ -231,6 +231,34 @@ const ranked = computed(() => {
   return measured.slice(0, 10)
 })
 
+// What tells pods of one app apart: the workload name without the app prefix
+// (deptrack-apiserver -> "apiserver"), plus the pod name's last segment when
+// two listed pods would still read the same (replicas of one Deployment).
+function role(p: any): string {
+  const workload = (p.owner ?? '').split('/').pop() ?? ''
+  const short = workload.startsWith(`${p.app}-`) ? workload.slice(p.app.length + 1) : workload
+  return short && short !== p.app ? short : ''
+}
+function suffix(p: any): string {
+  return (p.name ?? '').split('-').pop() ?? ''
+}
+const rankedLabels = computed(() => {
+  const base = new Map<string, string>()
+  const seen = new Map<string, number>()
+  for (const p of ranked.value) {
+    const key = `${p.app}|${role(p)}|${p.namespace}`
+    base.set(p.uid, key)
+    seen.set(key, (seen.get(key) ?? 0) + 1)
+  }
+  const out: Record<string, string> = {}
+  for (const p of ranked.value) {
+    const parts = [role(p)]
+    if (seen.get(base.get(p.uid)!)! > 1) parts.push(suffix(p))
+    out[p.uid] = parts.filter(Boolean).join(' ')
+  }
+  return out
+})
+
 const counts = computed(() => {
   const c = { ok: 0, warn: 0, bad: 0, done: 0 }
   for (const p of allPods.value) c[p.health as keyof typeof c]++
@@ -291,7 +319,7 @@ function grafana(p: any): string {
 </script>
 
 <template>
-  <div class="map-tab">
+  <div class="map-tab" :class="{ split: selected && !narrow }">
     <!-- Glow filter shared by every tile SVG on the page. -->
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
@@ -405,7 +433,7 @@ function grafana(p: any): string {
           <ol v-if="ranked.length">
             <li v-for="p in ranked" :key="p.uid" @click="select(p)" :class="{ sel: p.uid === selectedUid }">
               <span class="sw" :style="{ background: tileFill(p) }" />
-              <span class="rn">{{ p.app }}<span class="dim"> · {{ p.namespace }}</span></span>
+              <span class="rn" :title="`${p.namespace}/${p.name}`">{{ p.app }}<span v-if="rankedLabels[p.uid]" class="role"> {{ rankedLabels[p.uid] }}</span><span v-if="p.namespace !== p.app" class="dim"> · {{ p.namespace }}</span></span>
               <span class="rv">{{ metric === 'health' ? p.status : fmt(valueOf(p, metric), metric) }}<span v-if="metric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
             </li>
           </ol>
