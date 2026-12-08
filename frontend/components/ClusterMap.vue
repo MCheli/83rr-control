@@ -96,6 +96,19 @@ function podKey(p: any): string {
   return `${p.namespace}/${p.name}`
 }
 
+// Ranked rows that would still read the same (replicas of one workload) get the
+// pod name's last segment, so two "deptrack-apiserver" rows can be told apart.
+const rankedSuffix = computed(() => {
+  const key = (p: any) => `${p.namespace}/${workload(p)}`
+  const seen = new Map<string, number>()
+  for (const p of ranked.value) seen.set(key(p), (seen.get(key(p)) ?? 0) + 1)
+  const out: Record<string, string> = {}
+  for (const p of ranked.value) {
+    if (seen.get(key(p))! > 1) out[p.uid] = p.name.split('-').pop() ?? ''
+  }
+  return out
+})
+
 // ?pod=<namespace>/<name> opens that pod's details, so a view can be linked.
 const wantedPod = ref<string | null>(null)
 const router = useRouter()
@@ -333,7 +346,7 @@ function grafana(p: any): string {
 </script>
 
 <template>
-  <div class="map-tab">
+  <div class="map-tab" :class="{ split: selected && !narrow }">
     <!-- Glow filter shared by every tile SVG on the page. -->
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
@@ -447,7 +460,7 @@ function grafana(p: any): string {
           <ol v-if="ranked.length">
             <li v-for="p in ranked" :key="p.uid" @click="select(p)" :class="{ sel: p.uid === selectedUid }">
               <span class="sw" :style="{ background: tileFill(p) }" />
-              <span class="rn" :title="podKey(p)">{{ label(p).main }}<span v-if="label(p).sub" class="dim"> · {{ label(p).sub }}</span></span>
+              <span class="rn" :title="podKey(p)">{{ label(p).main }}<span v-if="rankedSuffix[p.uid]" class="mono suffix"> {{ rankedSuffix[p.uid] }}</span><span v-if="label(p).sub" class="dim"> · {{ label(p).sub }}</span></span>
               <span class="rv">{{ metric === 'health' ? p.status : fmt(valueOf(p, metric), metric) }}<span v-if="metric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
             </li>
           </ol>
@@ -602,16 +615,12 @@ function grafana(p: any): string {
   gap: 6px;
 }
 
+/* Wraps onto a second line on a phone, so every metric stays visible. */
 .metric-bar {
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
   margin: 12px 0 10px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  -webkit-overflow-scrolling: touch;
-}
-.metric-bar::-webkit-scrollbar {
-  display: none;
 }
 .metric-bar button {
   flex: none;
@@ -705,7 +714,7 @@ function grafana(p: any): string {
 
 .map-body {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 260px;
+  grid-template-columns: minmax(0, 1fr) 290px;
   gap: 16px;
   margin-top: 8px;
 }
@@ -816,6 +825,10 @@ function grafana(p: any): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ranked .suffix {
+  color: var(--m-dim);
+  font-size: 11.5px;
 }
 .ranked .rv {
   font-variant-numeric: tabular-nums;
@@ -1022,6 +1035,35 @@ function grafana(p: any): string {
 
 @media (max-width: 900px) {
   .map-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* On a wide screen the open details panel takes its own column and the map
+   reflows narrower beside it, instead of covering the right-hand tiles. */
+@media (min-width: 901px) {
+  .map-tab.split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 380px;
+    gap: 16px;
+    align-items: start;
+  }
+  .map-tab.split .details {
+    position: sticky;
+    top: 68px; /* below the layout's 56px sticky header */
+    right: auto;
+    bottom: auto;
+    z-index: auto;
+    width: auto;
+    max-height: calc(100vh - 80px);
+    border: 1px solid var(--m-border);
+    border-radius: 12px;
+    box-shadow: none;
+  }
+}
+/* Not enough width for map + ranked list + panel: the list moves under the map. */
+@media (min-width: 901px) and (max-width: 1599px) {
+  .map-tab.split .map-body {
     grid-template-columns: minmax(0, 1fr);
   }
 }
