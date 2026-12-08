@@ -12,6 +12,7 @@ from .sources import KubeSource, NtfySource, PrometheusSource
 
 MOUNTS = ["/", "/data", "/storage"]
 POD_SLICE = 'id=~".*kubepods.*-pod[0-9a-f_]+\\\\.slice"'
+NET_FILTER = 'pod!="",interface!~"lo|veth.*|cni.*|flannel.*"'
 
 # Read-only links out. LAN-only tools go through the edge nginx's *.ops names,
 # which the LAN can reach (their NodePorts refuse LAN devices); Argo CD has no
@@ -68,12 +69,14 @@ class Dashboard:
         ntfy: NtfySource | None = None,
         cache: SourceCache | None = None,
         now: Callable[[], datetime] = _now,
+        map_cache: SourceCache | None = None,
     ) -> None:
         self.settings = settings
         self.kube = kube or KubeSource()
         self.prom = prom or PrometheusSource(settings)
         self.ntfy = ntfy or NtfySource(settings)
         self.cache = cache or SourceCache(settings.cache_ttl)
+        self.map_cache = map_cache or SourceCache(settings.map_cache_ttl)
         self.now = now
 
     # ------------------------------------------------------------ raw, cached
@@ -98,6 +101,15 @@ class Dashboard:
 
     def _alerts_raw(self) -> Result:
         return self.cache.get("ntfy.alerts", self.ntfy.messages)
+
+    def _map_pods_raw(self) -> Result:
+        return self.map_cache.get("map.pods", self.kube.pods)
+
+    def _map_replicasets_raw(self) -> Result:
+        return self.map_cache.get("map.replicasets", self.kube.replicasets)
+
+    def _map_usage_raw(self) -> Result:
+        return self.map_cache.get("map.usage", self._query_map_usage)
 
     # ------------------------------------------------------------ Prometheus
 
@@ -193,6 +205,35 @@ class Dashboard:
                     usage.setdefault(uid, {})[key] = float(r["value"][1])
         return usage
 
+    def _query_map_usage(self) -> dict:
+        """Map metrics: CPU and memory by pod UID, network by (namespace, pod).
+
+        Rates are over 2m so the map follows changes within a refresh or two.
+        Network counters sit on the pod's sandbox container, so they are summed
+        per pod label; loopback and the node's bridge/veth ends are left out.
+        """
+        cpu = self.prom.query(f"rate(container_cpu_usage_seconds_total{{{POD_SLICE}}}[2m])")
+        mem = self.prom.query(f"container_memory_working_set_bytes{{{POD_SLICE}}}")
+        by_uid: dict[str, dict] = {}
+        for series, key in ((cpu, "cpu_cores"), (mem, "memory_bytes")):
+            for r in series:
+                uid = views.pod_uid_from_cgroup(r["metric"].get("id", ""))
+                if uid:
+                    by_uid.setdefault(uid, {})[key] = float(r["value"][1])
+        network: dict[tuple[str, str], dict] = {}
+        for direction in ("receive", "transmit"):
+            series = self.prom.query(
+                f"sum by (namespace, pod) (rate(container_network_{direction}_bytes_total"
+                f"{{{NET_FILTER}}}[2m]))"
+            )
+            for r in series:
+                m = r["metric"]
+                key = (m.get("namespace", ""), m.get("pod", ""))
+                network.setdefault(key, {})["rx" if direction == "receive" else "tx"] = float(
+                    r["value"][1]
+                )
+        return {"by_uid": by_uid, "network": network}
+
     # ------------------------------------------------------------ views
 
     def _pods(self) -> tuple[list[dict] | None, Result]:
@@ -282,6 +323,55 @@ class Dashboard:
 
     def links(self) -> dict:
         return {"links": LINKS}
+
+    def map(self) -> dict:
+        """One entry per pod, grouped by namespace, for the honeycomb map."""
+        pods_raw = self._map_pods_raw()
+        rs_raw = self._map_replicasets_raw()
+        apps_raw = self._apps_raw()
+        usage_raw = self._map_usage_raw()
+        now = self.now()
+        index = views.AppIndex(apps_raw.data or [])
+        rs = views.replicaset_index(rs_raw.data or [])
+        usage = usage_raw.data or {}
+        by_uid, network = usage.get("by_uid") or {}, usage.get("network") or {}
+
+        namespaces: dict[str, list[dict]] = {}
+        for pod in pods_raw.data or []:
+            tile = views.map_pod_view(pod, now, index, rs, by_uid, network)
+            namespaces.setdefault(tile["namespace"], []).append(tile)
+
+        def total(key: str) -> float:
+            return sum(t[key] or 0 for ts in namespaces.values() for t in ts)
+
+        return {
+            "generated_at": views.iso(now),
+            "sources": {
+                "pods": pods_raw.meta(),
+                "replicasets": rs_raw.meta(),
+                "applications": apps_raw.meta(),
+                "metrics": usage_raw.meta(),
+            },
+            "metrics_available": bool(by_uid),
+            "network_available": bool(network),
+            "argocd_base": views.ARGOCD_APP_URL.format(""),
+            "grafana_url": "https://dashboard.ops.markcheli.com",
+            "totals": {
+                "pods": sum(len(ts) for ts in namespaces.values()),
+                "memory_bytes": total("memory_bytes"),
+                "cpu_cores": total("cpu_cores"),
+            },
+            "namespaces": [
+                {
+                    "name": ns,
+                    "apps": sorted({t["app"] for t in ts}),
+                    "memory_bytes": sum(t["memory_bytes"] or 0 for t in ts),
+                    "cpu_cores": sum(t["cpu_cores"] or 0 for t in ts),
+                    "pods": sorted(ts, key=lambda t: (t["app"], t["name"])),
+                }
+                for ns, ts in sorted(namespaces.items())
+            ],
+        }
 
     def summary(self) -> dict:
         apps = self.apps()

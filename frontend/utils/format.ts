@@ -28,6 +28,10 @@ export function bytes(n?: number | null): string {
   return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`
 }
 
+export function rate(n?: number | null): string {
+  return n == null ? '—' : `${bytes(n)}/s`
+}
+
 export function pct(n?: number | null): string {
   return n == null ? '—' : `${n.toFixed(0)}%`
 }

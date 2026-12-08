@@ -55,6 +55,10 @@ def create_app(dashboard: Dashboard | None = None) -> FastAPI:
     def links() -> dict:
         return board().links()
 
+    @app.get("/api/map")
+    def cluster_map() -> dict:
+        return board().map()
+
     @app.get("/api/{rest:path}", include_in_schema=False)
     def api_not_found(rest: str) -> JSONResponse:
         return JSONResponse({"detail": "not found"}, status_code=404)

@@ -83,7 +83,7 @@ def pod(name="ntfy-6d5f7c9b8-x2x2x", namespace="ntfy", restarts=0, ready=True, w
         "status": {
             "phase": "Running",
             "containerStatuses": [
-                {"ready": ready, "restartCount": restarts, "state": state, "lastState": last_state}
+                {"name": "ntfy", "ready": ready, "restartCount": restarts, "state": state, "lastState": last_state}
             ],
         },
     }
@@ -113,13 +113,24 @@ EVENT = {
 }
 
 
+REPLICASET = {
+    "metadata": {
+        "name": "ntfy-6d5f7c9b8",
+        "namespace": "ntfy",
+        "creationTimestamp": "2026-12-07T13:55:00Z",
+        "annotations": {"deployment.kubernetes.io/revision": "7"},
+    }
+}
+
+
 class FakeKube:
-    def __init__(self, apps=None, pods=None, nodes=None, events=None, fail=()):
+    def __init__(self, apps=None, pods=None, nodes=None, events=None, replicasets=None, fail=()):
         self.data = {
             "applications": apps if apps is not None else [application(), application("tasks", "OutOfSync", "Degraded")],
             "pods": pods if pods is not None else [pod(), pod("tasks-1", "tasks", restarts=4, waiting="CrashLoopBackOff", uid="u-2")],
             "nodes": nodes if nodes is not None else [NODE],
             "warning_events": events if events is not None else [EVENT],
+            "replicasets": replicasets if replicasets is not None else [REPLICASET],
         }
         self.fail = set(fail)
         self.calls = {k: 0 for k in self.data}
@@ -142,6 +153,9 @@ class FakeKube:
     def warning_events(self):
         return self._get("warning_events")
 
+    def replicasets(self):
+        return self._get("replicasets")
+
 
 def prom_handler(request: httpx.Request) -> httpx.Response:
     q = request.url.params.get("query", "")
@@ -156,6 +170,10 @@ def prom_handler(request: httpx.Request) -> httpx.Response:
         return vec(sample(100, mountpoint="/"), sample(1000, mountpoint="/data"), sample(4000, mountpoint="/storage"))
     if "node_filesystem_avail_bytes" in q:
         return vec(sample(50, mountpoint="/"), sample(100, mountpoint="/data"), sample(2000, mountpoint="/storage"))
+    if "container_network_receive_bytes_total" in q:
+        return vec(sample(2048, namespace="ntfy", pod="ntfy-6d5f7c9b8-x2x2x"))
+    if "container_network_transmit_bytes_total" in q:
+        return vec(sample(4096, namespace="ntfy", pod="ntfy-6d5f7c9b8-x2x2x"))
     if "container_cpu_usage_seconds_total" in q:
         return vec(sample(0.25, id=f"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod{POD_UID.replace('-', '_')}.slice"))
     if "container_memory_working_set_bytes" in q:
@@ -217,6 +235,7 @@ def make_dashboard(kube=None, token="tk_test", prom=prom_handler, ntfy=ntfy_hand
         ntfy=NtfySource(settings, httpx.Client(transport=httpx.MockTransport(ntfy))),
         cache=SourceCache(20),
         now=lambda: NOW,
+        map_cache=SourceCache(10),
     )
 
 

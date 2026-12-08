@@ -283,6 +283,215 @@ def deploys_view(apps: list[dict], limit: int = 100) -> list[dict]:
     return entries[:limit]
 
 
+# ---------------------------------------------------------------- map
+
+ARGOCD_APP_URL = "https://argocd.ops.markcheli.com/applications/argocd/{}"
+APP_LABELS = (
+    "app.kubernetes.io/instance",
+    "argocd.argoproj.io/instance",
+    "app.kubernetes.io/name",
+    "app",
+)
+_QUANTITY = {
+    "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4,
+    "k": 1e3, "K": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "m": 1e-3,
+}
+
+
+def parse_quantity(value: str | int | float | None) -> float | None:
+    """Kubernetes quantity (`512Mi`, `250m`, `2`) -> float, or None."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    for suffix in sorted(_QUANTITY, key=len, reverse=True):
+        if text.endswith(suffix):
+            try:
+                return float(text[: -len(suffix)]) * _QUANTITY[suffix]
+            except ValueError:
+                return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _sum_limits(containers: list[dict], resource: str) -> float | None:
+    """Pod limit for a resource; None unless every container sets one."""
+    values = [
+        parse_quantity(((c.get("resources") or {}).get("limits") or {}).get(resource))
+        for c in containers
+    ]
+    if not values or any(v is None for v in values):
+        return None
+    return sum(values)
+
+
+class AppIndex:
+    """Finds the Argo CD application a pod belongs to.
+
+    First by the workload (namespace, kind, name) in the app's resource list,
+    then by namespace when only one app deploys workloads there.
+    """
+
+    def __init__(self, apps: list[dict]) -> None:
+        self.by_workload: dict[tuple[str, str, str], str] = {}
+        by_ns: dict[str, set[str]] = {}
+        self.info: dict[str, dict] = {}
+        for app in apps:
+            name = app.get("metadata", {}).get("name")
+            status = app.get("status") or {}
+            history = sorted(
+                (h.get("deployedAt") for h in status.get("history") or [] if h.get("deployedAt")),
+                reverse=True,
+            )
+            op = status.get("operationState") or {}
+            self.info[name] = {
+                "sync": (status.get("sync") or {}).get("status", "Unknown"),
+                "health": (status.get("health") or {}).get("status", "Unknown"),
+                "last_deployed": history[0] if history else op.get("finishedAt"),
+            }
+            for r in status.get("resources") or []:
+                if r.get("kind") in WORKLOAD_KINDS and r.get("namespace"):
+                    self.by_workload[(r["namespace"], r["kind"], r.get("name", ""))] = name
+            for ns in app_workload_namespaces(app):
+                by_ns.setdefault(ns, set()).add(name)
+        self.by_namespace = {
+            ns: next(iter(names)) for ns, names in by_ns.items() if len(names) == 1
+        }
+
+    def find(self, namespace: str, owner: str | None) -> str | None:
+        if owner and "/" in owner:
+            kind, name = owner.split("/", 1)
+            app = self.by_workload.get((namespace, kind, name))
+            if app:
+                return app
+        return self.by_namespace.get(namespace)
+
+
+def _health(view: dict) -> str:
+    """ok / warn / bad / done: one word for the tile colour in the health view."""
+    if view["phase"] == "Succeeded":
+        return "done"
+    if view["phase"] == "Failed" or view["restarting"] or view["status"] in BAD_WAITING:
+        return "bad"
+    if not view["is_ready"] or view["status"] in ("Pending", "Terminating", "Unknown"):
+        return "warn"
+    return "ok"
+
+
+def _container_views(spec: dict, status: dict) -> list[dict]:
+    statuses = {c.get("name"): c for c in status.get("containerStatuses") or []}
+    out = []
+    for c in spec.get("containers") or []:
+        st = statuses.get(c.get("name")) or {}
+        state = st.get("state") or {}
+        state_name = next(iter(state), None)
+        out.append(
+            {
+                "name": c.get("name"),
+                "image": c.get("image", ""),
+                "ready": bool(st.get("ready")),
+                "restarts": int(st.get("restartCount", 0)),
+                "state": state_name,
+                "reason": (state.get(state_name) or {}).get("reason") if state_name else None,
+                "memory_limit_bytes": parse_quantity(
+                    ((c.get("resources") or {}).get("limits") or {}).get("memory")
+                ),
+            }
+        )
+    return out
+
+
+def map_pod_view(
+    pod: dict,
+    now: datetime,
+    apps: AppIndex,
+    rs_created: "RsIndex",
+    usage: dict[str, dict],
+    network: dict[tuple[str, str], dict],
+) -> dict:
+    """One map tile: identity, health, deploy age and live usage of a pod."""
+    view = pod_view(pod, now)
+    meta = pod.get("metadata", {})
+    spec = pod.get("spec", {})
+    status = pod.get("status", {})
+    labels = meta.get("labels") or {}
+    namespace = view["namespace"]
+
+    app = apps.find(namespace, view["owner"])
+    app_source = "argocd" if app else None
+    if not app:
+        app = next((labels[k] for k in APP_LABELS if labels.get(k)), None)
+        app_source = "label" if app else "namespace"
+        app = app or namespace
+
+    # When the running revision was rolled out: the ReplicaSet behind a
+    # Deployment is created once per rollout; other pods are recreated on one.
+    deployed_at, revision, deploy_source = None, None, "pod"
+    ref = next(iter(meta.get("ownerReferences") or []), {})
+    if ref.get("kind") == "ReplicaSet":
+        deployed_at, revision = rs_created.get((namespace, ref.get("name", "")), (None, None))
+        if deployed_at:
+            deploy_source = "replicaset"
+    if not deployed_at:
+        deployed_at = parse_time(meta.get("creationTimestamp"))
+
+    u = usage.get(view["uid"]) or {}
+    n = network.get((namespace, view["name"])) or {}
+    containers = spec.get("containers") or []
+    argo = apps.info.get(app) if app_source == "argocd" else None
+    return {
+        "uid": view["uid"],
+        "name": view["name"],
+        "namespace": namespace,
+        "app": app,
+        "app_source": app_source,
+        "argocd_url": ARGOCD_APP_URL.format(app) if app_source == "argocd" else None,
+        "argocd": argo,
+        "phase": view["phase"],
+        "status": view["status"],
+        "ready": view["ready"],
+        "is_ready": view["is_ready"],
+        "health": _health(view),
+        "restarts": view["restarts"],
+        "last_restart": view["last_restart"],
+        "restarting": view["restarting"],
+        "created": view["created"],
+        "age_seconds": view["age_seconds"],
+        "deployed_at": iso(deployed_at),
+        "deploy_age_seconds": int((now - deployed_at).total_seconds()) if deployed_at else None,
+        "deploy_source": deploy_source,
+        "revision": revision,
+        "owner": view["owner"],
+        "node": view["node"],
+        "host_network": bool(spec.get("hostNetwork")),
+        "images": view["images"],
+        "containers": _container_views(spec, status),
+        "memory_bytes": u.get("memory_bytes"),
+        "memory_limit_bytes": _sum_limits(containers, "memory"),
+        "cpu_cores": u.get("cpu_cores"),
+        "cpu_limit_cores": _sum_limits(containers, "cpu"),
+        "net_rx_bytes_per_s": n.get("rx"),
+        "net_tx_bytes_per_s": n.get("tx"),
+    }
+
+
+RsIndex = dict[tuple[str, str], tuple[datetime | None, str | None]]
+
+
+def replicaset_index(replicasets: list[dict]) -> RsIndex:
+    """(namespace, name) -> (creation time, Deployment revision) for each ReplicaSet."""
+    out: RsIndex = {}
+    for rs in replicasets:
+        meta = rs.get("metadata", {})
+        revision = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision")
+        out[(meta.get("namespace", ""), meta.get("name", ""))] = (
+            parse_time(meta.get("creationTimestamp")),
+            revision,
+        )
+    return out
+
+
 # ---------------------------------------------------------------- Prometheus
 
 POD_SLICE_RE = re.compile(r"pod([0-9a-f_]{36})\.slice$")
