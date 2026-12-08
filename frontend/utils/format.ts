@@ -60,12 +60,22 @@ export function tone(status?: string | null): string {
     case 'Running':
     case 'Succeeded':
     case 'True':
+    case 'up':
+    case 'ok':
+    case 'success':
+    case 'succeeded':
+    case 'passed':
       return 'ok'
     case 'OutOfSync':
     case 'Progressing':
     case 'Pending':
     case 'Suspended':
     case 'Terminating':
+    case 'pending':
+    case 'paused':
+    case 'running':
+    case 'warning':
+    case 'stale':
       return 'warn'
     case 'Degraded':
     case 'Missing':
@@ -74,10 +84,66 @@ export function tone(status?: string | null): string {
     case 'CrashLoopBackOff':
     case 'ImagePullBackOff':
     case 'ErrImagePull':
+    case 'down':
+    case 'error':
+    case 'failed':
+    case 'failure':
       return 'bad'
     default:
       return 'muted'
   }
+}
+
+export function worst(...tones: string[]): string {
+  if (tones.includes('bad')) return 'bad'
+  if (tones.includes('warn')) return 'warn'
+  if (tones.includes('ok')) return 'ok'
+  return 'muted'
+}
+
+export function num(n?: number | null, digits = 0): string {
+  if (n == null || Number.isNaN(n)) return '—'
+  return n.toLocaleString(undefined, { maximumFractionDigits: digits, minimumFractionDigits: digits })
+}
+
+/** "ghcr.io/mcheli/app=ghcr.io/mcheli/app:latest@sha256:abcd…" → "app:latest@abcd123" */
+export function shortImage(img?: string | null): string {
+  if (!img) return '—'
+  const ref = img.includes('=') ? img.split('=').pop()! : img
+  const last = ref.split('/').pop()!
+  const [nameTag, digest] = last.split('@')
+  return digest ? `${nameTag}@${digest.replace('sha256:', '').slice(0, 7)}` : nameTag
+}
+
+export function dayKey(iso?: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+export function dayLabel(key: string): string {
+  const today = dayKey(new Date().toISOString())
+  const y = new Date(Date.now() - 86400_000)
+  if (key === today) return 'Today'
+  if (key === dayKey(y.toISOString())) return 'Yesterday'
+  const [yy, mm, dd] = key.split('-').map(Number)
+  return new Date(yy, mm - 1, dd).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })
+}
+
+export function clock(iso?: string | null): string {
+  if (!iso) return '—'
+  return new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+}
+
+/** Accepts ISO strings or unix seconds/millis. */
+export function toIso(v?: string | number | null): string | null {
+  if (v == null || v === '') return null
+  if (typeof v === 'number') return new Date(v < 1e12 ? v * 1000 : v).toISOString()
+  return v
+}
+
+export function upper(s?: string | null): string {
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : ''
 }
 
 export function level(n?: number | null, warn = 75, bad = 90): string {

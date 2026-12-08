@@ -4,12 +4,19 @@
   "type": "module",
   "scripts": {
     "dev": "nuxt dev",
+    "dev:live": "CONTROL_API_TARGET=http://192.168.1.179:30220 nuxt dev --port 3300 --host 127.0.0.1",
     "build": "nuxt generate",
     "build:check": "node scripts/check-build.mjs",
     "postinstall": "nuxt prepare"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "@lucide/vue": "1.77.0",
+    "@tailwindcss/vite": "^4.3.5",
     "nuxt": "^3.17.0",
+    "tailwindcss": "^4.3.5",
+    "uplot": "^1.6.32",
     "vue": "^3.5.0"
   }
 }

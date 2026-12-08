@@ -1,0 +1,104 @@
+// ntfy alerts → grouped incidents. A "failed: X" and a later "recovered: X" share a key, so the
+// group's latest message tells whether it is still active.
+
+export interface Alert {
+  id: string
+  time: string
+  epoch: number
+  title?: string | null
+  message?: string | null
+  priority: number
+  tags?: string[]
+  click?: string | null
+  source?: string | null
+}
+
+export interface AlertGroup {
+  key: string
+  title: string
+  latest: Alert
+  first: Alert
+  count: number
+  maxPriority: number
+  resolved: boolean
+  source: string
+  items: Alert[]
+}
+
+const RECOVERY = /\b(recovered|resolved|back up|is up|succeeded again|ok again)\b|✅/i
+const NOISE = /\b(failed|failing|recovered|resolved|firing|alerting|down|up|again|is|back)\b|\[(firing|resolved)(:\d+)?\]|[✅❌⚠️🔥]/gi
+
+export function isRecovery(a: Alert): boolean {
+  return RECOVERY.test(a.title ?? '') || (a.tags ?? []).some((t) => t === 'white_check_mark' || t === 'heavy_check_mark' || t === 'resolved')
+}
+
+export function alertKey(a: Alert): string {
+  return (a.title ?? a.message ?? '').replace(NOISE, ' ').replace(/[:\-–]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+}
+
+/** Best-effort sender: ntfy tags first (cron, grafana, kuma, …), then words in the title. */
+export function alertSource(a: Alert): string {
+  if (a.source) return a.source
+  const known = ['cron', 'grafana', 'opensearch', 'kuma', 'uptime-kuma', 'dependency-track', 'deptrack', 'watchtower', 'ups', 'nut', 'backup', 'fail2ban', 'argocd', 'k8s']
+  const tags = (a.tags ?? []).map((t) => t.toLowerCase())
+  for (const k of known) if (tags.includes(k)) return normalizeSource(k)
+  const t = `${a.title ?? ''}`.toLowerCase()
+  if (t.includes('cron job')) return 'cron'
+  if (t.includes('[firing') || t.includes('grafana')) return 'grafana'
+  if (t.includes('monitor') || t.includes('opensearch')) return 'opensearch'
+  if (t.includes('kuma') || /\b(down|up)\b/.test(t)) return 'uptime-kuma'
+  if (t.includes('dependency') || t.includes('cve')) return 'dependency-track'
+  if (t.includes('ups') || t.includes('battery')) return 'ups'
+  if (t.includes('backup')) return 'backup'
+  if (t.includes('watchtower') || t.includes('image updater')) return 'updates'
+  return 'other'
+}
+
+function normalizeSource(k: string): string {
+  if (k === 'kuma') return 'uptime-kuma'
+  if (k === 'deptrack') return 'dependency-track'
+  if (k === 'nut') return 'ups'
+  return k
+}
+
+export function groupAlerts(list: Alert[]): AlertGroup[] {
+  const map = new Map<string, AlertGroup>()
+  const sorted = [...list].sort((a, b) => b.epoch - a.epoch)
+  for (const a of sorted) {
+    const key = alertKey(a) || a.id
+    let g = map.get(key)
+    if (!g) {
+      g = { key, title: a.title || 'Alert', latest: a, first: a, count: 0, maxPriority: 0, resolved: isRecovery(a), source: alertSource(a), items: [] }
+      map.set(key, g)
+    }
+    g.items.push(a)
+    g.count++
+    g.first = a
+    if (!isRecovery(a)) {
+      g.maxPriority = Math.max(g.maxPriority, a.priority)
+      if (isRecovery(g.latest) && g.title === g.latest.title) g.title = a.title || g.title
+    }
+  }
+  return [...map.values()]
+}
+
+export function priorityTone(p: number): string {
+  return p >= 5 ? 'bad' : p >= 4 ? 'bad' : p >= 3 ? 'warn' : p >= 2 ? 'info' : 'muted'
+}
+
+export function priorityLabel(p: number): string {
+  return ['', 'min', 'low', 'default', 'high', 'urgent'][p] ?? `p${p}`
+}
+
+/** Counts per hour for the last `hours` hours: [ts, count]. */
+export function hourlyCounts(list: Alert[], hours = 24, nowMs = Date.now()): [number, number][] {
+  const end = Math.floor(nowMs / 3600_000) * 3600
+  const out: [number, number][] = []
+  for (let i = hours - 1; i >= 0; i--) out.push([end - i * 3600, 0])
+  for (const a of list) {
+    const b = Math.floor(a.epoch / 3600) * 3600
+    const slot = out.find((x) => x[0] === b)
+    if (slot) slot[1]++
+  }
+  return out
+}
