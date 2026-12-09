@@ -92,8 +92,9 @@ namespace (the label under each group gives its pod count and memory).
   (Prometheus `node_boot_time_seconds`) and the pod is ready again. After the
   Dec 9 2026 kernel-update reboot every pod had one restart and the map went
   red; now a reboot leaves it green, and pods still not ready or crashing
-  stay amber/red. The raw count stays in `restarts` (the Restarts view);
-  `boot_restart` marks a pod whose last restart was the boot. Without
+  stay amber/red. The raw count stays in `restarts`; `boot_restart` marks a
+  pod whose last restart was the boot, and the Restarts view colours by
+  `restarts - 1` for those (never below 0), so a reboot doesn't light it up. Without
   Prometheus every recent restart counts, as before. The same flag feeds
   `/api/summary` (`pods.restarting`, plus `boot_restarted` and
   `node_boot_at`) and the MCP connector's `control_summary`.
@@ -119,10 +120,15 @@ namespace (the label under each group gives its pod count and memory).
 honeycomb (the default) and a 3D view of the same pods, ported from the
 ambient display's Cluster 3D slide: each pod is a hexagonal column whose
 height is its memory (log scale) and whose colour follows the metric buttons.
-A pulsing ring at a column's foot means the pod is restarting now (in the
-Restarts view: every pod that ever restarted; faster = more), a light
-beam means not ready (amber) or failing (red), and a ◆ hangs over a namespace
-that alerts named in the last 24 h. Drag to turn (right- or shift-drag to
+Healthy, settled pods have no ring, in every colour view. A red ring pulsing
+fast at a column's foot means the pod is restarting now (`restarting`: a
+back-off or a real restart in the last hour, not the node booting); one slow
+teal ring means its workload was rolled out in the last 30 minutes
+(`deployed_at`; finished Jobs and anything created in the boot window don't
+count). A light beam means not ready (amber) or failing (red), and a ◆ hangs
+over a namespace that alerts named in the last 24 h. Nothing else in the scene
+moves on its own (no floor sweep or scan bands), so motion always means one of
+these. Drag to turn (right- or shift-drag to
 pan), scroll or pinch to zoom, click or tap a column for the same details
 panel. **Auto tour** drifts the camera between the namespaces that most need
 a look, as on the ambient display; any drag stops it. The choice is

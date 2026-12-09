@@ -4,10 +4,13 @@
 // web/slides/server3d.js), with the camera under the user's control and an optional auto tour.
 //   height        memory in use (log scale)
 //   colour        whatever the page's metric buttons pick (the 2D map's colours)
-//   pulsing ring  a pod restarting now (the API's `restarting`, which leaves out the restarts a node
-//                 boot causes); in the Restarts colour view every pod that ever restarted; faster = more
+//   red ring      fast double pulse at the foot: a pod restarting now (the API's `restarting`, which leaves
+//                 out the restarts a node boot causes); the same in every colour view, rate fixed
+//   teal ring     one slow ring: its workload was rolled out in the last 30 min (utils/map3d recentlyDeployed;
+//                 not finished Jobs, not pods the node boot recreated). Healthy, settled pods have no ring.
 //   beam          a light beam up from a pod that's not ready (amber) or failing (red)
 //   ◆ marker      over a namespace that alerts mentioned in the last 24 h
+// Nothing else moves on its own (no floor sweep, no scan bands up the columns): motion always means one of these.
 // While the auto tour is on, an info panel on the right says what the stop is (utils/nsInfo.ts): at a namespace
 // its description, pods and health, memory and CPU, restarts, last deploy, Argo CD state, age and its alert
 // incidents with their triage notes; at an overview stop the whole server. The camera keeps the namespace in the
@@ -18,7 +21,7 @@
 import * as THREE from '../vendor/three/three.module.min.js'
 import { ago, bytes, cores, duration } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
-import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringed, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
+import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 
@@ -95,8 +98,6 @@ void main() {
   float top = step(0.5, n.y);
   float diff = 0.38 + 0.62 * max(dot(n, normalize(vec3(0.45, 0.85, 0.3))), 0.0);
   vec3 c = vCol * diff * mix(0.35 + 0.65 * vY, 1.25, top);
-  float band = 1.0 - smoothstep(0.0, 0.06, abs(fract(vW.y * 0.6 - uTime * 0.35) - 0.5) - 0.44);
-  c += vCol * band * 0.22 * (1.0 - top);
   vec3 V = normalize(uCam - vW);
   c += vCol * pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.55;
   c += vCol * vFx.x * (0.35 + 0.25 * sin(uTime * 3.0));
@@ -120,18 +121,25 @@ void main() {
   float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
   gl_FragColor = vec4(vCol * (0.35 + 0.65 * vY) * (1.0 - fog), 1.0);
 }`
+// aRing: rate (cycles/s), phase, how far it grows; the slow teal ring fades in and out, the red one starts bright.
 const RING_VS = `
-attribute vec2 aPos; attribute float aRate; attribute float aPhase;
-uniform float uTime; varying float vA;
+attribute vec2 aPos; attribute vec3 aRing; attribute vec3 aCol;
+uniform float uTime; varying float vA; varying vec3 vCol;
 void main() {
-  float k = fract(uTime * aRate + aPhase);
-  vA = (1.0 - k) * (1.0 - k);
-  vec3 p = position * (1.0 + k * 1.5);
+  float k = fract(uTime * aRing.x + aRing.y);
+  vA = aRing.z > 2.0 ? sin(3.14159 * k) : (1.0 - k) * (1.0 - k);
+  vCol = aCol;
+  vec3 p = position * (1.0 + k * aRing.z);
   gl_Position = projectionMatrix * viewMatrix * vec4(p.x + aPos.x, 0.04, p.z + aPos.y, 1.0);
 }`
 const RING_FS = `
-uniform vec3 uCol; varying float vA;
-void main() { gl_FragColor = vec4(uCol * vA, 1.0); }`
+varying float vA; varying vec3 vCol;
+void main() { gl_FragColor = vec4(vCol * vA, 1.0); }`
+// Red: two rings 0.4 s apart, 1.25 pulses/s. Teal: one ring every 4 s, growing further.
+const RINGS = {
+  restarting: { col: [1, 0.3, 0.2], rate: 1.25, grow: 1.5, phases: [0, 0.5] },
+  deployed: { col: [0.15, 0.85, 0.75], rate: 0.25, grow: 2.6, phases: [0] },
+} as const
 const BEAM_VS = `
 attribute vec2 aPos; attribute float aBase; attribute vec3 aCol; attribute float aR;
 varying vec3 vCol; varying float vY;
@@ -171,9 +179,7 @@ void main() {
   float d = length(vW.xz - uFocus.xz);
   float fade = 1.0 - smoothstep(uFar * 0.25, uFar, d);
   float minor = grid(vW.xz / 2.0, 1.0), major = grid(vW.xz / 10.0, 1.4);
-  float r = mod(uTime * 9.0, 70.0);
-  float sweep = (1.0 - smoothstep(0.0, 1.8, abs(d - r))) * (1.0 - r / 70.0);
-  vec3 c = uBg + vec3(0.05, 0.42, 0.5) * (minor * 0.22 + major * 0.5) * fade + vec3(0.2, 0.8, 0.95) * sweep * 0.22 * fade;
+  vec3 c = uBg + vec3(0.05, 0.42, 0.5) * (minor * 0.22 + major * 0.5) * fade;
   gl_FragColor = vec4(c, 1.0);
 }`
 
@@ -313,27 +319,26 @@ function build() {
     add(new THREE.Mesh(g, mats.pad))
   }
 
-  // Restart rings: two expanding rings per pod that is restarting (every pod that has restarted in the
-  // Restarts view); the pulse speeds up with the count.
-  const restarting = cells.filter((c) => ringed(c.pod, props.metric))
-  if (restarting.length) {
-    const m = restarting.length * 2
+  // Rings (utils/map3d ringKind, the same in every colour view): red and fast for a pod restarting now,
+  // one slow teal ring for a workload rolled out in the last 30 min; none for the rest.
+  const ringList = cells.flatMap((c, i) => {
+    const kind = ringKind(c.pod, props.map)
+    return kind ? RINGS[kind].phases.map((ph) => ({ c, ring: RINGS[kind], ph: ph + ((i * 0.137) % 1) })) : []
+  })
+  if (ringList.length) {
+    const m = ringList.length
     const rp = new Float32Array(m * 2)
-    const rr = new Float32Array(m)
-    const rph = new Float32Array(m)
-    restarting.forEach((c, i) => {
-      for (const k of [0, 1]) {
-        const j = i * 2 + k
-        rp[j * 2] = c.x
-        rp[j * 2 + 1] = c.z
-        rr[j] = 0.25 + 0.22 * Math.log2(1 + c.pod.restarts)
-        rph[j] = k * 0.5 + ((i * 0.137) % 1)
-      }
+    const rr = new Float32Array(m * 3)
+    const rc = new Float32Array(m * 3)
+    ringList.forEach(({ c, ring, ph }, j) => {
+      rp.set([c.x, c.z], j * 2)
+      rr.set([ring.rate, ph, ring.grow], j * 3)
+      rc.set(ring.col, j * 3)
     })
     const g = keep(new THREE.InstancedBufferGeometry().copy(ringBase))
     g.setAttribute('aPos', new THREE.InstancedBufferAttribute(rp, 2))
-    g.setAttribute('aRate', new THREE.InstancedBufferAttribute(rr, 1))
-    g.setAttribute('aPhase', new THREE.InstancedBufferAttribute(rph, 1))
+    g.setAttribute('aRing', new THREE.InstancedBufferAttribute(rr, 3))
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(rc, 3))
     g.instanceCount = m
     add(new THREE.Mesh(g, mats.ring))
   }
@@ -885,7 +890,7 @@ onMounted(() => {
   mats.ring = new THREE.ShaderMaterial({
     vertexShader: RING_VS,
     fragmentShader: RING_FS,
-    uniforms: { uTime: common.uTime, uCol: { value: new THREE.Vector3(1, 0.35, 0.22) } },
+    uniforms: { uTime: common.uTime },
     ...additive,
     side: THREE.DoubleSide,
   })
@@ -977,7 +982,7 @@ watch(
       const byUid = new Map(list.flatMap((ns: any) => ns.pods.map((p: any) => [p.uid, p])))
       const changed = built.cells.some((c) => {
         const p = byUid.get(c.pod.uid)
-        return p.health !== c.pod.health || p.restarts !== c.pod.restarts || p.restarting !== c.pod.restarting
+        return p.health !== c.pod.health || ringKind(p, props.map) !== ringKind(c.pod, props.map)
       })
       if (!changed) {
         const mem = makeScale(list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((x: any) => x != null), 'memory')
@@ -994,13 +999,10 @@ watch(
     countAlerts()
   },
 )
-// Into or out of the Restarts view the rings change (raw counts there, `restarting` elsewhere).
+// Rings don't depend on the colour view, so a new metric only recolours.
 watch(
   () => props.metric,
-  (m, prev) => {
-    if (built && built.cells.some((c) => ringed(c.pod, m) !== ringed(c.pod, prev))) build()
-    else recolour()
-  },
+  () => recolour(),
 )
 watch(() => props.selectedUid, (uid) => focusPod(uid))
 watch(touring, (on) => emit('touring', on), { immediate: true })
@@ -1108,7 +1110,9 @@ defineExpose({ resetView, toggleTour })
     </Transition>
     <div v-if="!lite" class="m3-hud m3-key">
       <span><i>▮</i>height = memory (log scale)</span>
-      <span><i style="color: #ff5a3c">◎</i>{{ metric === 'restarts' ? 'pulsing ring = restarts (all time)' : 'pulsing ring = restarting now' }}</span>
+      <span><i style="color: #ff5a3c">◎</i>fast red ring = restarting now</span>
+      <span><i style="color: #2fd9bf">◎</i>slow teal ring = deployed in the last 30 min</span>
+      <span v-if="metric === 'restarts'"><i>▮</i>colour = restarts, not counting the reboot's</span>
       <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
       <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
     </div>

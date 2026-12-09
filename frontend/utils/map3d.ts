@@ -114,13 +114,60 @@ export function worldLayout<N extends { name: string; pods: any[] }>(namespaces:
   }
 }
 
+type RingPod = {
+  restarts?: number | null
+  boot_restart?: boolean | null
+  restarting?: boolean | null
+  health?: string | null
+  owner?: string | null
+  deployed_at?: string | null
+  deploy_age_seconds?: number | null
+}
+/** The node's last boot, from /api/map: restarts and pod (re)creations inside its settle window are the boot. */
+export type BootInfo = { node_boot_at?: string | null; boot_settle_seconds?: number | null } | null | undefined
+
+/** A rollout this recent gets the slow teal "just deployed" ring. */
+export const DEPLOY_RING_S = 30 * 60
+const BOOT_SETTLE_DEFAULT_S = 15 * 60
+
 /**
- * Whether a pod gets the pulsing restart ring. After a node boot every pod has restarted once, so the
- * rings follow the API's `restarting` (which leaves out boot restarts once the pod is ready again);
- * the Restarts colour view is about the raw counts and rings every pod that has ever restarted.
+ * Restarts that count in the Restarts colour view: a node reboot restarts every container once, so the
+ * restart a boot caused is left out (never below 0). The raw count stays in the details panel.
  */
-export function ringed(pod: { restarts?: number | null; restarting?: boolean | null }, metric: string): boolean {
-  return metric === 'restarts' ? (pod.restarts ?? 0) > 0 : !!pod.restarting
+export function countedRestarts(pod: RingPod): number {
+  return Math.max(0, (pod.restarts ?? 0) - (pod.boot_restart ? 1 : 0))
+}
+
+/**
+ * Whether the pod's workload was rolled out in the last 30 minutes (deployed_at is the ReplicaSet's creation
+ * for a Deployment, the pod's own otherwise). Finished Jobs aren't deploys, and anything created inside the
+ * boot window counts as the reboot recreating it, not as a deploy (the map can't tell an image change there).
+ */
+export function recentlyDeployed(pod: RingPod, boot?: BootInfo): boolean {
+  const age = pod.deploy_age_seconds
+  if (age == null || age < 0 || age > DEPLOY_RING_S) return false
+  if (pod.health === 'done' || (pod.owner ?? '').startsWith('Job/')) return false
+  const bootAt = boot?.node_boot_at ? Date.parse(boot.node_boot_at) : NaN
+  const at = pod.deployed_at ? Date.parse(pod.deployed_at) : NaN
+  if (Number.isFinite(bootAt)) {
+    if (!Number.isFinite(at)) return false
+    const settle = (boot?.boot_settle_seconds ?? BOOT_SETTLE_DEFAULT_S) * 1000
+    if (at >= bootAt && at <= bootAt + settle) return false
+  }
+  return true
+}
+
+/**
+ * The ring at a pod's foot, the same in every colour view; healthy, settled pods have none.
+ *   'restarting'  red, fast double pulse: the API's `restarting` (a back-off now or a real restart in the
+ *                 last hour; restarts a node boot causes are left out once the pod is ready again)
+ *   'deployed'    one slow teal ring: rolled out in the last 30 minutes (recentlyDeployed)
+ * Not ready / failing stay beams and alerts the ◆ marker: they get no ring.
+ */
+export type RingKind = 'restarting' | 'deployed' | null
+export function ringKind(pod: RingPod, boot?: BootInfo): RingKind {
+  if (pod.restarting) return 'restarting'
+  return recentlyDeployed(pod, boot) ? 'deployed' : null
 }
 
 /** Tour stops in order of interest: failing first, then not ready, then alerts, then biggest by memory. */
