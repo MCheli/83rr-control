@@ -3,6 +3,7 @@ import hashlib
 import json
 import re
 import secrets
+import time
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -16,7 +17,7 @@ from sqlalchemy.pool import StaticPool
 from app import mcp_server, signing
 from app.actions_api import ActionsClient
 from app.alerts import NtfyReader
-from app.auth import AuthSettings
+from app.auth import SESSION_COOKIE, AuthSettings, seal
 from app.main import create_app
 
 BASE = "https://control.markcheli.com"
@@ -263,6 +264,19 @@ def test_oauth_sign_in_refuses_other_accounts(env):
     client, _ = env
     _, _, r = _sign_in(client, "g-other")
     assert r.status_code == 302 and "error=access_denied" in r.headers["location"]
+
+
+def test_mcp_callback_leaves_page_session_alone(env):
+    client, _ = env
+    now = time.time()
+    client.cookies.set(SESSION_COOKIE, seal(b"s" * 40, "session", {
+        "e": EMAIL, "c": "csrf-1", "i": int(now), "r": int(now), "x": now + 3600}))
+    _, _, r = _sign_in(client, "g-mark")
+    assert r.status_code == 302 and r.headers["location"].startswith(CLAUDE)
+    assert not any(c.startswith((SESSION_COOKIE + "=", "cp_oauth="))
+                   for c in r.headers.get_list("set-cookie"))
+    me = client.get("/api/me").json()
+    assert me["signed_in"] and me["csrf_token"] == "csrf-1"
 
 
 def test_page_login_still_falls_through(env):
