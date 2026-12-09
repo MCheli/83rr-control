@@ -21,6 +21,7 @@ from app.auth import (
     AuthSettings,
     GoogleOIDC,
     pkce_challenge,
+    safe_next,
     seal,
     unseal,
 )
@@ -226,13 +227,120 @@ def test_login_is_same_window_navigation():
     for f in root.rglob("*.vue"):
         if "node_modules" in f.parts:
             continue
-        for tag in re.findall(r"<a\b[^>]*/auth/login[^>]*>", f.read_text()):
+        for tag in re.findall(r"<a\b[^>]*(?:/auth/login|loginHref)[^>]*>", f.read_text()):
             hits += 1
             assert "target=" not in tag, f"{f}: {tag}"
-    assert hits
+    assert hits >= 3
+    composable = (root / "composables" / "useAuth.ts").read_text()
+    assert "/auth/login?next=${encodeURIComponent(route.fullPath" in composable
     for f in [*root.rglob("*.vue"), *root.rglob("*.ts")]:
         if "node_modules" not in f.parts and ".nuxt" not in f.parts:
-            assert not re.search(r"window\.open\([^)]*auth/login", f.read_text()), f
+            text = f.read_text()
+            assert not re.search(r"window\.open\([^)]*(auth/login|loginHref)", text), f
+
+
+# ---- return path (?next=) -------------------------------------------------
+
+@pytest.mark.parametrize("value", [
+    "/", "/mobile", "/apps/tasks-demo?tab=logs", "/activity#top", "/mobile?x=%2F%2Fevil",
+])
+def test_safe_next_accepts_same_origin_paths(value):
+    assert safe_next(value) == value
+
+
+@pytest.mark.parametrize("value", [
+    None, "", "mobile", "//evil.example", "//evil.example/mobile", "/\\evil.example",
+    "\\\\evil.example", "/mob\\ile", "https://evil.example/", "javascript:alert(1)",
+    "http:/evil.example", "/\t/evil.example", "/\n/evil.example", "/mobile\r\nX: y",
+    "/ /evil.example", "/\x00", "/café", " /mobile", "/auth/login?next=/x",
+    "/auth/callback", "/auth", "/" + "a" * 2000,
+])
+def test_safe_next_refuses_everything_else(value):
+    assert safe_next(value) == "/"
+
+
+def test_sign_in_returns_to_next(setup):
+    client, google, _, _ = setup
+    r = client.get("/auth/login", params={"next": "/mobile"}, follow_redirects=False)
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    assert "mobile" not in r.headers["location"]  # never sent to Google
+    google.challenge = q["code_challenge"][0]
+    google.make = lambda: id_token(q["nonce"][0])
+    r = client.get("/auth/callback", params={"code": "c", "state": q["state"][0]},
+                   follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/mobile"
+    assert client.get("/api/me").json()["signed_in"]
+
+
+@pytest.mark.parametrize("hostile", [
+    "//evil.example", "/\\evil.example", "https://evil.example", "/auth/login",
+])
+def test_hostile_next_falls_back_to_root(setup, hostile):
+    client, google, _, _ = setup
+    r = client.get("/auth/login", params={"next": hostile}, follow_redirects=False)
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    google.challenge = q["code_challenge"][0]
+    google.make = lambda: id_token(q["nonce"][0])
+    r = client.get("/auth/callback", params={"code": "c", "state": q["state"][0]},
+                   follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/"
+
+
+def test_tampered_next_in_cookie_not_followed(setup):
+    # Even a validly sealed cookie with a bad target (not possible via /auth/login)
+    # is re-checked at the callback.
+    client, google, _, _ = setup
+    client.cookies.set(OAUTH_COOKIE, seal(SECRET, "oauth", {
+        "s": "st", "v": "v" * 64, "n": "nn", "t": "//evil.example", "x": time.time() + 60}))
+    google.challenge = pkce_challenge("v" * 64)
+    google.make = lambda: id_token("nn")
+    r = client.get("/auth/callback", params={"code": "c", "state": "st"},
+                   follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/"
+
+
+def _links(page: str) -> dict:
+    pairs = re.findall(r'<a [^>]*href="([^"]*)"[^>]*>([^<]+)</a>', page)
+    return {text: href for href, text in pairs}
+
+
+def test_denied_page_has_try_again_and_back(setup):
+    client, google, _, _ = setup
+    r = client.get("/auth/login", params={"next": "/mobile"}, follow_redirects=False)
+    q = parse_qs(urlparse(r.headers["location"]).query)
+    google.challenge = q["code_challenge"][0]
+    google.make = lambda: id_token(q["nonce"][0], email="someone@example.com")
+    r = client.get("/auth/callback", params={"code": "c", "state": q["state"][0]})
+    assert r.status_code == 403 and r.headers["content-type"].startswith("text/html")
+    assert "<script" not in r.text and "someone@example.com" not in r.text
+    assert _links(r.text) == {"Try again": "/auth/login?next=%2Fmobile",
+                              "Back to the page": "/mobile"}
+
+
+def test_bad_state_page_has_links(setup):
+    client, *_ = setup
+    r = client.get("/auth/callback", params={"code": "c", "state": "forged"})
+    assert r.status_code == 400 and "Sign-in expired" in r.text
+    assert _links(r.text) == {"Try again": "/auth/login?next=%2F", "Back to the page": "/"}
+
+
+def test_google_error_is_escaped_with_links(setup):
+    client, *_ = setup
+    client.get("/auth/login", params={"next": "/activity"}, follow_redirects=False)
+    r = client.get("/auth/callback", params={"error": '<b>"x"</b>'})
+    assert r.status_code == 400 and "<b>" not in r.text and "&lt;b&gt;" in r.text
+    assert _links(r.text)["Back to the page"] == "/activity"
+
+
+def test_unconfigured_login_page_keeps_next():
+    client = TestClient(create_app(make_dashboard()))
+    client.app.state.auth_settings = AuthSettings(client_id="", client_secret="",
+                                                  allowed_emails=(), session_secret=b"")
+    r = client.get("/auth/login", params={"next": "//evil.example"}, follow_redirects=False)
+    assert r.status_code == 503 and _links(r.text)["Back to the page"] == "/"
+    r = client.get("/auth/login", params={"next": "/mobile"}, follow_redirects=False)
+    assert _links(r.text) == {"Try again": "/auth/login?next=%2Fmobile",
+                              "Back to the page": "/mobile"}
 
 
 @pytest.mark.parametrize("kw,needle", [

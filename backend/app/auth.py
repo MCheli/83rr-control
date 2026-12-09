@@ -32,6 +32,7 @@ return to the same /auth/callback route; mcp_oauth handles those first.
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -40,7 +41,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 import jwt
@@ -255,11 +256,44 @@ def renew_session(resp, cfg: AuthSettings, sess: dict, now: float | None = None)
     return _set_session(resp, cfg, sess, now)
 
 
-def _error_page(status: int, text: str) -> HTMLResponse:
-    safe = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+def safe_next(value: str | None) -> str:
+    """`value` if it is a same-origin path to come back to after sign-in, else "/".
+
+    Only printable ASCII without spaces or backslashes (the frontend sends the
+    URL-encoded route), a single leading "/", no scheme or host once parsed,
+    and nothing under /auth/ (no sign-in loops).
+    """
+    if not value or len(value) > 1024 or not value.startswith("/") or value.startswith("//"):
+        return "/"
+    if any(not 0x21 <= ord(ch) <= 0x7E or ch == "\\" for ch in value):
+        return "/"
+    parts = urlsplit(value)
+    if parts.scheme or parts.netloc or not parts.path.startswith("/"):
+        return "/"
+    if parts.path == "/auth" or parts.path.startswith("/auth/"):
+        return "/"
+    return value
+
+
+def _error_page(status: int, text: str, next_path: str = "/") -> HTMLResponse:
+    # Plain HTML, no JS: the iOS home-screen app has no browser chrome, so the
+    # page itself offers the way back.
+    safe = html.escape(text, quote=False)
+    back = html.escape(safe_next(next_path))
+    again = html.escape("/auth/login?" + urlencode({"next": safe_next(next_path)}))
     return HTMLResponse(
-        f"<!doctype html><title>83rr control: sign-in</title><p>{safe}</p>"
-        '<p><a href="/">Back to 83rr control</a></p>',
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<title>83rr control: sign-in</title>"
+        "<style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;"
+        "padding:0 16px;color:#1c1c1e;background:#fff}"
+        "@media (prefers-color-scheme:dark){body{color:#f2f2f7;background:#111}}"
+        "a{display:inline-block;margin:.5rem .75rem 0 0;padding:.6rem 1rem;border-radius:.5rem;"
+        "border:1px solid #8e8e93;color:inherit;text-decoration:none}"
+        "a.primary{background:#0a84ff;border-color:#0a84ff;color:#fff}</style></head>"
+        f"<body><h1>Sign-in</h1><p>{safe}</p>"
+        f'<p><a class="primary" href="{again}">Try again</a>'
+        f'<a href="{back}">Back to the page</a></p></body></html>',
         status_code=status,
     )
 
@@ -268,10 +302,11 @@ router = APIRouter()
 
 
 @router.get("/auth/login")
-def login(request: Request):
+def login(request: Request, next: str = "/"):
     cfg: AuthSettings = request.app.state.auth_settings
+    next_path = safe_next(next)
     if not cfg.configured:
-        return _error_page(503, "Sign-in is not configured on this server.")
+        return _error_page(503, "Sign-in is not configured on this server.", next_path)
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
     verifier = secrets.token_urlsafe(64)
     params = {
@@ -289,7 +324,8 @@ def login(request: Request):
         params["login_hint"] = cfg.allowed_emails[0]
     resp = RedirectResponse(f"{GOOGLE_AUTH_URL}?{urlencode(params)}", status_code=302)
     sealed = seal(cfg.session_secret, "oauth",
-                  {"s": state, "v": verifier, "n": nonce, "x": time.time() + OAUTH_TTL})
+                  {"s": state, "v": verifier, "n": nonce, "t": next_path,
+                   "x": time.time() + OAUTH_TTL})
     _cookie(resp, cfg, OAUTH_COOKIE, sealed, OAUTH_TTL, "/auth")
     return resp
 
@@ -308,22 +344,26 @@ def page_callback(request: Request, code: str, state: str, error: str):
     if not cfg.configured:
         return _error_page(503, "Sign-in is not configured on this server.")
     pending = unseal(cfg.session_secret, "oauth", request.cookies.get(OAUTH_COOKIE))
+    # Re-checked here too, so only a path that passed safe_next is ever followed.
+    next_path = safe_next(str(pending.get("t", "/"))) if pending else "/"
     if error:
-        return _error_page(400, f"Google returned an error: {error[:100]}")
+        return _error_page(400, f"Google returned an error: {error[:100]}", next_path)
     if not pending or not state or not hmac.compare_digest(state, str(pending.get("s", ""))):
-        return _error_page(400, "Sign-in expired or the state did not match; please try again.")
+        return _error_page(400, "Sign-in expired or the state did not match; please try again.",
+                           next_path)
     if not code:
-        return _error_page(400, "No authorization code in the callback.")
+        return _error_page(400, "No authorization code in the callback.", next_path)
     oidc: GoogleOIDC = request.app.state.oidc
     try:
         claims = oidc.verify(oidc.exchange(code, pending["v"]), pending["n"])
     except (ValueError, httpx.HTTPError) as exc:
         log.warning("sign-in failed: %s", exc)
-        return _error_page(400, f"Sign-in failed: {exc}")
+        return _error_page(400, f"Sign-in failed: {exc}", next_path)
     email = str(claims.get("email", "")).lower()
     if not cfg.email_allowed(email):
         log.warning("sign-in refused for an address not on the allowlist")
-        return _error_page(403, "This Google account is not allowed to use 83rr control actions.")
+        return _error_page(403, "This Google account is not allowed to use 83rr control actions.",
+                           next_path)
     now = time.time()
     sess = {
         "e": email,
@@ -333,7 +373,7 @@ def page_callback(request: Request, code: str, state: str, error: str):
         "i": int(now),
     }
     log.info("signed in: %s", email)
-    resp = RedirectResponse("/", status_code=302)
+    resp = RedirectResponse(next_path, status_code=302)
     _set_session(resp, cfg, sess, now)
     resp.delete_cookie(OAUTH_COOKIE, path="/auth")
     return resp
