@@ -12,6 +12,38 @@ Taken from the deployed site (https://server.ops.markcheli.com, build
 | `page-3d-1920x1080.png` | The normal page in 3D: the legend's Host and Network parts with their on/off toggles |
 | `phone-390x844.png` | Phone: layers on, fewer particles, no labels on the slab |
 
+## Storage sizes (round 4, mocked data)
+
+Local build with mocked API data (a small Node server answering `/api/*` from fixtures; nothing live), headless
+Chrome on the Mac mini, 2026-12-09. The mocked volumes: `/` 98.4 GB with 73.5 GB free, `/data` 1.97 TB with
+1.52 TB free, `/storage` 4.96 TB with 842 GB free. The pods, apps and alerts are made up too, so the overview
+panel's Argo CD and deploy numbers are empty.
+
+| File | What |
+|---|---|
+| `storage-host-stop-1920x1080.png` | Kiosk host stop: each drum labelled with its size, used, free and used %; the info panel's new storage table |
+| `storage-drums-crop.png` | The drums close up: `/storage · 4.96 TB` / `4.12 TB used · 842 GB free · 83 %`, `/data · 1.97 TB` / `450 GB used · 1.52 TB free · 23 %`, `/ · 98.4 GB` / `24.9 GB used · 73.5 GB free · 25 %` |
+| `storage-panel-crop.png` | The host stop's panel: `/STORAGE 83 %` with `4.12 TB of 4.96 TB used`, then the table per volume and the total (7.03 TB, 4.59 TB used, 2.44 TB free, 65 %) |
+| `storage-overview-1920x1080.png` | Kiosk overview: the same labels from the overview distance, clear of each other, the UPS and the RAID lights |
+| `storage-phone-390x844.png` | Phone: still no labels on the slab |
+
+Sizes are decimal (GB, TB; 1000-based) to three figures, like `df -H`. Used = size − available, so used + free =
+size and used / size is the used % shown. The drum, UPS and RAID labels move up on screen when they would
+overlap another label.
+
+Fast soak of this build on the mocked data (60 cycles, as below):
+
+| | start | cycle 1 | cycle 10 | cycle 30 | cycle 60 |
+|---|---|---|---|---|---|
+| live geometries | 25 | 25 | 25 | 25 | 25 |
+| shader programs | 19 | 19 | 19 | 19 | 19 |
+| textures | 1 | 1 | 1 | 1 | 1 |
+| canvases | 1 | 1 | 1 | 1 | 1 |
+| slab labels | 11 | 11 | 11 | 11 | 11 |
+| DOM nodes | 937 | 1003 | 1014 | 1014 | 1014 |
+| JS listeners | 91 | 104 | 110 | 110 | 110 |
+| JS heap (MB) | 9.5 | 11.2 | 13.0 | 13.9 | 15.0 |
+
 ## Frame rate
 
 Kiosk at 1920×1080 in headed Chrome on the Mac mini (Apple M6, 100 Hz display):
