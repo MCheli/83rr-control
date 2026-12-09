@@ -10,7 +10,11 @@
 //                 not finished Jobs, not pods the node boot recreated). Healthy, settled pods have no ring.
 //   beam          a light beam up from a pod that's not ready (amber) or failing (red)
 //   ◆ marker      over a namespace that alerts mentioned in the last 24 h
-// Nothing else moves on its own (no floor sweep, no scan bands up the columns): motion always means one of these.
+//   blue          the namespace being shown (the tour stop, or the picked pod's namespace): its floor pads lit and
+//                 outlined in blue, the other namespaces dimmed a little, the info panel's heading barred in blue;
+//                 and one blue ripple across the floor from its centre once the camera has got there
+//                 (utils/ripple.ts; from the scene's centre at an overview stop). Never from the moving camera.
+// Nothing else moves on its own (no scan bands up the columns): motion always means one of these.
 // While the auto tour is on, an info panel on the right says what the stop is (utils/nsInfo.ts): at a namespace
 // its description, pods and health, memory and CPU, restarts, last deploy, Argo CD state, age and its alert
 // incidents with their triage notes; at an overview stop the whole server. The camera keeps the namespace in the
@@ -24,6 +28,7 @@ import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
 import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
+import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
 
 const props = defineProps<{
   namespaces: any[]
@@ -81,18 +86,21 @@ const info = computed(() => {
 const agoIso = (iso: string | null | undefined) => ago(iso, infoNow.value)
 
 // ------------------------------------------------------------------ shaders (as on the ambient slide)
+// aNs: the namespace's index; uSel the shown namespace's (-1 none), uSelAmt how far the others are dimmed (0..1).
 const COLUMN_VS = `
-attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx;
-varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx;
+attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx; attribute float aNs;
+uniform float uSel; uniform float uSelAmt;
+varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx; varying float vDim;
 void main() {
   vec3 p = position; vY = p.y; p.y *= aH;
   vW = vec3(p.x + aPos.x, p.y, p.z + aPos.y);
   vCol = aCol; vN = normal; vFx = aFx;
+  vDim = uSelAmt * step(0.5, abs(aNs - uSel));
   gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
 }`
 const COLUMN_FS = `
 uniform float uTime; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
-varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx;
+varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx; varying float vDim;
 void main() {
   vec3 n = normalize(vN);
   float top = step(0.5, n.y);
@@ -101,17 +109,18 @@ void main() {
   vec3 V = normalize(uCam - vW);
   c += vCol * pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.55;
   c += vCol * vFx.x * (0.35 + 0.25 * sin(uTime * 3.0));
-  c *= mix(1.0, 0.45, vFx.y);
+  c *= mix(1.0, 0.45, vFx.y) * mix(1.0, 0.62, vDim);
   float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
   gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
 }`
 const EDGE_VS = `
-attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx;
+attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx; attribute float aNs;
+uniform float uSel; uniform float uSelAmt;
 varying vec3 vCol; varying vec3 vW; varying float vY;
 void main() {
   vec3 p = position; vY = p.y; p.y *= aH;
   vW = vec3(p.x * 1.004 + aPos.x, p.y, p.z * 1.004 + aPos.y);
-  vCol = mix(aCol, vec3(1.0), 0.35) * mix(1.0, 0.5, aFx.y);
+  vCol = mix(aCol, vec3(1.0), 0.35) * mix(1.0, 0.5, aFx.y) * mix(1.0, 0.55, uSelAmt * step(0.5, abs(aNs - uSel)));
   gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
 }`
 const EDGE_FS = `
@@ -155,11 +164,15 @@ void main() {
   float a = pow(1.0 - vY, 2.2) * (0.55 + 0.45 * sin(uTime * 4.0));
   gl_FragColor = vec4(vCol * a, 1.0);
 }`
+// The shown namespace's pads glow steadily in the selection blue; the others' are dimmed with their columns.
 const PAD_VS = `
-attribute vec2 aPos; attribute vec3 aCol;
+attribute vec2 aPos; attribute vec3 aCol; attribute float aNs;
+uniform float uSel; uniform float uSelAmt;
 varying vec3 vCol; varying vec3 vW;
 void main() {
-  vCol = aCol; vW = vec3(position.x + aPos.x, 0.012, position.z + aPos.y);
+  float on = 1.0 - step(0.5, abs(aNs - uSel));
+  vCol = aCol * mix(1.0, 0.5, uSelAmt * (1.0 - on)) + vec3(0.07, 0.17, 0.26) * uSelAmt * on;
+  vW = vec3(position.x + aPos.x, 0.012, position.z + aPos.y);
   gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
 }`
 const PAD_FS = `
@@ -168,11 +181,23 @@ void main() {
   float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
   gl_FragColor = vec4(vCol * (1.0 - fog), 1.0);
 }`
+// A steady blue hexagon outline round every pad of the shown namespace (none on the others).
+const OUTLINE_VS = `
+attribute vec2 aPos; attribute float aNs;
+uniform float uSel; uniform float uSelAmt; varying float vA;
+void main() {
+  vA = uSelAmt * (1.0 - step(0.5, abs(aNs - uSel)));
+  gl_Position = projectionMatrix * viewMatrix * vec4(position.x * 1.02 + aPos.x, 0.03, position.z * 1.02 + aPos.y, 1.0);
+}`
+const OUTLINE_FS = `
+uniform vec3 uSelCol; varying float vA;
+void main() { gl_FragColor = vec4(uSelCol * 0.85 * vA, 1.0); }`
 const FLOOR_VS = `
 varying vec3 vW;
 void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`
+// uRipple: the one-shot ripple's origin (x, z) and radius (negative: none running), from utils/ripple.ts.
 const FLOOR_FS = `
-uniform vec3 uFocus; uniform float uTime; uniform vec3 uBg; uniform float uFar;
+uniform vec3 uFocus; uniform float uTime; uniform vec3 uBg; uniform float uFar; uniform vec3 uRipple; uniform vec3 uSelCol;
 varying vec3 vW;
 float grid(vec2 p, float w) { vec2 g = abs(fract(p - 0.5) - 0.5) / fwidth(p); return 1.0 - min(min(g.x, g.y) / w, 1.0); }
 void main() {
@@ -180,8 +205,15 @@ void main() {
   float fade = 1.0 - smoothstep(uFar * 0.25, uFar, d);
   float minor = grid(vW.xz / 2.0, 1.0), major = grid(vW.xz / 10.0, 1.4);
   vec3 c = uBg + vec3(0.05, 0.42, 0.5) * (minor * 0.22 + major * 0.5) * fade;
+  if (uRipple.z >= 0.0) {
+    float r = uRipple.z;
+    float ring = (1.0 - smoothstep(0.0, 2.2, abs(length(vW.xz - uRipple.xy) - r))) * (1.0 - r / ${RIPPLE_REACH.toFixed(1)});
+    c += uSelCol * ring * (0.32 + 0.4 * (minor + major)) * max(fade, 0.3);
+  }
   gl_FragColor = vec4(c, 1.0);
 }`
+// The selection blue: the ripple, the shown namespace's pads and outline, and the info panel's heading bar (CSS).
+const SEL_RGB = [0.3, 0.72, 1.0]
 
 const smooth = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
@@ -199,6 +231,9 @@ const common = {
   uCam: { value: new THREE.Vector3() },
   uFog: { value: BG.clone() },
   uFogRange: { value: new THREE.Vector2(60, 160) },
+  uSel: { value: -1 },
+  uSelAmt: { value: 0 },
+  uSelCol: { value: new THREE.Vector3(...SEL_RGB) },
 }
 // Shared geometries (built once).
 let prism: any = null
@@ -273,6 +308,7 @@ function build() {
   const hTarget = new Float32Array(n)
   const colTarget = new Float32Array(n * 3)
   const delay = new Float32Array(n)
+  const aNs = new Float32Array(n)
   const mem = makeScale(
     list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((v: any): v is number => v != null),
     'memory',
@@ -285,10 +321,12 @@ function build() {
     aH[i] = heightsByUid.get(c.pod.uid) ?? 0
     delay[i] = heightsByUid.has(c.pod.uid) ? 0 : Math.hypot(c.x, c.z) * 0.035
     aFx[i * 2 + 1] = c.pod.health === 'done' ? 1 : 0
+    aNs[i] = layout.clusters.indexOf(c.cluster)
     aCol.set(nodata, i * 3)
   })
   const attrs: Record<string, any> = {
     aPos: new THREE.InstancedBufferAttribute(aPos, 2),
+    aNs: new THREE.InstancedBufferAttribute(aNs, 1),
     aH: new THREE.InstancedBufferAttribute(aH, 1),
     aCol: new THREE.InstancedBufferAttribute(aCol, 3),
     aFx: new THREE.InstancedBufferAttribute(aFx, 2),
@@ -305,18 +343,21 @@ function build() {
     objects.push(o)
     return o
   }
-  add(new THREE.Mesh(instanced(prism, ['aPos', 'aH', 'aCol', 'aFx']), mats.column))
-  add(new THREE.LineSegments(instanced(prismEdges, ['aPos', 'aH', 'aCol', 'aFx']), mats.edge))
+  add(new THREE.Mesh(instanced(prism, ['aPos', 'aH', 'aCol', 'aFx', 'aNs']), mats.column))
+  add(new THREE.LineSegments(instanced(prismEdges, ['aPos', 'aH', 'aCol', 'aFx', 'aNs']), mats.edge))
 
-  // Floor pads: a faint hexagon under every pod, amber for namespaces alerts mentioned.
+  // Floor pads: a faint hexagon under every pod, amber for namespaces alerts mentioned; and the outlines that
+  // light up round the shown namespace's pads.
   {
     const pc = new Float32Array(n * 3)
     cells.forEach((c, i) => pc.set(alertsByNs.value[c.cluster.ns.name] ? [0.22, 0.14, 0.02] : [0.03, 0.14, 0.17], i * 3))
     const g = keep(new THREE.InstancedBufferGeometry().copy(padBase))
     g.setAttribute('aPos', attrs.aPos)
+    g.setAttribute('aNs', attrs.aNs)
     g.setAttribute('aCol', new THREE.InstancedBufferAttribute(pc, 3))
     g.instanceCount = n
     add(new THREE.Mesh(g, mats.pad))
+    add(new THREE.Mesh(instanced(ringBase, ['aPos', 'aNs']), mats.outline))
   }
 
   // Rings (utils/map3d ringKind, the same in every colour view): red and fast for a pod restarting now,
@@ -453,6 +494,13 @@ let sim = 0
 let tourClock = 0
 let stopIdx = -1
 let follow = 1 // how fast cam catches up with goal (fast while dragging)
+// The floor ripple: armed with the stop's centre when the tour moves on or a pod is picked, fired once the
+// camera has arrived (utils/ripple.ts). Off for a browser that asks for less motion, except on the kiosk.
+const ripple = newRipple()
+let calm = false
+function rippleTo(ns: string | null, x: number, z: number) {
+  if (!calm) armRipple(ripple, ns, { x, z }, goal, sim)
+}
 
 function frameField() {
   if (!built || !camera) return
@@ -483,6 +531,7 @@ function stopTour() {
   trackName.value = null
   stopIdx = -1
   infoStop.value = null
+  cancelRipple(ripple)
 }
 
 // The info panel's share of the view's width (as its CSS sizes it: min(32cqw, 58cqh)), and the view offset that
@@ -528,6 +577,19 @@ function focusPod(uid: string | null) {
   if (!c) return
   stopTour()
   Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(goal.dist, 22), el: Math.max(0.45, Math.min(goal.el, 0.75)) })
+  rippleTo(c.cluster.ns.name, c.cluster.x, c.cluster.z)
+}
+
+/** The namespace being shown: the tour's stop, else the picked pod's namespace (its index in the layout, or -1). */
+function shownNs(): number {
+  if (!built) return -1
+  const name = touring.value ? trackName.value : props.selectedUid ? built.cells.find((c) => c.pod.uid === props.selectedUid)?.cluster.ns.name : null
+  return name ? built.clusters.findIndex((c) => c.ns.name === name) : -1
+}
+function placeSelection(dt: number) {
+  const i = shownNs()
+  if (i >= 0) common.uSel.value = i
+  common.uSelAmt.value = smooth(common.uSelAmt.value, i >= 0 ? 1 : 0, 3, dt)
 }
 
 // Kiosk: the tour picks up again a minute after the last tap, drag or scroll.
@@ -549,6 +611,7 @@ function advance(dt: number) {
       setInfoStop(c ? c.ns.name : null)
       if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
       else Object.assign(goal, { x: 0, z: 0, dist: props.lite ? overviewDist : overviewDistPanel, el: 0.88 })
+      rippleTo(c ? c.ns.name : null, c ? c.x : 0, c ? c.z : 0)
     }
     goal.az += dt * 0.045
   }
@@ -558,6 +621,8 @@ function advance(dt: number) {
   cam.dist = smooth(cam.dist, goal.dist, 0.6 * r, dt)
   cam.el = smooth(cam.el, goal.el + (touring.value ? 0.08 * Math.sin(sim * 0.09) : 0), 0.5 * r, dt)
   cam.az = smooth(cam.az, goal.az, 0.9 * r, dt)
+  stepRipple(ripple, cam, sim)
+  placeSelection(dt)
   if (!built) return
   // Columns rise from the floor the first time, outward from the middle; colours ease between metrics.
   const b = built
@@ -596,6 +661,9 @@ function place() {
   common.uCam.value.copy(camera.position)
   common.uTime.value = sim
   floorMat.uniforms.uFocus.value.set(cam.x, 0, cam.z)
+  const rr = rippleRadius(ripple, sim)
+  const o = ripple.fired?.origin
+  floorMat.uniforms.uRipple.value.set(o?.x ?? 0, o?.z ?? 0, rr ?? -1)
 }
 
 // Outline on the picked (and hovered) column.
@@ -803,7 +871,7 @@ let io: IntersectionObserver | null = null
 let alertTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 // window.__map3d: what a soak test reads (renderer.info's live geometries, textures and shader programs too).
-const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0 }
+const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0, ripple: null as ReturnType<typeof newRipple>['fired'], sim: 0 }
 
 function resize() {
   if (!renderer || !root.value) return
@@ -837,6 +905,8 @@ function frame(now: number) {
   placeLabels()
   frames++
   stats.frames++
+  stats.ripple = ripple.fired
+  stats.sim = sim
   if (now - fpsAt >= 1000) {
     stats.fps = fps.value = Math.round((frames * 1000) / (now - fpsAt))
     stats.pods = built?.cells.length ?? 0
@@ -895,6 +965,7 @@ onMounted(() => {
     side: THREE.DoubleSide,
   })
   mats.beam = new THREE.ShaderMaterial({ vertexShader: BEAM_VS, fragmentShader: BEAM_FS, uniforms: { uTime: common.uTime }, ...additive, side: THREE.DoubleSide })
+  mats.outline = new THREE.ShaderMaterial({ vertexShader: OUTLINE_VS, fragmentShader: OUTLINE_FS, uniforms: common, ...additive, side: THREE.DoubleSide })
   mats.marker = new THREE.MeshBasicMaterial({ color: 0xffc24a, wireframe: true, transparent: true, opacity: 0.95 })
   mats.markerCore = new THREE.MeshBasicMaterial({ color: 0x7a4a00, ...additive })
   mats.sel = new THREE.LineBasicMaterial({ color: 0xc4b5fd, transparent: true, opacity: 1, depthTest: false })
@@ -908,7 +979,14 @@ onMounted(() => {
   floorMat = new THREE.ShaderMaterial({
     vertexShader: FLOOR_VS,
     fragmentShader: FLOOR_FS,
-    uniforms: { uFocus: { value: new THREE.Vector3() }, uTime: common.uTime, uBg: { value: BG.clone() }, uFar: { value: 120 } },
+    uniforms: {
+      uFocus: { value: new THREE.Vector3() },
+      uTime: common.uTime,
+      uBg: { value: BG.clone() },
+      uFar: { value: 120 },
+      uRipple: { value: new THREE.Vector3(0, 0, -1) },
+      uSelCol: common.uSelCol,
+    },
   })
   const floor = new THREE.Mesh(floorGeo, floorMat)
   floor.rotation.x = -Math.PI / 2
@@ -916,7 +994,8 @@ onMounted(() => {
   scene.add(floor)
 
   // A kiosk is there to be watched, so it tours whatever the motion setting of its browser.
-  if (!props.kiosk && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) touring.value = false
+  calm = !props.kiosk && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  if (calm) touring.value = false
   resize()
   build()
   if (props.selectedUid) focusPod(props.selectedUid)
@@ -1036,7 +1115,7 @@ defineExpose({ resetView, toggleTour })
     </div>
     <!-- The auto tour's info panel: what this stop is and how it is doing, readable from across the room. -->
     <Transition name="m3-info" mode="out-in">
-      <aside v-if="info && infoStop" :key="infoStop.key" class="m3-info" :class="{ low: !kiosk && !fullscreen, bare: kiosk || fullscreen }" aria-live="polite">
+      <aside v-if="info && infoStop" :key="infoStop.key" class="m3-info" :class="{ low: !kiosk && !fullscreen, bare: kiosk || fullscreen, sel: info.kind === 'ns' }" aria-live="polite">
         <template v-if="info.kind === 'ns'">
           <div class="cap">NAMESPACE · AUTO TOUR</div>
           <div class="title">{{ info.title }}</div>
@@ -1115,6 +1194,7 @@ defineExpose({ resetView, toggleTour })
       <span v-if="metric === 'restarts'"><i>▮</i>colour = restarts, not counting the reboot's</span>
       <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
       <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
+      <span><i style="color: #4db8ff">⬡</i>blue floor + ripple = the namespace shown</span>
     </div>
   </div>
 </template>
@@ -1187,6 +1267,7 @@ defineExpose({ resetView, toggleTour })
 .m3-labels :deep(.m3-label.focus b) {
   font-size: 15px;
   color: #fff;
+  text-shadow: 0 0 3px #000, 0 0 12px rgb(77 184 255 / 90%);
 }
 .m3-hud {
   position: absolute;
@@ -1276,6 +1357,23 @@ defineExpose({ resetView, toggleTour })
   font-weight: 750;
   line-height: 1.1;
   color: #fff;
+}
+/* A namespace stop: the selection blue (SEL_RGB in the script) on the panel's edge and the heading's bar, the
+   same blue that lights the namespace's floor and its ripple. */
+.m3-info.sel {
+  border-color: rgb(77 184 255 / 75%);
+  box-shadow:
+    0 0 24px rgb(77 184 255 / 14%) inset,
+    0 0 18px rgb(77 184 255 / 18%);
+}
+.m3-info.sel .title {
+  border-left: 0.16em solid #4db8ff;
+  padding-left: 0.4em;
+  text-shadow: 0 0 14px rgb(77 184 255 / 55%);
+}
+.m3-info.sel .ns {
+  color: #4db8ff;
+  padding-left: 0.75em;
 }
 .m3-info .ns {
   font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
