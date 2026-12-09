@@ -7,14 +7,15 @@
 //   pulsing ring  a pod restarting now (the API's `restarting`, which leaves out the restarts a node
 //                 boot causes); in the Restarts colour view every pod that ever restarted; faster = more
 //   beam          a light beam up from a pod that's not ready (amber) or failing (red)
-//   ◆ marker      over a namespace that alerts mentioned in the last 24 h
+//   ◆ marker      over a namespace that alerts mentioned in the last 24 h; while the tour is on that namespace a
+//                 panel lists its alert incidents (title, firing or recovered and when, the triage note)
 // three.js r170 is vendored in vendor/three (MIT). Nuxt loads this component (and three.js with it) only
 // when someone picks 3D. Each kind of mark is one instanced draw; the render loop runs only while the view
 // is on screen and the tab is visible, and everything is disposed when the view closes.
 import * as THREE from '../vendor/three/three.module.min.js'
 import { bytes } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
-import { alertCounts, cameraStops, columnHeight, cssRgb, rayColumn, ringed, sortNamespaces, worldLayout, type Cell, type Cluster3D } from '~/utils/map3d'
+import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringed, sortNamespaces, worldLayout, NS_ALERTS_MAX, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 
 const props = defineProps<{
@@ -30,6 +31,8 @@ const props = defineProps<{
   /** Offer the Full screen button (the browser has the Fullscreen API). */
   canFullscreen?: boolean
   fullscreen?: boolean
+  /** Kept alive under the 2D phase of the kiosk cycle: hidden, nothing drawn, the scene and its WebGL context kept. */
+  hidden?: boolean
 }>()
 const emit = defineEmits<{
   select: [pod: any]
@@ -38,6 +41,8 @@ const emit = defineEmits<{
   hover: [pod: any | null, clientX: number, clientY: number]
   unsupported: []
   fullscreen: []
+  // The auto tour went on or off (the page's mode cycle runs alongside it).
+  touring: [on: boolean]
 }>()
 
 const root = ref<HTMLElement | null>(null)
@@ -48,6 +53,11 @@ const fps = ref(0)
 const ALERT_WINDOW_S = 24 * 3600
 const alertsByNs = ref<Record<string, number>>({})
 let alertList: any[] = []
+// Alert incidents (a failure and its recovery joined, with the triage note), when /api/alerts/incidents answers.
+let incidentList: any[] | null = null
+let alertItems: Record<string, NsAlert[]> = {}
+// The alerts of the namespace the tour is on, listed at the top right (as on the ambient display's slide).
+const alertPanel = ref<{ ns: string; count: number; items: NsAlert[]; more: number; key: number } | null>(null)
 
 // ------------------------------------------------------------------ shaders (as on the ambient slide)
 const COLUMN_VS = `
@@ -445,6 +455,20 @@ function stopTour() {
   touring.value = false
   trackName.value = null
   stopIdx = -1
+  setAlertPanel(null)
+}
+
+let panelKey = 0
+function setAlertPanel(ns: string | null) {
+  const count = ns ? alertsByNs.value[ns] || 0 : 0
+  if (!ns || !count) {
+    alertPanel.value = null
+    return
+  }
+  const items = alertItems[ns] ?? []
+  // A new namespace slides the panel in again; the minute's alert refresh only updates it.
+  const key = alertPanel.value?.ns === ns ? alertPanel.value.key : ++panelKey
+  alertPanel.value = { ns, count, items: items.slice(0, NS_ALERTS_MAX), more: Math.max(0, items.length - NS_ALERTS_MAX), key }
 }
 function toggleTour() {
   if (touring.value) return stopTour()
@@ -482,6 +506,7 @@ function advance(dt: number) {
       stopIdx = k
       const c = tourStop(k)
       trackName.value = c ? c.ns.name : null
+      setAlertPanel(c ? c.ns.name : null)
       if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
       else Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88 })
     }
@@ -690,19 +715,32 @@ function onLeave() {
 
 // ------------------------------------------------------------------ alerts (namespace mentions, last 24 h)
 async function loadAlerts() {
-  try {
-    const r = await fetch('/api/alerts', { cache: 'no-store' })
-    if (!r.ok) return
-    alertList = (await r.json())?.alerts ?? []
-    countAlerts()
-  } catch {}
+  const get = async (url: string) => {
+    try {
+      const r = await fetch(url, { cache: 'no-store' })
+      return r.ok ? await r.json() : null
+    } catch {
+      return null
+    }
+  }
+  const [a, inc] = await Promise.all([get('/api/alerts'), get('/api/alerts/incidents?days=2')])
+  if (!renderer) return
+  if (a) alertList = a.alerts ?? []
+  incidentList = Array.isArray(inc?.incidents) ? inc.incidents : null
+  countAlerts()
 }
 function countAlerts() {
-  const next = alertCounts(alertList, props.namespaces ?? [], Date.now() / 1000 - ALERT_WINDOW_S)
+  const since = Date.now() / 1000 - ALERT_WINDOW_S
+  alertItems = incidentList ? alertLists(incidentList, props.namespaces ?? [], since) : {}
+  // With incidents a repeat or a recovery doesn't count twice; without them it's the raw mentions.
+  const next = incidentList
+    ? Object.fromEntries(Object.entries(alertItems).map(([k, v]) => [k, v.length]))
+    : alertCounts(alertList, props.namespaces ?? [], since)
   if (JSON.stringify(next) !== JSON.stringify(alertsByNs.value)) {
     alertsByNs.value = next
     build()
   }
+  if (trackName.value) setAlertPanel(trackName.value)
 }
 const alertTotal = computed(() => Object.values(alertsByNs.value).reduce((s, n) => s + n, 0))
 
@@ -716,7 +754,8 @@ let fpsAt = 0
 let ro: ResizeObserver | null = null
 let io: IntersectionObserver | null = null
 let alertTimer: ReturnType<typeof setInterval> | undefined
-const stats = { fps: 0, pods: 0, draws: 0 }
+// window.__map3d: what a soak test reads (renderer.info's live geometries, textures and shader programs too).
+const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0 }
 
 function resize() {
   if (!renderer || !root.value) return
@@ -744,16 +783,20 @@ function frame(now: number) {
   renderer.render(scene, camera)
   placeLabels()
   frames++
+  stats.frames++
   if (now - fpsAt >= 1000) {
     stats.fps = fps.value = Math.round((frames * 1000) / (now - fpsAt))
     stats.pods = built?.cells.length ?? 0
     stats.draws = renderer.info.render.calls
+    stats.geometries = renderer.info.memory.geometries
+    stats.textures = renderer.info.memory.textures
+    stats.programs = renderer.info.programs?.length ?? 0
     frames = 0
     fpsAt = now
   }
 }
 function start() {
-  if (running || !renderer || document.hidden || !visible) return
+  if (running || !renderer || document.hidden || !visible || props.hidden) return
   running = true
   last = performance.now()
   fpsAt = last
@@ -905,6 +948,16 @@ watch(
   },
 )
 watch(() => props.selectedUid, (uid) => focusPod(uid))
+watch(touring, (on) => emit('touring', on), { immediate: true })
+// Under the 2D phase: stop drawing; back on screen: size up again and carry on.
+watch(
+  () => props.hidden,
+  (h) => {
+    if (h) return stop()
+    resize()
+    start()
+  },
+)
 
 defineExpose({ resetView, toggleTour })
 </script>
@@ -924,6 +977,18 @@ defineExpose({ resetView, toggleTour })
         {{ fullscreen ? 'Exit full screen' : 'Full screen' }}
       </button>
     </div>
+    <Transition name="m3-al">
+      <div v-if="alertPanel && !lite" :key="alertPanel.key" class="m3-hud m3-al" :class="{ low: !kiosk }">
+        <div class="k">◆ ALERTS NAMING {{ alertPanel.ns.toUpperCase() }} · 24 H</div>
+        <div v-if="!alertPanel.items.length" class="st">{{ alertPanel.count }} alert{{ alertPanel.count === 1 ? '' : 's' }}</div>
+        <div v-for="(a, i) in alertPanel.items" :key="i" class="it">
+          <div class="ti">{{ a.title }}</div>
+          <div class="st" :class="a.state"><b>{{ alertWhen(a).word }}</b>{{ alertWhen(a).when }}<span v-if="a.review" class="rv"> · {{ reviewWord(a.review) }}</span></div>
+          <div v-if="a.note" class="nt">“{{ a.note }}”</div>
+        </div>
+        <div v-if="alertPanel.more" class="more">+ {{ alertPanel.more }} more on the Alerts page</div>
+      </div>
+    </Transition>
     <div v-if="!lite" class="m3-hud m3-key">
       <span><i>▮</i>height = memory (log scale)</span>
       <span><i style="color: #ff5a3c">◎</i>{{ metric === 'restarts' ? 'pulsing ring = restarts (all time)' : 'pulsing ring = restarting now' }}</span>
@@ -1045,6 +1110,90 @@ defineExpose({ resetView, toggleTour })
   text-align: center;
   margin-right: 4px;
   color: #6fe7ff;
+}
+.m3-al {
+  right: 12px;
+  top: 12px;
+  width: min(420px, 38%);
+  font-size: 12.5px;
+  line-height: 1.4;
+  background: rgb(2 12 16 / 78%);
+  border: 1px solid rgb(255 194 74 / 45%);
+  border-radius: 6px;
+  padding: 9px 12px;
+  box-shadow: 0 0 18px rgb(255 170 40 / 12%) inset;
+  color: #a9eefc;
+  text-shadow: none;
+}
+/* Below the tour / full screen buttons when they are there. */
+.m3-al.low {
+  top: 46px;
+}
+.m3-al .k {
+  color: #ffc24a;
+  font-size: 11.5px;
+  letter-spacing: 0.14em;
+  margin-bottom: 4px;
+}
+.m3-al .it {
+  padding: 6px 0;
+  border-top: 1px solid rgb(255 194 74 / 18%);
+}
+.m3-al .it:first-of-type {
+  border-top: 0;
+  padding-top: 0;
+}
+.m3-al .ti {
+  font-size: 14px;
+  color: #fff;
+  font-weight: 600;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.m3-al .st {
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.m3-al .st b {
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  margin-right: 6px;
+  color: #ffc24a;
+}
+.m3-al .st.firing b {
+  color: #ff6b5a;
+}
+.m3-al .st.recovered b {
+  color: #5fe08a;
+}
+.m3-al .rv {
+  color: #8fd8ff;
+}
+.m3-al .nt {
+  color: #e6fbff;
+  font-style: italic;
+  margin-top: 2px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.m3-al .more {
+  color: #ffc24a;
+  margin-top: 2px;
+}
+.m3-al-enter-active,
+.m3-al-leave-active {
+  transition:
+    opacity 0.6s ease,
+    transform 0.6s ease;
+}
+.m3-al-enter-from,
+.m3-al-leave-to {
+  opacity: 0;
+  transform: translateY(6px);
 }
 .m3-ctrl {
   position: absolute;
