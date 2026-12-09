@@ -149,12 +149,15 @@ export function alertCounts(alerts: AlertLike[], namespaces: { name: string; app
   const texts = alerts
     .filter((a) => (a.epoch ?? 0) >= since)
     .map((a) => [a.title ?? '', a.message ?? '', (a.tags ?? []).join(' ')].join(' ').toLowerCase())
+  // A Grafana alert names its namespace as a label: then it counts there alone, not for every namespace its text
+  // mentions (its "grafana" source tag would otherwise count it under the grafana namespace too).
+  const labelled = texts.map((t) => new Set([...t.matchAll(/\bnamespace\s*[=:]\s*([a-z0-9][a-z0-9-]*)/g)].map((m) => m[1])))
   const out: Record<string, number> = {}
   for (const ns of namespaces) {
     const pats = namespaceWords(ns)
       .filter((w) => w.length >= 3)
       .map((w) => new RegExp(`(?<![\\w-])${escapeRe(w.toLowerCase())}(?![\\w-])`))
-    const n = texts.filter((t) => pats.some((p) => p.test(t))).length
+    const n = texts.filter((t, i) => (labelled[i].size ? labelled[i].has(ns.name) : pats.some((p) => p.test(t)))).length
     if (n) out[ns.name] = n
   }
   return out
