@@ -10,7 +10,7 @@ defineProps<{ options?: Range[] }>()
     <button
       v-for="r in options ?? RANGES"
       :key="r"
-      class="rounded-md px-2 py-0.5 transition"
+      class="tap rounded-md px-2 py-0.5 transition"
       :class="model === r ? 'bg-surface-3 text-fg shadow-sm' : 'text-muted hover:text-fg'"
       @click="model = r"
     >

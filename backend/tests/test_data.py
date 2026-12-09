@@ -591,6 +591,50 @@ def test_logs_summary_unavailable(tmp_path):
     assert body["source"]["available"] is False and body["apps"] == []
 
 
+def test_logs_spikes(client):
+    body = client.get("/api/logs/spikes").json()
+    assert body["source"]["available"] is True
+    assert body["rule"] == {"min_errors": 3, "factor": 3.0, "baseline_hours": 23}
+    # tasks: 3 errors in the last hour against 7 in the 23 hours before; seafile's 1 is no spike.
+    (spike,) = body["spikes"]
+    assert spike["app"] == "tasks" and spike["error_1h"] == 3 and spike["error_24h"] == 10
+    assert spike["baseline_per_hour"] == 0.3 and spike["ratio"] == 9.9
+    assert "now-1h" in spike["errors_link"]
+
+
+def test_logs_spikes_against_own_baseline(tmp_path):
+    def handler(request):
+        def b(*pairs):
+            return {"app": {"buckets": [{"key": k, "doc_count": n} for k, n in pairs]}}
+
+        return httpx.Response(
+            200,
+            json={
+                "aggregations": {
+                    # steady: 10/h all day; new: errors only in the last hour; few: under the floor;
+                    # jump: 40 against a 2/h baseline.
+                    "error_1h": b(("steady", 10), ("new", 5), ("few", 2), ("jump", 40)),
+                    "warn_1h": b(),
+                    "error_24h": b(("steady", 240), ("new", 5), ("few", 2), ("jump", 86)),
+                    "warn_24h": b(),
+                    "all_24h": {"buckets": []},
+                }
+            },
+        )
+
+    board = make_board(tmp_path, os_=handler)
+    body = TestClient(create_app(board.dashboard, board)).get("/api/logs/spikes").json()
+    assert [s["app"] for s in body["spikes"]] == ["new", "jump"]
+    assert body["spikes"][0]["ratio"] is None and body["spikes"][0]["baseline_per_hour"] == 0
+    assert body["spikes"][1]["ratio"] == 20.0
+
+
+def test_logs_spikes_unavailable(tmp_path):
+    board = make_board(tmp_path, os_=lambda r: httpx.Response(500))
+    body = TestClient(create_app(board.dashboard, board)).get("/api/logs/spikes").json()
+    assert body["source"]["available"] is False and body["spikes"] == []
+
+
 # ------------------------------------------------------------------ history
 
 

@@ -41,6 +41,10 @@ def data_router(board: DataBoard) -> APIRouter:
     def logs_summary() -> dict:
         return board.logs_summary()
 
+    @router.get("/logs/spikes")
+    def logs_spikes() -> dict:
+        return board.log_spikes()
+
     def history(kind: str, days: int):
         try:
             return board.history(kind, days)

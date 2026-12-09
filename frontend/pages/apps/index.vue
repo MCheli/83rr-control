@@ -64,10 +64,10 @@ function pinned(a: any) {
         <h1 class="text-[22px] font-semibold tracking-tight">Apps</h1>
         <p class="text-[13px] text-muted">Every Argo CD application synced from MCheli/homelab-k8s.</p>
       </div>
-      <div class="ml-auto flex items-center gap-2">
-        <div class="relative">
+      <div class="ml-auto flex w-full flex-wrap items-center gap-2 sm:w-auto">
+        <div class="relative w-full sm:w-auto">
           <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-          <input v-model="q" class="input w-56 pl-8" placeholder="Filter by name, image…" />
+          <input v-model="q" class="input w-full pl-8 sm:w-56" placeholder="Filter by name, image…" />
         </div>
         <select v-model="sort" class="input">
           <option value="name">Sort: name</option>
@@ -75,8 +75,8 @@ function pinned(a: any) {
           <option value="restarts">Sort: restarts</option>
         </select>
         <div class="flex rounded-lg border border-line-2 p-0.5">
-          <button class="rounded-md p-1.5" :class="view === 'grid' ? 'bg-surface-3 text-fg' : 'text-muted'" title="Grid" @click="view = 'grid'"><LayoutGrid class="h-3.5 w-3.5" /></button>
-          <button class="rounded-md p-1.5" :class="view === 'table' ? 'bg-surface-3 text-fg' : 'text-muted'" title="Table" @click="view = 'table'"><List class="h-3.5 w-3.5" /></button>
+          <button class="tap rounded-md p-1.5" :class="view === 'grid' ? 'bg-surface-3 text-fg' : 'text-muted'" title="Grid" @click="view = 'grid'"><LayoutGrid class="h-3.5 w-3.5" /></button>
+          <button class="tap rounded-md p-1.5" :class="view === 'table' ? 'bg-surface-3 text-fg' : 'text-muted'" title="Table" @click="view = 'table'"><List class="h-3.5 w-3.5" /></button>
         </div>
       </div>
     </div>

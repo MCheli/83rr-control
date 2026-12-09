@@ -158,7 +158,7 @@ const totalMem = computed(() => (app.value?.pods ?? []).reduce((s: number, p: an
         </div>
       </Panel>
 
-      <section class="grid gap-3 lg:grid-cols-5">
+      <section class="grid grid-cols-1 gap-3 lg:grid-cols-5">
         <!-- Deploy history -->
         <Panel title="Deploy history" :icon="Rocket" class="lg:col-span-3" :sub="!isDisconnected(histDeploys.entry.value) ? 'Argo CD + stored history' : 'last 10 from Argo CD'">
           <ol class="relative ml-6 border-l border-line py-3">

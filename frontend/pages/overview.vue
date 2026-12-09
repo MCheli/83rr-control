@@ -169,7 +169,7 @@ const heroTone = computed(() => healthLevel.value)
     <!-- Deploys + alerts -->
     <section class="grid gap-3 lg:grid-cols-2">
       <Panel title="Recent deploys" :icon="Rocket" :status="deploys.status.value" :src="deploys.data.value?.source">
-        <template #actions><NuxtLink to="/deploys" class="text-[12px] font-normal text-muted hover:text-fg">All deploys →</NuxtLink></template>
+        <template #actions><NuxtLink to="/deploys" class="tap-area text-[12px] font-normal text-muted hover:text-fg">All deploys →</NuxtLink></template>
         <ul class="divide-y divide-line/60">
           <li v-for="d in recentDeploys" :key="`${d.app}-${d.id}`">
             <NuxtLink :to="`/apps/${d.app}`" class="flex items-center gap-3 px-4 py-2.5 transition hover:bg-surface-2">
@@ -186,7 +186,7 @@ const heroTone = computed(() => healthLevel.value)
       </Panel>
 
       <Panel title="Active alerts" :icon="BellRing" :status="alerts.status.value" :src="alerts.data.value?.source" sub="unresolved, priority ≥ 3">
-        <template #actions><NuxtLink to="/alerts" class="text-[12px] font-normal text-muted hover:text-fg">All alerts →</NuxtLink></template>
+        <template #actions><NuxtLink to="/alerts" class="tap-area text-[12px] font-normal text-muted hover:text-fg">All alerts →</NuxtLink></template>
         <ul class="divide-y divide-line/60">
           <li v-for="g in activeAlerts" :key="g.key" class="flex items-start gap-3 px-4 py-2.5">
             <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" :class="`tone-${priorityTone(g.maxPriority)}`" style="background: var(--tone)" />
@@ -206,7 +206,7 @@ const heroTone = computed(() => healthLevel.value)
 
     <!-- Uptime strip -->
     <Panel title="Uptime" :icon="Activity" :status="uptime.status.value" :src="uptime.data.value?.sources?.kuma ?? uptime.data.value?.source":sub="monitors.length ? `${monitorsUp}/${monitors.length} monitors up` : null" not-connected-detail="Uptime Kuma monitors appear here once the uptime endpoint ships.">
-      <template #actions><NuxtLink to="/uptime" class="text-[12px] font-normal text-muted hover:text-fg">Details →</NuxtLink></template>
+      <template #actions><NuxtLink to="/uptime" class="tap-area text-[12px] font-normal text-muted hover:text-fg">Details →</NuxtLink></template>
       <div class="grid grid-cols-2 gap-2 p-4 sm:grid-cols-3 lg:grid-cols-6">
         <div v-for="m in monitors" :key="m.name" class="flex items-center gap-2 rounded-lg border border-line bg-surface-2 px-2.5 py-2" :class="`tone-${tone(m.status)}`">
           <span class="h-2 w-2 shrink-0 rounded-full" style="background: var(--tone)" />

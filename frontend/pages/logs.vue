@@ -54,7 +54,7 @@ function appLink(r: any): string | null {
           <input v-model="q" class="input w-48 pl-8" placeholder="Filter apps…" />
         </div>
         <div class="inline-flex rounded-lg border border-line-2 bg-surface-2 p-0.5 text-[12px] font-medium">
-          <button v-for="w in ['1h', '24h'] as const" :key="w" class="rounded-md px-2.5 py-1" :class="win === w ? 'bg-surface-3 text-fg' : 'text-muted'" @click="win = w">{{ w }}</button>
+          <button v-for="w in ['1h', '24h'] as const" :key="w" class="tap rounded-md px-2.5 py-1" :class="win === w ? 'bg-surface-3 text-fg' : 'text-muted'" @click="win = w">{{ w }}</button>
         </div>
       </div>
     </div>

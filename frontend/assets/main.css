@@ -262,6 +262,84 @@ body {
   background: transparent;
 }
 
+/* Phones and the Home Screen web app. env(safe-area-inset-*) is 0 outside an iPhone, and every
+   size rule below sits under a phone or touch media query, so desktop renders exactly as before. */
+:root {
+  --topbar-h: calc(3.5rem + env(safe-area-inset-top));
+  --gutter: 1rem;
+  --gutter-y: 1.25rem;
+}
+@media (min-width: 640px) {
+  :root {
+    --gutter: 1.5rem;
+    --gutter-y: 1.5rem;
+  }
+}
+/* The top bar runs up under the status bar (black-translucent) and clears the notch. */
+.app-topbar {
+  height: var(--topbar-h);
+  padding-top: env(safe-area-inset-top);
+}
+.app-sidebar {
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+  padding-left: env(safe-area-inset-left);
+}
+@media (max-width: 1023.98px) {
+  .app-topbar,
+  .app-main {
+    padding-left: max(var(--gutter), env(safe-area-inset-left));
+    padding-right: max(var(--gutter), env(safe-area-inset-right));
+  }
+  .app-main {
+    padding-bottom: calc(var(--gutter-y) + env(safe-area-inset-bottom));
+  }
+}
+@media (max-width: 767.98px) {
+  /* 44 px tap targets on phones. */
+  .btn,
+  .chip,
+  .input,
+  .tap {
+    min-height: 44px;
+  }
+  .btn,
+  .tap {
+    min-width: 44px;
+    justify-content: center;
+  }
+  .tap {
+    display: inline-flex;
+    align-items: center;
+  }
+  /* Small text links in panel headers: a 44 px hit area without changing the layout. */
+  .tap-area {
+    position: relative;
+  }
+  .tap-area::after {
+    content: '';
+    position: absolute;
+    inset: -14px -8px;
+  }
+}
+@media (pointer: coarse) {
+  /* iOS zooms into any field under 16 px on focus. */
+  input,
+  select,
+  textarea {
+    font-size: max(16px, 1em);
+  }
+}
+@media (hover: none) and (pointer: coarse) {
+  html,
+  body {
+    touch-action: manipulation;
+  }
+  .kbd {
+    display: none !important;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

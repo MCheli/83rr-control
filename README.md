@@ -33,6 +33,28 @@ and works down to phone width. Full-page screenshots of every tab are in
 | **Backups** | `/backups` | Every backup job (NAS, restic to R2, database dumps, AI Context): result, last run, age, size, runs, restore test |
 | **Logs & metrics** | `/logs` | Error and warning counts per container over 1 h / 24 h with Discover deep links, plus Grafana, OpenSearch Dashboards and Prometheus |
 | **Activity** | `/activity` | Sign-in state and the audit log of every action (who, app, action, parameters, result) |
+| Phone summary | `/mobile` | For phones (linked from the drawer; the Home Screen app opens here): active alerts (firing first, with priority and age, then the ones resolved in the last 24 h), the last 10 deploys, error-log spikes, the health tiles and links to every tab |
+
+### On a phone / iPhone Home Screen
+
+Safari → Share → **Add to Home Screen** installs the page as a standalone web
+app ("83rr", hexagon icon) like Cookbook, Tasks and Tallied: `public/manifest.webmanifest`
+(`start_url` `/mobile`, `scope` `/` so the sign-in callback stays inside the app,
+`display` standalone, dark theme colours), `apple-touch-icon.png` (180, opaque)
+and `icon-192/512/maskable-512.png`, all rendered from `public/icon.svg`. No
+service worker: it is a live status page. `index.html` and the manifest are
+served `Cache-Control: no-cache`, so the installed app picks up a release on
+its next launch.
+
+Below 768 px the shell pads by `env(safe-area-inset-*)` (the top bar runs under
+the status bar), controls are 44 px tall, fields use 16 px text on touch screens
+(no zoom on focus), and no tab scrolls sideways at 390 px; wide tables scroll
+inside their card. Desktop rendering is unchanged. Screenshots:
+[`docs/screenshots/mobile/`](docs/screenshots/mobile/).
+
+**Error spikes** (`GET /api/logs/spikes`): an app spikes when its last hour has
+at least 3 error-level log lines and at least 3× its own hourly average over
+the 23 hours before (the same cached OpenSearch aggregation as `/api/logs/summary`).
 
 Data refreshes every 30 s (the map every 12 s); the backend caches each source
 about 20 s. A source that fails, or an endpoint that is not deployed yet, shows
@@ -170,6 +192,7 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `/api/backups` | `{name, label, kind nas\|offsite\|sync\|db-dump, last_run, result ok\|failed\|stale\|never ran\|not run yet, age_hours, size, snapshots, last_restore_test}` |
 | `/api/security` | `{fail2ban: {bans_24h, bans_7d, found_24h, currently_banned, recent}, auth_failures: {postgres_24h, postgres_7d, by_namespace_24h, top_sources_24h}, dependency_track: {portfolio, projects: [{name, critical, high, medium, low}]}}` |
 | `/api/logs/summary` | per app `{error_1h, warn_1h, error_24h, warn_24h, lines_24h, errors_link, warnings_link}` and totals |
+| `/api/logs/spikes` | apps erroring well above their own baseline: `{app, error_1h, error_24h, baseline_per_hour, ratio (null = no errors in the 23 h before), errors_link}` plus the `rule` |
 | `/api/history/alerts?days=1..90` | stored alerts, newest first, plus `per_day` counts (default 7 days) |
 | `/api/history/deploys?days=1..90` | stored deploys (`result` Succeeded, or Failed/Error for failed syncs) |
 | `/api/history/restarts?days=1..90` | stored container restarts (pod, container, reason, exit code) |
@@ -215,7 +238,7 @@ cd frontend
 npm ci
 npm run dev
 npm run dev:live                        # same UI against the live API (LAN): http://127.0.0.1:3300
-npm run build && npm run build:check   # what CI runs
+npm test && npm run build && npm run build:check   # what CI runs
 
 # or the whole image
 docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 8000:8000 83rr-control

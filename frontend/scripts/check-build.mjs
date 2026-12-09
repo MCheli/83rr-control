@@ -21,8 +21,36 @@ if (!assets.some((f) => f.endsWith('.woff2'))) fail('fonts were not bundled (no 
 
 // Route paths live in the router chunk; each tab must be routable for deep links.
 const js = assets.filter((f) => f.endsWith('.js')).map((f) => readFileSync(new URL(f, assetDir), 'utf8')).join('\n')
-const routes = ['/overview', '/apps', '/apps/:name()', '/deploys', '/alerts', '/infrastructure', '/uptime', '/security', '/backups', '/logs', '/activity']
+const routes = ['/overview', '/apps', '/apps/:name()', '/deploys', '/alerts', '/infrastructure', '/uptime', '/security', '/backups', '/logs', '/activity', '/mobile']
 const missing = routes.filter((r) => !js.includes(`"${r}"`))
 if (missing.length) fail(`routes missing from the bundle: ${missing.join(', ')}`)
 
-console.log(`build ok: index.html + ${assets.length} assets, ${routes.length + 1} routes`)
+// Home Screen web app: index.html links the manifest and touch icon; the manifest opens the phone
+// summary standalone with scope / (so /auth/callback stays inside the app); every icon exists at its size.
+for (const tag of [
+  '<link rel="manifest" href="/manifest.webmanifest">',
+  '<link rel="apple-touch-icon" href="/apple-touch-icon.png">',
+  '<meta name="apple-mobile-web-app-capable" content="yes">',
+  '<meta name="apple-mobile-web-app-title" content="83rr">',
+]) {
+  if (!html.includes(tag)) fail(`index.html is missing ${tag}`)
+}
+if (!/<meta name="viewport" content="[^"]*viewport-fit=cover/.test(html)) fail('viewport lacks viewport-fit=cover')
+const manifest = JSON.parse(readFileSync(new URL('manifest.webmanifest', out), 'utf8'))
+if (manifest.start_url !== '/mobile' || manifest.scope !== '/' || manifest.display !== 'standalone') {
+  fail(`manifest start_url/scope/display wrong: ${manifest.start_url} ${manifest.scope} ${manifest.display}`)
+}
+const pngSize = (file) => {
+  const buf = readFileSync(new URL(file.replace(/^\//, ''), out))
+  if (buf.subarray(1, 4).toString('ascii') !== 'PNG') fail(`${file} is not a PNG`)
+  // colour type 2 (RGB): iOS fills transparent icon pixels with black
+  return { size: `${buf.readUInt32BE(16)}x${buf.readUInt32BE(20)}`, opaque: buf[25] === 2 || buf[25] === 0 }
+}
+for (const icon of manifest.icons) {
+  if (pngSize(icon.src).size !== icon.sizes) fail(`${icon.src} is not ${icon.sizes}`)
+}
+if (!manifest.icons.some((i) => i.purpose === 'maskable')) fail('manifest has no maskable icon')
+const touch = pngSize('/apple-touch-icon.png')
+if (touch.size !== '180x180' || !touch.opaque) fail('apple-touch-icon.png must be an opaque 180x180 PNG')
+
+console.log(`build ok: index.html + ${assets.length} assets, ${routes.length + 1} routes, manifest + ${manifest.icons.length + 1} icons`)

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { LogIn, LogOut, Menu, Moon, RefreshCw, Search, Sun, X } from '@lucide/vue'
+import { LogIn, LogOut, Menu, Moon, RefreshCw, Search, Smartphone, Sun, X } from '@lucide/vue'
 
 const route = useRoute()
 const theme = useTheme()
@@ -55,7 +55,7 @@ const statusTone = computed(() => level.value)
     <div class="pointer-events-none absolute inset-y-0 left-0 hidden w-60 border-r border-line bg-bg-2 lg:block" />
     <!-- Sidebar -->
     <aside
-      class="fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r border-line bg-bg-2 transition-transform duration-200 lg:translate-x-0"
+      class="app-sidebar fixed inset-y-0 left-0 z-40 flex w-60 flex-col border-r border-line bg-bg-2 transition-transform duration-200 lg:translate-x-0"
       :class="drawer ? 'translate-x-0' : '-translate-x-full'"
     >
       <div class="flex h-14 items-center gap-2.5 border-b border-line px-4">
@@ -66,7 +66,7 @@ const statusTone = computed(() => level.value)
           <div class="text-[13.5px] font-semibold tracking-tight">83rr control</div>
           <div class="font-mono text-[10.5px] text-muted">r630 · k3s · argo cd</div>
         </div>
-        <button class="ml-auto rounded-md p-1 text-muted hover:text-fg lg:hidden" aria-label="Close menu" @click="drawer = false"><X class="h-4 w-4" /></button>
+        <button class="tap ml-auto rounded-md p-1 text-muted hover:text-fg lg:hidden" aria-label="Close menu" @click="drawer = false"><X class="h-4 w-4" /></button>
       </div>
 
       <button class="mx-3 mt-3 flex items-center gap-2 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-[12.5px] text-muted transition hover:border-line-2 hover:text-fg" @click="palette = true">
@@ -76,6 +76,15 @@ const statusTone = computed(() => level.value)
       </button>
 
       <nav class="flex-1 overflow-y-auto px-3 py-3">
+        <!-- Phones only (the drawer): the summary the Home Screen app opens on. -->
+        <NuxtLink
+          to="/mobile"
+          class="mb-4 flex items-center gap-2.5 rounded-lg px-2 py-2.5 text-[13px] text-fg-2 transition hover:bg-surface-2 hover:text-fg lg:hidden"
+          :class="route.path === '/mobile' ? 'bg-surface-2 !text-fg' : ''"
+        >
+          <Smartphone class="h-4 w-4" :class="route.path === '/mobile' ? 'text-accent' : 'text-muted'" />
+          Phone summary
+        </NuxtLink>
         <div v-for="g in NAV_GROUPS" :key="g" class="mb-4">
           <div class="px-2 pb-1.5 text-[10.5px] font-semibold tracking-wider text-muted uppercase">{{ g }}</div>
           <NuxtLink
@@ -103,12 +112,12 @@ const statusTone = computed(() => level.value)
 
     <!-- Main column -->
     <div class="lg:pl-60">
-      <header class="sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-line bg-bg/80 px-4 backdrop-blur-md sm:gap-3 sm:px-6">
-        <button class="-ml-1 rounded-md p-1.5 text-muted hover:text-fg lg:hidden" aria-label="Open menu" @click="drawer = true"><Menu class="h-5 w-5" /></button>
+      <header class="app-topbar sticky top-0 z-20 flex h-14 items-center gap-2 border-b border-line bg-bg/80 px-4 backdrop-blur-md sm:gap-3 sm:px-6">
+        <button class="tap -ml-1 rounded-md p-1.5 text-muted hover:text-fg lg:hidden" aria-label="Open menu" @click="drawer = true"><Menu class="h-5 w-5" /></button>
         <div class="flex min-w-0 items-center gap-1.5 text-[13.5px]">
           <NuxtLink v-if="crumb" :to="current?.to ?? '/'" class="text-muted hover:text-fg">{{ current?.label }}</NuxtLink>
           <span v-if="crumb" class="text-muted">/</span>
-          <span class="truncate font-semibold">{{ crumb ?? current?.label ?? '83rr control' }}</span>
+          <span class="truncate font-semibold">{{ crumb ?? current?.label ?? (route.path === '/mobile' ? 'Summary' : '83rr control') }}</span>
         </div>
 
         <NuxtLink
@@ -153,11 +162,11 @@ const statusTone = computed(() => level.value)
       </header>
 
       <!-- Mobile status strip -->
-      <NuxtLink to="/overview" class="flex items-center gap-2 border-b border-line px-4 py-2 text-[12px] sm:hidden" :class="`tone-${statusTone}`" style="color: var(--tone)">
+      <NuxtLink v-if="route.path !== '/mobile'" to="/overview" class="flex items-center gap-2 border-b border-line px-4 py-2 text-[12px] sm:hidden" :class="`tone-${statusTone}`" style="color: var(--tone)">
         <span class="live-dot" /><span class="truncate">{{ headline }}</span>
       </NuxtLink>
 
-      <main class="mx-auto w-full max-w-[1480px] px-4 py-5 sm:px-6 sm:py-6">
+      <main class="app-main mx-auto w-full max-w-[1480px] px-4 py-5 sm:px-6 sm:py-6">
         <slot />
       </main>
     </div>
