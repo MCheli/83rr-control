@@ -170,6 +170,58 @@ there) and also show in the pod details panel.
 ![Kiosk info panel at a namespace with alerts](docs/screenshots/kiosk/kiosk-info-alerts-1920x1080.png)
 ![Kiosk info panel at an overview stop](docs/screenshots/kiosk/kiosk-info-cluster-1920x1080.png)
 
+**Host and network layers.** The same 3D scene also shows the server itself
+and the links between apps, quietly, so the pods stay the subject
+(`utils/map3dLayers.ts` draws them from `utils/map3dHost.ts` and
+`utils/map3dNetwork.ts`; data from `/api/host3d` every 10 s and `/api/net3d`
+every 60 s, fetched only while the view is drawing):
+
+- *Host* (the R630). The honeycomb stands on a dark chassis slab. Around its
+  top rim, one small segment per CPU core (56), lit and raised by that core's
+  busy % (`node_cpu_seconds_total` by `cpu`, 1 m); the slab's top grid
+  brightens and breathes very softly with the total. A segmented band along the
+  front (on the top edge and on the front face) splits memory into apps in use,
+  cache + buffers and free (`node_memory_*`: apps = total − free − buffers −
+  cached − SReclaimable). Three drums behind the back-left corner are `/`,
+  `/data` and `/storage`, filled to used % (amber from 85 %, red from 90 %;
+  /storage at ~83 % stays calm), with small ticks rising by read (cyan) and
+  write (lavender) rate of their device (`node_disk_*_bytes_total`: dm-0, sdh,
+  md0; log scale). Six bay lights on the back face are RAID md0's disks (green
+  active, red failed, dark missing; `node_md_disks`), a small battery block is
+  the UPS charge (amber pulse only on battery, red on low battery;
+  `homelab_ups_*`), and a red spark appears on any ECC error
+  (`node_edac_*`).
+- *Network*. A mast over the slab edge nearest the edge namespace (nginx) is
+  the server's LAN port, with two particle streams into and out of `edge`:
+  receive and transmit of `eno*` (cAdvisor's root cgroup, log scale; measured).
+  Arcs from `edge` to every namespace it proxies are the vhosts in homelab-k8s
+  `apps/edge/conf.d` (`backend/app/scene3d.py` `ROUTES`); their particles are
+  the **measured** requests per minute per route over the last 10 minutes,
+  counted in OpenSearch from the edge's access log (`host="…"` in the log line;
+  the ingest pipeline doesn't parse it into a field for k8s pods, so each vhost
+  is a phrase match). Idle routes stay a faint arc. Without OpenSearch the arcs
+  stay and the legend says "configured routes". Faint dashed arcs are the
+  **allowed** routes from the cluster's NetworkPolicies (egress rules resolved
+  to the pods they select): an app to its own database, one namespace to
+  another (Prometheus, OpenSearch, ntfy, basic-memory…), and stubs to LAN
+  devices on a faint "home network" ring on the floor (Mac mini, UniFi gateway,
+  Home Assistant, the thermal printer, the LAN). The dots on them are the
+  *source pods' own* transmit bytes (cAdvisor), not traffic on that link: the
+  cluster has no pod-to-pod flow data (no Hubble, no conntrack exporter), and
+  the legend says "allowed route; flow = the app's own traffic". The policies
+  are read live once the ServiceAccount may list them (homelab-k8s #74), else
+  from `backend/app/netpol_snapshot.json` (taken 2026-12-09).
+- The legend (top left) has a Host and a Network part, each with an on/off
+  toggle on the page (remembered on the device); the kiosk always shows both.
+  The overview frames the slab and the drums, and every other overview stop
+  of the tour is the **host stop**: the camera looks at the drums, bay lights
+  and UPS from behind the slab, and the info panel shows the R630 (CPU busy
+  and package temperature, memory split, disks, RAID, UPS, ECC, LAN in/out,
+  the busiest routes and how many routes the policies allow). On a phone
+  there are fewer particles and no labels on the slab; the layers stay on.
+  Everything is made once when the view opens (fixed-size buffers, rewritten
+  in place on new data, nothing allocated per frame) and disposed with it.
+
 **Mode cycle.** Alongside the camera tour the kiosk steps through the colour
 modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
 Health, Network, Health, Restarts, Health, Since deploy), in 3D: about 4
@@ -245,7 +297,7 @@ bundled; no font CDN), uPlot for time series, Lucide icons.
 ```
 browser ──▶ NodePort 30220 ──▶ control-page pod (FastAPI, uvicorn, uid 10001, read-only root fs)
                                  ├─ Kubernetes API  (ServiceAccount control-page: get/list/watch only)
-                                 │    applications.argoproj.io, pods, nodes, events
+                                 │    applications.argoproj.io, pods, nodes, events, networkpolicies
                                  ├─ Prometheus       http://prometheus.prometheus.svc:9090 (no auth)
                                  ├─ ntfy             http://ntfy.ntfy.svc/homelab/json?poll=1&since=72h
                                  │                    (read-only user claude-reader, token from a Secret)
@@ -309,6 +361,8 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `/api/alerts` | ntfy messages, newest first |
 | `/api/links` | links out |
 | `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
+| `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
+| `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |
@@ -373,7 +427,8 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
 
 - The ServiceAccount has only `get/list/watch` on pods, deployments,
   replicasets, statefulsets, daemonsets, services, nodes, events,
-  persistentvolumeclaims, namespaces and `applications.argoproj.io`. No
+  persistentvolumeclaims, namespaces, `networkpolicies.networking.k8s.io`
+  (for the 3D map's allowed routes; homelab-k8s #74) and `applications.argoproj.io`. No
   secrets, no write verbs (`kubectl auth can-i get secrets
   --as=system:serviceaccount:control-page:control-page` → `no`).
 - The pod runs as non-root with a read-only root filesystem, all

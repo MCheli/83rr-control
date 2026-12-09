@@ -67,6 +67,16 @@ class KubeSource:
         resp = self._apps.list_replica_set_for_all_namespaces(_preload_content=False)
         return self._json(resp).get("items", [])
 
+    def networkpolicies(self) -> list[dict]:
+        """NetworkPolicies, for the 3D map's allowed routes (needs list on networking.k8s.io)."""
+        self._clients()
+        from kubernetes import client
+
+        resp = client.NetworkingV1Api(self._core.api_client).list_network_policy_for_all_namespaces(
+            _preload_content=False
+        )
+        return self._json(resp).get("items", [])
+
     def warning_events(self) -> list[dict]:
         core, _ = self._clients()
         resp = core.list_event_for_all_namespaces(
