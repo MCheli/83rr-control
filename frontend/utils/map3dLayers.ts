@@ -21,6 +21,7 @@ import {
   bayLights,
   cpuLayout,
   diskTone,
+  drumLabel,
   edacErrors,
   logLevel,
   memorySplit,
@@ -343,7 +344,9 @@ export class SceneLayers {
 
   // labels (HTML, desktop only)
   private labelBox: HTMLElement | null = null
-  private labels: { div: HTMLElement; x: number; y: number; z: number; group: 'host' | 'net'; on: boolean; op: number }[] = []
+  /** `nudge`: kept clear of the other nudged labels on screen (the drums', UPS and RAID), moved up if they would
+   *  overlap; w, h = its measured size (-1 = measure again), sx, sy, op2 = this frame's place and opacity. */
+  private labels: { div: HTMLElement; x: number; y: number; z: number; group: 'host' | 'net'; on: boolean; op: number; nudge: boolean; w: number; h: number; sx: number; sy: number; op2: number }[] = []
   private v: any
 
   constructor(T: any, scene: any, common: any, root: HTMLElement, opts: LayerOptions) {
@@ -840,7 +843,7 @@ export class SceneLayers {
   }
 
   // ------------------------------------------------------------------ labels
-  private label(i: number, group: 'host' | 'net', html: string, x: number, y: number, z: number, tone = '') {
+  private label(i: number, group: 'host' | 'net', html: string, x: number, y: number, z: number, tone = '', nudge = false) {
     if (!this.labelBox) return
     let l = this.labels[i]
     if (!l) {
@@ -848,11 +851,14 @@ export class SceneLayers {
       div.style.cssText =
         "position:absolute;left:0;top:0;white-space:nowrap;text-align:center;font:600 11px/1.25 'JetBrains Mono Variable','SF Mono',Menlo,monospace;letter-spacing:.06em;color:#8fe3f5;text-shadow:0 0 3px #000,0 0 8px rgb(0 0 0 / 80%);opacity:0;transition:opacity .5s;will-change:transform,opacity"
       this.labelBox.appendChild(div)
-      l = this.labels[i] = { div, x, y, z, group, on: true, op: 0 }
+      l = this.labels[i] = { div, x, y, z, group, on: true, op: 0, nudge, w: -1, h: -1, sx: 0, sy: 0, op2: 0 }
     }
-    if (l.div.innerHTML !== html) l.div.innerHTML = html
+    if (l.div.innerHTML !== html) {
+      l.div.innerHTML = html
+      l.w = -1
+    }
     l.div.style.color = LABEL_TONE[tone] ?? LABEL_TONE['']
-    Object.assign(l, { x, y, z, group, on: true })
+    Object.assign(l, { x, y, z, group, on: true, nudge })
   }
 
   private updateLabels() {
@@ -880,15 +886,19 @@ export class SceneLayers {
           s.mem[1],
           'mem',
         )
+      // Each drum: its mount and size, then used · free · used % (decimal units, like df -H). A faint dark backing
+      // keeps the numbers readable where the label crosses the lit pods behind the drums.
       ;(h.disks ?? []).slice(0, 3).forEach((d: any, k: number) => {
         const [x, z] = s.drums[k]
-        this.label(i++, 'host', `${d.mount} ${d.used_percent != null ? Math.round(d.used_percent) : '—'} %`, x, -SLAB_T + DRUM_H + 0.5, z, diskTone(d.used_percent))
+        const t = drumLabel(d)
+        const html = `<div style="background:rgb(2 12 18 / 62%);padding:2px 6px;border-radius:3px"><b style="font-size:13px">${t.head}</b>${sub(t.sub)}</div>`
+        this.label(i++, 'host', html, x, -SLAB_T + DRUM_H + 0.5, z, t.tone === 'ok' ? '' : t.tone, true)
       })
       const lights = bayLights(h.raid)
       if (lights.length)
-        this.label(i++, 'host', `RAID ${lights.filter((x) => x === 'ok').length}/${lights.length}`, s.bays[0] + 1.5, -SLAB_T * 0.15, s.z0, lights.includes('bad') ? 'bad' : '')
+        this.label(i++, 'host', `RAID ${lights.filter((x) => x === 'ok').length}/${lights.length}`, s.bays[0] + 1.5, -SLAB_T * 0.15, s.z0, lights.includes('bad') ? 'bad' : '', true)
       if (this.upsMode)
-        this.label(i++, 'host', `UPS ${Math.round(h.ups.charge_percent ?? 0)} %${this.upsMode === 'mains' ? '' : ' · ON BATTERY'}`, s.ups[0], -SLAB_T + 2.4, s.ups[1], this.upsMode === 'mains' ? '' : this.upsMode === 'low' ? 'bad' : 'warn')
+        this.label(i++, 'host', `UPS ${Math.round(h.ups.charge_percent ?? 0)} %${this.upsMode === 'mains' ? '' : ' · ON BATTERY'}`, s.ups[0], -SLAB_T + 2.4, s.ups[1], this.upsMode === 'mains' ? '' : this.upsMode === 'low' ? 'bad' : 'warn', true)
       if (edacErrors(h.edac)) this.label(i++, 'host', `ECC ERRORS ${edacErrors(h.edac)}`, s.x1 - 1.2, 1.4, s.z1 - 1.2, 'bad')
     }
     const ns = this.ns
@@ -946,23 +956,54 @@ export class SceneLayers {
   }
 
   private placeLabels(camera: any, w: number, h: number, labelFar: number) {
-    for (const l of this.labels) {
+    const L = this.labels
+    for (const l of L) {
+      l.op2 = 0
       if (!l.on) continue
       const shown = l.group === 'host' ? this.host.visible : this.net.visible
-      let op = 0
-      if (shown) {
-        this.v.set(l.x, l.y, l.z).project(camera)
-        if (this.v.z <= 1 && Math.abs(this.v.x) <= 1.1 && Math.abs(this.v.y) <= 1.1) {
-          const x = (this.v.x * 0.5 + 0.5) * w
-          const y = (-this.v.y * 0.5 + 0.5) * h
-          l.div.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`
-          this.v.set(l.x, l.y, l.z)
-          op = Math.max(0, Math.min(0.9, 1.3 - camera.position.distanceTo(this.v) / labelFar))
-        }
+      if (!shown) continue
+      this.v.set(l.x, l.y, l.z).project(camera)
+      if (this.v.z <= 1 && Math.abs(this.v.x) <= 1.1 && Math.abs(this.v.y) <= 1.1) {
+        l.sx = (this.v.x * 0.5 + 0.5) * w
+        l.sy = (-this.v.y * 0.5 + 0.5) * h
+        this.v.set(l.x, l.y, l.z)
+        l.op2 = Math.max(0, Math.min(0.9, 1.3 - camera.position.distanceTo(this.v) / labelFar))
       }
-      if (Math.abs(op - l.op) > 0.02) {
-        l.op = op
-        l.div.style.opacity = op.toFixed(2)
+    }
+    // The drum, UPS and RAID labels stand close together: each one that would overlap another label on screen (any
+    // that is showing and stays put, or an earlier one of these) moves up until it is clear, so the drums' two-line
+    // labels stack instead of covering each other or the floor ring's names. Sizes are measured once per text.
+    const GAP_X = 10
+    const GAP_Y = 5
+    for (let i = 0; i < L.length; i++) {
+      const a = L[i]
+      if (!a.nudge || a.op2 <= 0.05) continue
+      for (let pass = 0; pass < 6; pass++) {
+        let moved = false
+        for (let j = 0; j < L.length; j++) {
+          const b = L[j]
+          if (j === i || b.op2 <= 0.05 || (b.nudge && j > i)) continue
+          if (a.w <= 0) {
+            a.w = a.div.offsetWidth
+            a.h = a.div.offsetHeight
+          }
+          if (b.w <= 0) {
+            b.w = b.div.offsetWidth
+            b.h = b.div.offsetHeight
+          }
+          if (Math.abs(a.sx - b.sx) < (a.w + b.w) / 2 + GAP_X && a.sy > b.sy - b.h - GAP_Y && a.sy - a.h < b.sy + GAP_Y) {
+            a.sy = b.sy - b.h - GAP_Y
+            moved = true
+          }
+        }
+        if (!moved) break
+      }
+    }
+    for (const l of L) {
+      if (l.op2 > 0) l.div.style.transform = `translate(${l.sx.toFixed(1)}px, ${l.sy.toFixed(1)}px) translate(-50%, -100%)`
+      if (Math.abs(l.op2 - l.op) > 0.02) {
+        l.op = l.op2
+        l.div.style.opacity = l.op2.toFixed(2)
       }
     }
   }

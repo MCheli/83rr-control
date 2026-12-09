@@ -12,7 +12,7 @@
 //   bay lights RAID md0's disks (green active, red failed, dark missing); battery block = UPS charge
 //   red spark  any ECC (EDAC) error
 
-import { bytes, rate } from './format.ts'
+import { bytes, bytesSI, rate } from './format.ts'
 
 /** Slab border around the honeycomb, its thickness, and where the drums stand. World units (hexagon radius 1). */
 export const SLAB_MARGIN = 2.6
@@ -189,6 +189,55 @@ export type Tone = 'ok' | 'warn' | 'bad'
 export function diskTone(usedPercent: number | null | undefined): Tone {
   const p = usedPercent ?? 0
   return p >= 90 ? 'bad' : p >= 85 ? 'warn' : 'ok'
+}
+
+export interface DiskSpace {
+  mount: string
+  size: number | null
+  used: number | null
+  free: number | null
+  pct: number | null
+  tone: Tone
+}
+
+/**
+ * One volume's space from /api/host3d's disks (node-exporter's size and avail bytes, used_percent =
+ * 100 * (1 - avail / size)). Used = size - avail, so used + free = size and used / size = used_percent: the three
+ * numbers always agree with each other. Like `df`, "free" is what a normal user can still write.
+ */
+export function diskSpace(d: { mount?: string; size_bytes?: number | null; avail_bytes?: number | null; used_percent?: number | null }): DiskSpace {
+  const size = d.size_bytes != null && d.size_bytes > 0 ? d.size_bytes : null
+  let free = d.avail_bytes != null ? Math.max(0, d.avail_bytes) : null
+  let pct = d.used_percent ?? null
+  if (size != null && free != null) free = Math.min(free, size)
+  if (pct == null && size != null && free != null) pct = 100 * (1 - free / size)
+  const used = size != null && free != null ? size - free : size != null && pct != null ? (size * pct) / 100 : null
+  if (free == null && size != null && used != null) free = size - used
+  return { mount: d.mount ?? '?', size, used, free, pct, tone: diskTone(pct) }
+}
+
+/** A drum's two-line label: "/storage · 4.96 TB" over "4.12 TB used · 842 GB free · 83 %". */
+export function drumLabel(d: Parameters<typeof diskSpace>[0]): { head: string; sub: string; tone: Tone } {
+  const s = diskSpace(d)
+  const pct = s.pct != null ? `${Math.round(s.pct)} %` : '— %'
+  const head = s.size != null ? `${s.mount} · ${bytesSI(s.size)}` : s.mount
+  const sub = s.size != null ? `${bytesSI(s.used)} used · ${bytesSI(s.free)} free · ${pct}` : `${pct} used`
+  return { head, sub, tone: s.tone }
+}
+
+/**
+ * The info panel's storage table: one row per volume, then a total across them when there is more than one with
+ * a known size (the percentage of the total is by bytes, so /storage dominates it).
+ */
+export function storageRows(disks: any[] | null | undefined): { rows: DiskSpace[]; total: DiskSpace | null } {
+  const rows = (disks ?? []).map(diskSpace)
+  const known = rows.filter((r) => r.size != null && r.used != null && r.free != null)
+  if (known.length < 2) return { rows, total: null }
+  const size = known.reduce((t, r) => t + r.size!, 0)
+  const used = known.reduce((t, r) => t + r.used!, 0)
+  const free = known.reduce((t, r) => t + r.free!, 0)
+  const pct = size > 0 ? (100 * used) / size : null
+  return { rows, total: { mount: 'Total', size, used, free, pct, tone: diskTone(pct) } }
 }
 
 /** 0..1 on a log scale from `lo` to `hi` (bytes/s or requests/min); 0 for nothing. */

@@ -28,6 +28,28 @@ export function bytes(n?: number | null): string {
   return `${v >= 100 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`
 }
 
+/**
+ * Bytes in decimal units (1000-based: kB, MB, GB, TB), three significant figures, the way `df -H` and disk
+ * makers count: 4.96e12 -> "4.96 TB", 842e9 -> "842 GB", 99.96e9 -> "100 GB", 999.7e9 -> "1.00 TB".
+ */
+export function bytesSI(n?: number | null): string {
+  if (n == null || !Number.isFinite(n)) return '—'
+  const units = ['B', 'kB', 'MB', 'GB', 'TB', 'PB']
+  let i = 0
+  let v = Math.abs(n)
+  while (v >= 1000 && i < units.length - 1) {
+    v /= 1000
+    i++
+  }
+  // 999.7 rounds to "1.00e+3" at three figures: carry it into the next unit.
+  if (i > 0 && i < units.length - 1 && Number(v.toPrecision(3)) >= 1000) {
+    v /= 1000
+    i++
+  }
+  const s = i === 0 ? String(Math.round(v)) : v.toPrecision(3)
+  return `${n < 0 ? '-' : ''}${s} ${units[i]}`
+}
+
 export function rate(n?: number | null): string {
   return n == null ? '—' : `${bytes(n)}/s`
 }
