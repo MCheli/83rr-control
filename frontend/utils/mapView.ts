@@ -36,6 +36,7 @@ export function initialView({ query, saved, webgl, allowed = true }: ViewInputs)
 /**
  * ?kiosk=1 on the home page: the 3D map alone on the whole screen (no sidebar, header or map
  * controls), touring by itself, for a screen left running (`chromium --kiosk "<url>/?view=3d&kiosk=1"`).
+ * The ambient display frames it as its Cluster 3D slide (`&privacy=1` and its messages: utils/embed.ts).
  */
 export function isKiosk(query: unknown): boolean {
   const v = Array.isArray(query) ? query[0] : query

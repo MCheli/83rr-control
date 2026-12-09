@@ -19,6 +19,7 @@ import { KIOSK_IDLE_MS, KIOSK_RELOAD_MS, VIEW_KEY, initialView, isKiosk, isPhone
 import { cycleSchedule, cycles, parseCycle, slotAt, tick, type CycleClock } from '~/utils/kioskCycle'
 import { describeNamespace } from '~/utils/namespaceDescriptions'
 import { countedRestarts } from '~/utils/map3d'
+import { embedFromQuery, embedMessage, type EmbedState } from '~/utils/embed'
 
 const REFRESH_MS = 12_000
 
@@ -124,6 +125,7 @@ function onCycling(on: boolean) {
 const slotProgress = computed(() => Math.min(1, cycleInSlot.value / cycleCfg.value.dwellS))
 
 async function refresh() {
+  if (!embed.value.visible) return
   try {
     const r = await fetch('/api/map', { cache: 'no-store' })
     if (!r.ok) throw new Error(`/api/map: HTTP ${r.status}`)
@@ -161,6 +163,17 @@ watch(selectedUid, (uid) => {
   if (uid && kiosk.value) closeTimer = setTimeout(close, KIOSK_IDLE_MS)
 })
 
+// Framed by the ambient display (utils/embed.ts): ?privacy=1 and the parent's messages; off screen there, the 3D
+// view stops drawing and the map stops polling until the slide comes round again.
+const embed = ref<EmbedState>({ privacy: false, visible: true })
+function onEmbedMessage(e: MessageEvent) {
+  const next = embedMessage(embed.value, e.data, e.source === window.parent)
+  if (!next) return
+  const back = next.visible && !embed.value.visible
+  embed.value = next
+  if (back) refresh()
+}
+
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let reloadTimer: ReturnType<typeof setTimeout> | undefined
@@ -176,6 +189,8 @@ onMounted(() => {
   const m = params.get('metric') as Metric | null
   if (m && METRICS.some((x) => x.key === m)) metric.value = m
   wantedPod.value = params.get('pod')
+  embed.value = embedFromQuery(route.query)
+  if (window.parent !== window) window.addEventListener('message', onEmbedMessage)
   webgl.value = hasWebgl()
   phone.value = isPhone(window.innerWidth, !!window.matchMedia?.('(pointer: coarse)').matches)
   let saved: string | null = null
@@ -205,6 +220,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKey)
+  window.removeEventListener('message', onEmbedMessage)
 })
 
 // The workload a pod belongs to (`Deployment/deptrack-apiserver` -> `deptrack-apiserver`):
@@ -662,6 +678,8 @@ function grafana(p: any): string {
           :can-fullscreen="canFullscreen && !kiosk"
           :fullscreen="fullscreen"
           :hidden="view !== '3d'"
+          :paused="!embed.visible"
+          :privacy="embed.privacy"
           :map="data"
           @select="select"
           @deselect="close"
