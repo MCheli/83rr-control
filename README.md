@@ -179,21 +179,26 @@ every 60 s, fetched only while the view is drawing):
 - *Host* (the R630). The honeycomb stands on a dark chassis slab. Around its
   top rim, one small segment per CPU core (56), lit and raised by that core's
   busy % (`node_cpu_seconds_total` by `cpu`, 1 m); the slab's top grid
-  brightens and breathes very softly with the total. A segmented band along the
-  front (on the top edge and on the front face) splits memory into apps in use,
-  cache + buffers and free (`node_memory_*`: apps = total − free − buffers −
-  cached − SReclaimable). Three drums behind the back-left corner are `/`,
+  brightens and breathes very softly with the total. Memory is the R630's own
+  DIMM slots on the front margin: two banks of 12 (one per CPU), 20 of them
+  empty sockets and the four real 32 GiB sticks standing in them (EDAC lists
+  4 × 32 GiB). The sticks share the total equally and light from the bottom
+  up, one after another: apps in use (orange), then cache + buffers (blue), the
+  rest dark board (`node_memory_*`: apps = total − free − buffers − cached −
+  SReclaimable). Three big drums centred behind the back edge are `/`,
   `/data` and `/storage`, filled to used % (amber from 85 %, red from 90 %;
   /storage at ~83 % stays calm), with small ticks rising by read (cyan) and
   write (lavender) rate of their device (`node_disk_*_bytes_total`: dm-0, sdh,
-  md0; log scale). Six bay lights on the back face are RAID md0's disks (green
+  md0; log scale). Six bay lights on the back face, left of the drums, are RAID md0's disks (green
   active, red failed, dark missing; `node_md_disks`), a small battery block is
   the UPS charge (amber pulse only on battery, red on low battery;
   `homelab_ups_*`), and a red spark appears on any ECC error
   (`node_edac_*`).
-- *Network*. A mast over the slab edge nearest the edge namespace (nginx) is
-  the server's LAN port, with two particle streams into and out of `edge`:
-  receive and transmit of `eno*` (cAdvisor's root cgroup, log scale; measured).
+- *Network*. A small wireframe cloud straight above the edge namespace (nginx)
+  is the server's LAN port, with a vertical stream of bits between it and
+  `edge`: receive coming down (cyan), transmit going up (orange), of `eno*`
+  (cAdvisor's root cgroup, log scale; measured). It is the whole port, so LAN
+  traffic counts too, and the label says "LAN PORT".
   Arcs from `edge` to every namespace it proxies are the vhosts in homelab-k8s
   `apps/edge/conf.d` (`backend/app/scene3d.py` `ROUTES`); their particles are
   the **measured** requests per minute per route over the last 10 minutes,
@@ -215,7 +220,7 @@ every 60 s, fetched only while the view is drawing):
   toggle on the page (remembered on the device); the kiosk always shows both.
   The overview frames the slab and the drums, and every other overview stop
   of the tour is the **host stop**: the camera looks at the drums, bay lights
-  and UPS from behind the slab, and the info panel shows the R630 (CPU busy
+  and UPS from behind the middle of the slab, and the info panel shows the R630 (CPU busy
   and package temperature, memory split, disks, RAID, UPS, ECC, LAN in/out,
   the busiest routes and how many routes the policies allow). On a phone
   there are fewer particles and no labels on the slab; the layers stay on.

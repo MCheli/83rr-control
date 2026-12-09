@@ -531,6 +531,7 @@ function frameField() {
   const ext = layers?.extent()
   const fw = Math.max(built.width, ext?.w ?? 0)
   const fh = Math.max(built.height, ext?.d ?? 0)
+  stats.field = [built.width, built.height]
   overviewDist = (Math.max(fw / camera.aspect, fh) / (2 * tanHalf)) * 1.05 + 8
   const freeAspect = camera.aspect * (1 - panelFrac())
   overviewDistPanel = (Math.max(fw / freeAspect, fh) / (2 * tanHalf)) * 1.05 + 8
@@ -594,6 +595,11 @@ function toggleTour() {
 function resetView() {
   stopTour()
   Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88, az: 0.7 })
+}
+function lookAt(x: number, z: number, dist: number, el: number, az: number) {
+  stopTour()
+  touched()
+  Object.assign(goal, { x, z, dist, el, az })
 }
 
 /** Glide to a pod (when it is picked here or in the side list). */
@@ -900,7 +906,7 @@ let io: IntersectionObserver | null = null
 let alertTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 // window.__map3d: what a soak test reads (renderer.info's live geometries, textures and shader programs too).
-const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0, ripple: null as ReturnType<typeof newRipple>['fired'], sim: 0 }
+const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0, ripple: null as ReturnType<typeof newRipple>['fired'], sim: 0, field: [0, 0] }
 
 function resize() {
   if (!renderer || !root.value) return
@@ -1066,6 +1072,8 @@ onMounted(() => {
   io.observe(el)
   document.addEventListener('visibilitychange', onVis)
   ;(window as any).__map3d = stats
+  // For screenshot scripts: stop the tour and glide to a view (target x, z; distance, elevation, turn).
+  ;(window as any).__map3dLook = lookAt
   loadAlerts()
   loadDeploys()
   alertTimer = setInterval(() => {
@@ -1098,6 +1106,7 @@ onBeforeUnmount(() => {
   renderer.domElement.remove()
   renderer = null
   if ((window as any).__map3d === stats) delete (window as any).__map3d
+  if ((window as any).__map3dLook === lookAt) delete (window as any).__map3dLook
 })
 
 // A refresh with the same pods updates heights and colours in place; new or gone pods rebuild the scene
