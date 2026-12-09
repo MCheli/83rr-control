@@ -3,6 +3,7 @@ import { History, LogIn, LogOut, Search, User } from '@lucide/vue'
 
 const now = useNow()
 const { me, signedIn, meStatus, authAvailable } = useAuth()
+const loginHref = useLoginHref()
 // The audit log needs a session (401 otherwise).
 const audit = useApi<any>(() => (signedIn.value ? '/api/audit?limit=200' : null), { interval: 30_000 })
 const auditStatus = computed(() => (signedIn.value ? audit.status.value : 'ok'))
@@ -51,7 +52,7 @@ const actionLabel = (a: string) => ACTION_LABELS[a as keyof typeof ACTION_LABELS
           <div class="font-medium">Not signed in</div>
           <div class="text-[12.5px] text-muted">The console is read-only until you sign in with the allowed Google account.</div>
         </div>
-        <a href="/auth/login" class="btn btn-primary ml-auto"><LogIn class="h-3.5 w-3.5" /> Sign in with Google</a>
+        <a :href="loginHref" class="btn btn-primary ml-auto"><LogIn class="h-3.5 w-3.5" /> Sign in with Google</a>
       </template>
       <template v-else>
         <span class="grid h-10 w-10 place-items-center rounded-full bg-surface-3 text-muted"><User class="h-5 w-5" /></span>

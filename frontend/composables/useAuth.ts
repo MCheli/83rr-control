@@ -47,6 +47,12 @@ export function useAuth() {
   }
 }
 
+/** Same-window link to Google sign-in that comes back to the current page (the server checks `next`). */
+export function useLoginHref() {
+  const route = useRoute()
+  return computed(() => `/auth/login?next=${encodeURIComponent(route.fullPath || '/')}`)
+}
+
 export async function runAction(app: string, action: string, body: { revision_id?: string | number; reason?: string } = {}) {
   const me = await fetch('/api/me', { cache: 'no-store', credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null))
   if (!me?.signed_in) return { status: 'error', detail: 'Not signed in' } as ActionResult

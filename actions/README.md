@@ -183,6 +183,16 @@ written; successful catalog/audit reads are not. The backend shows it at
   the state/nonce/PKCE verifier ride in the signed `cp_oauth` cookie, so
   Google's redirect comes back into the window, or iOS home-screen web app,
   that started it. Keep it that way (`test_login_is_same_window_navigation`).
+- Return path: the links are `/auth/login?next=<current route>` (`useLoginHref()`).
+  `next` rides in the signed `cp_oauth` cookie (never sent to Google) and the
+  callback redirects there. `safe_next()` accepts only a same-origin path:
+  printable ASCII, one leading `/`, no `//`, no backslash, no scheme or host
+  once parsed, nothing under `/auth/`. Anything else becomes `/`. It is
+  checked at login and again at the callback.
+- Every sign-in error or refusal is a plain HTML page (no JS) with **Try
+  again** (`/auth/login?next=…`) and **Back to the page** (the same `next`).
+  The iOS home-screen app has no browser chrome, so the page itself is the way
+  back. It shows the same message text as before and nothing more.
 - The MCP connector's Google sign-ins return to the same `/auth/callback`;
   mcp_oauth handles those first and never touches `cp_session`/`cp_oauth`.
 - Secure cookies need HTTPS: sign in at https://server.ops.markcheli.com (the

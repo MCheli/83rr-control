@@ -17,6 +17,7 @@ const podCpu = useSeries('pod_cpu', range, name)
 const podMem = useSeries('pod_memory', range, name)
 const actions = useActions(name)
 const { authAvailable } = useAuth()
+const loginHref = useLoginHref()
 
 const app = computed(() => (apps.data.value?.apps ?? []).find((a: any) => a.name === name.value))
 const appTone = computed(() => (app.value ? worst(tone(app.value.health), tone(app.value.sync)) : 'muted'))
@@ -101,7 +102,7 @@ const totalMem = computed(() => (app.value?.pods ?? []).reduce((s: number, p: an
               <button v-if="actions.can('rollback')" class="btn" @click="actions.request('rollback')"><Undo2 class="h-3.5 w-3.5" /> Roll back</button>
               <span v-if="!actions.available.value.length" class="text-[12px] text-muted">{{ actions.entry.value?.protected ? 'Protected: no actions for this app' : 'No actions available for this app' }}</span>
             </template>
-            <a v-else-if="authAvailable" href="/auth/login" class="text-[12px] text-muted hover:text-fg">Sign in to sync, restart or roll back</a>
+            <a v-else-if="authAvailable" :href="loginHref" class="text-[12px] text-muted hover:text-fg">Sign in to sync, restart or roll back</a>
           </div>
         </div>
         <div v-if="app.health_message || (app.operation?.message && app.operation.phase !== 'Succeeded')" class="mt-4 rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-fg-2">
