@@ -581,12 +581,6 @@ function grafana(p: any): string {
           @unsupported="no3d"
           @fullscreen="toggleFullscreen"
         />
-        <!-- Bare map: how fresh the picture is and what needs attention, since nothing else on screen says it. -->
-        <div v-if="bare && view === '3d' && data" class="bare-status" :class="{ off: fetchError }">
-          <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
-          <template v-if="fetchError">offline · showing the map from {{ ago(new Date(lastGood ?? lastUpdated ?? now).toISOString(), now) }}</template>
-          <template v-else>{{ data.totals.pods }} pods · <b :class="{ bad: counts.bad }">{{ counts.bad }} failing</b> · <b :class="{ warn: counts.warn }">{{ counts.warn }} not ready</b> · updated {{ ago(new Date(lastUpdated ?? now).toISOString(), now) }}</template>
-        </div>
         <div v-else class="honeycomb" @click="onMapClick">
           <figure v-for="c in clusters" :key="c.name" class="cluster">
             <svg
@@ -625,6 +619,13 @@ function grafana(p: any): string {
           </figure>
           <div v-if="data && !clusters.length" class="dim" style="padding: 24px">No pods to show.</div>
           <div v-if="!data && !fetchError" class="dim" style="padding: 24px">Loading the cluster…</div>
+        </div>
+        <!-- Bare map: how fresh the picture is and what needs attention, since nothing else on screen says it.
+             (After the honeycomb: between the 3D view's v-if and the honeycomb's v-else it broke the pair.) -->
+        <div v-if="bare && view === '3d' && data" class="bare-status" :class="{ off: fetchError }">
+          <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
+          <template v-if="fetchError">offline · showing the map from {{ ago(new Date(lastGood ?? lastUpdated ?? now).toISOString(), now) }}</template>
+          <template v-else>{{ data.totals.pods }} pods · <b :class="{ bad: counts.bad }">{{ counts.bad }} failing</b> · <b :class="{ warn: counts.warn }">{{ counts.warn }} not ready</b> · updated {{ ago(new Date(lastUpdated ?? now).toISOString(), now) }}</template>
         </div>
 
         <aside class="ranked">
