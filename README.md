@@ -21,7 +21,7 @@ and works down to phone width. Full-page screenshots of every tab are in
 
 | Tab | URL | What it shows |
 |---|---|---|
-| **Map** (home) | `/` | Live honeycomb of every pod, grouped by namespace, coloured by memory, CPU, network, health, restarts or time since deploy; click a tile for details and the app's actions |
+| **Map** (home) | `/` | Live honeycomb of every pod, grouped by namespace, coloured by memory, CPU, network, health, restarts or time since deploy; click a tile for details and the app's actions; a 2D/3D toggle switches to a 3D view of the same pods |
 | **Overview** | `/overview` | Health hero with the open issues, KPI tiles with sparklines (apps healthy, pods, alerts 24 h, CPU, memory, fullest disk), live CPU/memory/network charts, recent deploys, active alerts, Uptime Kuma strip, quick links |
 | **Apps** | `/apps` | Every Argo CD application as a grid or table: search, health/sync filter chips, sort by name, last deploy or restarts; problems float to the top |
 | App detail | `/apps/<name>` | Status header with Sync / Restart / Roll back (signed in only), the "pinned: auto-sync paused" banner with Resume, pods table, per-app CPU and memory charts (1h–7d), deploy history with image and revision, log error/warning counts, alerts that mention the app, links to Argo CD, Grafana, logs and manifests |
@@ -89,6 +89,23 @@ namespace (the label under each group gives its pod count and memory).
 | Details panel | Phone |
 |---|---|
 | ![details panel](docs/map-details.png) | ![phone](docs/map-phone.png) |
+
+**2D / 3D.** A toggle by the live status switches the map between the flat
+honeycomb (the default) and a 3D view of the same pods, ported from the
+ambient display's Cluster 3D slide: each pod is a hexagonal column whose
+height is its memory (log scale) and whose colour follows the metric buttons.
+A pulsing ring at a column's foot means restarts (faster = more), a light
+beam means not ready (amber) or failing (red), and a ◆ hangs over a namespace
+that alerts named in the last 24 h. Drag to turn (right- or shift-drag to
+pan), scroll or pinch to zoom, click or tap a column for the same details
+panel. **Auto tour** drifts the camera between the namespaces that most need
+a look, as on the ambient display; any drag stops it. The choice is
+remembered on the device; `?view=3d` links straight to it. three.js r170 is
+vendored in `frontend/vendor/three` (MIT) and only loads when 3D is picked;
+the render loop stops when the map is off screen or the tab is hidden. With
+no WebGL the toggle is hidden and the map stays 2D.
+
+![3D view](docs/screenshots/map-3d.png)
 
 ### Frontend layout
 

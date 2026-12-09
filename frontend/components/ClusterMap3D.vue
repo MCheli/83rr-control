@@ -1,0 +1,1051 @@
+<script setup lang="ts">
+// The cluster map's 3D view: every pod as a hexagonal column on a dark grid floor, laid out in the same
+// honeycomb as the 2D map. Ported from the ambient display's "Cluster 3D" slide (MCheli/ambient-display,
+// web/slides/server3d.js), with the camera under the user's control and an optional auto tour.
+//   height        memory in use (log scale)
+//   colour        whatever the page's metric buttons pick (the 2D map's colours)
+//   pulsing ring  restarts at the column's foot: faster pulse = more restarts
+//   beam          a light beam up from a pod that's not ready (amber) or failing (red)
+//   ◆ marker      over a namespace that alerts mentioned in the last 24 h
+// three.js r170 is vendored in vendor/three (MIT). Nuxt loads this component (and three.js with it) only
+// when someone picks 3D. Each kind of mark is one instanced draw; the render loop runs only while the view
+// is on screen and the tab is visible, and everything is disposed when the view closes.
+import * as THREE from '../vendor/three/three.module.min.js'
+import { bytes } from '~/utils/format'
+import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
+import { alertCounts, cameraStops, columnHeight, cssRgb, rayColumn, sortNamespaces, worldLayout, type Cell, type Cluster3D } from '~/utils/map3d'
+
+const props = defineProps<{
+  namespaces: any[]
+  metric: Metric
+  colorOf: (pod: any) => string
+  glowOf: (pod: any) => boolean
+  selectedUid: string | null
+  /** Phone or other small device: fewer pixels drawn, no HUD key. */
+  lite?: boolean
+}>()
+const emit = defineEmits<{
+  select: [pod: any]
+  hover: [pod: any | null, clientX: number, clientY: number]
+  unsupported: []
+}>()
+
+const root = ref<HTMLElement | null>(null)
+const labelsEl = ref<HTMLElement | null>(null)
+const touring = ref(true)
+const trackName = ref<string | null>(null)
+const fps = ref(0)
+const ALERT_WINDOW_S = 24 * 3600
+const alertsByNs = ref<Record<string, number>>({})
+let alertList: any[] = []
+
+// ------------------------------------------------------------------ shaders (as on the ambient slide)
+const COLUMN_VS = `
+attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx;
+varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx;
+void main() {
+  vec3 p = position; vY = p.y; p.y *= aH;
+  vW = vec3(p.x + aPos.x, p.y, p.z + aPos.y);
+  vCol = aCol; vN = normal; vFx = aFx;
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const COLUMN_FS = `
+uniform float uTime; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
+varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx;
+void main() {
+  vec3 n = normalize(vN);
+  float top = step(0.5, n.y);
+  float diff = 0.38 + 0.62 * max(dot(n, normalize(vec3(0.45, 0.85, 0.3))), 0.0);
+  vec3 c = vCol * diff * mix(0.35 + 0.65 * vY, 1.25, top);
+  float band = 1.0 - smoothstep(0.0, 0.06, abs(fract(vW.y * 0.6 - uTime * 0.35) - 0.5) - 0.44);
+  c += vCol * band * 0.22 * (1.0 - top);
+  vec3 V = normalize(uCam - vW);
+  c += vCol * pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.55;
+  c += vCol * vFx.x * (0.35 + 0.25 * sin(uTime * 3.0));
+  c *= mix(1.0, 0.45, vFx.y);
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
+}`
+const EDGE_VS = `
+attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx;
+varying vec3 vCol; varying vec3 vW; varying float vY;
+void main() {
+  vec3 p = position; vY = p.y; p.y *= aH;
+  vW = vec3(p.x * 1.004 + aPos.x, p.y, p.z * 1.004 + aPos.y);
+  vCol = mix(aCol, vec3(1.0), 0.35) * mix(1.0, 0.5, aFx.y);
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const EDGE_FS = `
+uniform vec3 uCam; uniform vec2 uFogRange;
+varying vec3 vCol; varying vec3 vW; varying float vY;
+void main() {
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(vCol * (0.35 + 0.65 * vY) * (1.0 - fog), 1.0);
+}`
+const RING_VS = `
+attribute vec2 aPos; attribute float aRate; attribute float aPhase;
+uniform float uTime; varying float vA;
+void main() {
+  float k = fract(uTime * aRate + aPhase);
+  vA = (1.0 - k) * (1.0 - k);
+  vec3 p = position * (1.0 + k * 1.5);
+  gl_Position = projectionMatrix * viewMatrix * vec4(p.x + aPos.x, 0.04, p.z + aPos.y, 1.0);
+}`
+const RING_FS = `
+uniform vec3 uCol; varying float vA;
+void main() { gl_FragColor = vec4(uCol * vA, 1.0); }`
+const BEAM_VS = `
+attribute vec2 aPos; attribute float aBase; attribute vec3 aCol; attribute float aR;
+varying vec3 vCol; varying float vY;
+void main() {
+  vY = position.y;
+  vCol = aCol;
+  vec3 p = vec3(position.x * aR + aPos.x, aBase + position.y * 16.0, position.z * aR + aPos.y);
+  gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+}`
+const BEAM_FS = `
+uniform float uTime; varying vec3 vCol; varying float vY;
+void main() {
+  float a = pow(1.0 - vY, 2.2) * (0.55 + 0.45 * sin(uTime * 4.0));
+  gl_FragColor = vec4(vCol * a, 1.0);
+}`
+const PAD_VS = `
+attribute vec2 aPos; attribute vec3 aCol;
+varying vec3 vCol; varying vec3 vW;
+void main() {
+  vCol = aCol; vW = vec3(position.x + aPos.x, 0.012, position.z + aPos.y);
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const PAD_FS = `
+uniform vec3 uCam; uniform vec2 uFogRange; varying vec3 vCol; varying vec3 vW;
+void main() {
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(vCol * (1.0 - fog), 1.0);
+}`
+const FLOOR_VS = `
+varying vec3 vW;
+void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`
+const FLOOR_FS = `
+uniform vec3 uFocus; uniform float uTime; uniform vec3 uBg; uniform float uFar;
+varying vec3 vW;
+float grid(vec2 p, float w) { vec2 g = abs(fract(p - 0.5) - 0.5) / fwidth(p); return 1.0 - min(min(g.x, g.y) / w, 1.0); }
+void main() {
+  float d = length(vW.xz - uFocus.xz);
+  float fade = 1.0 - smoothstep(uFar * 0.25, uFar, d);
+  float minor = grid(vW.xz / 2.0, 1.0), major = grid(vW.xz / 10.0, 1.4);
+  float r = mod(uTime * 9.0, 70.0);
+  float sweep = (1.0 - smoothstep(0.0, 1.8, abs(d - r))) * (1.0 - r / 70.0);
+  vec3 c = uBg + vec3(0.05, 0.42, 0.5) * (minor * 0.22 + major * 0.5) * fade + vec3(0.2, 0.8, 0.95) * sweep * 0.22 * fade;
+  gl_FragColor = vec4(c, 1.0);
+}`
+
+const smooth = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
+const FOCUS_S = 9 // seconds per tour stop
+const BG = new THREE.Vector3(0.008, 0.02, 0.028)
+
+// ------------------------------------------------------------------ renderer and the parts that outlive a refresh
+let renderer: any = null
+let scene: any = null
+let camera: any = null
+let floorMat: any = null
+let floorGeo: any = null
+const common = {
+  uTime: { value: 0 },
+  uCam: { value: new THREE.Vector3() },
+  uFog: { value: BG.clone() },
+  uFogRange: { value: new THREE.Vector2(60, 160) },
+}
+// Shared geometries (built once).
+let prism: any = null
+let prismEdges: any = null
+let padBase: any = null
+let ringBase: any = null
+let beamBaseGeo: any = null
+let markerGeo: any = null
+const mats: Record<string, any> = {}
+let selEdges: any = null
+let hoverEdges: any = null
+
+// ------------------------------------------------------------------ what one refresh of the data builds
+type Built = {
+  key: string
+  cells: (Cell & { cluster: Cluster3D<any> })[]
+  clusters: Cluster3D<any>[]
+  width: number
+  height: number
+  objects: any[]
+  geos: any[]
+  attrs: Record<string, any>
+  aH: Float32Array
+  aCol: Float32Array
+  aFx: Float32Array
+  hTarget: Float32Array
+  colTarget: Float32Array
+  delay: Float32Array
+  beamIdx: number[]
+  beamBase: Float32Array | null
+  beamAttr: any
+  markers: any[]
+  anchors: { c: Cluster3D<any>; div: HTMLElement; pos: any; w: number; h: number; op: number }[]
+}
+let built: Built | null = null
+const heightsByUid = new Map<string, number>()
+const labelOp = new Map<string, number>()
+
+function layoutKey(list: any[]) {
+  return list.map((ns) => `${ns.name}:${ns.pods.map((p: any) => p.uid).join(',')}`).join('|')
+}
+
+function clearBuilt() {
+  if (!built) return
+  built.cells.forEach((c, i) => heightsByUid.set(c.pod.uid, built!.aH[i]))
+  for (const a of built.anchors) labelOp.set(a.c.ns.name, a.op)
+  for (const o of built.objects) scene.remove(o)
+  for (const g of built.geos) g.dispose()
+  if (labelsEl.value) labelsEl.value.innerHTML = ''
+  built = null
+}
+
+function build() {
+  if (!scene) return
+  const list = sortNamespaces(props.namespaces ?? []).filter((ns: any) => ns.pods.length)
+  clearBuilt()
+  if (!list.length) return
+  const layout = worldLayout(list)
+  const cells = layout.clusters.flatMap((c) => c.cells.map((q) => ({ ...q, cluster: c })))
+  const n = cells.length
+  const objects: any[] = []
+  const geos: any[] = []
+  const keep = <T,>(g: T) => (geos.push(g), g)
+
+  const aPos = new Float32Array(n * 2)
+  const aH = new Float32Array(n)
+  const aCol = new Float32Array(n * 3)
+  const aFx = new Float32Array(n * 2)
+  const hTarget = new Float32Array(n)
+  const colTarget = new Float32Array(n * 3)
+  const delay = new Float32Array(n)
+  const mem = makeScale(
+    list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((v: any): v is number => v != null),
+    'memory',
+  )
+  const nodata = cssRgb(NO_DATA)
+  cells.forEach((c, i) => {
+    aPos[i * 2] = c.x
+    aPos[i * 2 + 1] = c.z
+    hTarget[i] = columnHeight(c.pod.memory_bytes == null ? null : position(c.pod.memory_bytes, mem))
+    aH[i] = heightsByUid.get(c.pod.uid) ?? 0
+    delay[i] = heightsByUid.has(c.pod.uid) ? 0 : Math.hypot(c.x, c.z) * 0.035
+    aFx[i * 2 + 1] = c.pod.health === 'done' ? 1 : 0
+    aCol.set(nodata, i * 3)
+  })
+  const attrs: Record<string, any> = {
+    aPos: new THREE.InstancedBufferAttribute(aPos, 2),
+    aH: new THREE.InstancedBufferAttribute(aH, 1),
+    aCol: new THREE.InstancedBufferAttribute(aCol, 3),
+    aFx: new THREE.InstancedBufferAttribute(aFx, 2),
+  }
+  const instanced = (base: any, names: string[], count = n) => {
+    const g = keep(new THREE.InstancedBufferGeometry().copy(base))
+    for (const k of names) g.setAttribute(k, attrs[k])
+    g.instanceCount = count
+    return g
+  }
+  const add = (o: any) => {
+    o.frustumCulled = false
+    scene.add(o)
+    objects.push(o)
+    return o
+  }
+  add(new THREE.Mesh(instanced(prism, ['aPos', 'aH', 'aCol', 'aFx']), mats.column))
+  add(new THREE.LineSegments(instanced(prismEdges, ['aPos', 'aH', 'aCol', 'aFx']), mats.edge))
+
+  // Floor pads: a faint hexagon under every pod, amber for namespaces alerts mentioned.
+  {
+    const pc = new Float32Array(n * 3)
+    cells.forEach((c, i) => pc.set(alertsByNs.value[c.cluster.ns.name] ? [0.22, 0.14, 0.02] : [0.03, 0.14, 0.17], i * 3))
+    const g = keep(new THREE.InstancedBufferGeometry().copy(padBase))
+    g.setAttribute('aPos', attrs.aPos)
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(pc, 3))
+    g.instanceCount = n
+    add(new THREE.Mesh(g, mats.pad))
+  }
+
+  // Restart rings: two expanding rings per pod that has restarted; the pulse speeds up with the count.
+  const restarting = cells.filter((c) => c.pod.restarts > 0)
+  if (restarting.length) {
+    const m = restarting.length * 2
+    const rp = new Float32Array(m * 2)
+    const rr = new Float32Array(m)
+    const rph = new Float32Array(m)
+    restarting.forEach((c, i) => {
+      for (const k of [0, 1]) {
+        const j = i * 2 + k
+        rp[j * 2] = c.x
+        rp[j * 2 + 1] = c.z
+        rr[j] = 0.25 + 0.22 * Math.log2(1 + c.pod.restarts)
+        rph[j] = k * 0.5 + ((i * 0.137) % 1)
+      }
+    })
+    const g = keep(new THREE.InstancedBufferGeometry().copy(ringBase))
+    g.setAttribute('aPos', new THREE.InstancedBufferAttribute(rp, 2))
+    g.setAttribute('aRate', new THREE.InstancedBufferAttribute(rr, 1))
+    g.setAttribute('aPhase', new THREE.InstancedBufferAttribute(rph, 1))
+    g.instanceCount = m
+    add(new THREE.Mesh(g, mats.ring))
+  }
+
+  // Beams over pods that are not ready or failing: a bright core and a soft halo each.
+  const troubled = cells.map((c, i) => ({ c, i })).filter(({ c }) => c.pod.health === 'bad' || c.pod.health === 'warn')
+  let beamBase: Float32Array | null = null
+  let beamAttr: any = null
+  const beamIdx: number[] = []
+  if (troubled.length) {
+    const m = troubled.length * 2
+    const bp = new Float32Array(m * 2)
+    const bc = new Float32Array(m * 3)
+    const br = new Float32Array(m)
+    beamBase = new Float32Array(m)
+    troubled.forEach(({ c, i }, k) => {
+      const colr = cssRgb(c.pod.health === 'bad' ? '#ff4a3a' : '#ffb21e')
+      for (const [j, r, s] of [
+        [k * 2, 0.12, 1],
+        [k * 2 + 1, 0.55, 0.25],
+      ]) {
+        bp[j * 2] = c.x
+        bp[j * 2 + 1] = c.z
+        br[j] = r
+        bc.set(colr.map((v) => v * s), j * 3)
+        beamIdx[j] = i
+        beamBase[j] = aH[i]
+      }
+    })
+    const g = keep(new THREE.InstancedBufferGeometry().copy(beamBaseGeo))
+    g.setAttribute('aPos', new THREE.InstancedBufferAttribute(bp, 2))
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(bc, 3))
+    g.setAttribute('aR', new THREE.InstancedBufferAttribute(br, 1))
+    beamAttr = new THREE.InstancedBufferAttribute(beamBase, 1)
+    g.setAttribute('aBase', beamAttr)
+    g.instanceCount = m
+    add(new THREE.Mesh(g, mats.beam))
+  }
+
+  // Namespace labels (HTML, projected every frame) and alert diamonds over the namespaces alerts named.
+  const markers: any[] = []
+  const anchors: Built['anchors'] = []
+  for (const c of layout.clusters) {
+    const maxH = Math.max(...c.cells.map((q) => hTarget[cells.findIndex((x) => x.pod === q.pod)]))
+    const pods = c.ns.pods as any[]
+    const bad = pods.some((p) => p.health === 'bad')
+    const warn = pods.some((p) => p.health === 'warn')
+    const memNs = pods.reduce((s, p) => s + (p.memory_bytes || 0), 0)
+    const al = alertsByNs.value[c.ns.name] || 0
+    const div = document.createElement('div')
+    div.className = `m3-label${bad ? ' bad' : warn ? ' warn' : ''}`
+    div.innerHTML = `<b>${esc(c.ns.name)}</b><small>${pods.length} pod${pods.length === 1 ? '' : 's'}${memNs ? ` · ${bytes(memNs)}` : ''}</small>${al ? ` <span class="al">◆ ${al}</span>` : ''}`
+    const op = labelOp.get(c.ns.name) ?? 0
+    div.style.opacity = String(op)
+    labelsEl.value?.appendChild(div)
+    if (al) {
+      const g = new THREE.Group()
+      g.add(new THREE.Mesh(markerGeo, mats.marker), new THREE.Mesh(markerGeo, mats.markerCore))
+      g.position.set(c.x, maxH + 2.9, c.z)
+      g.userData.y = maxH + 2.9
+      add(g)
+      markers.push(g)
+    }
+    anchors.push({ c, div, pos: new THREE.Vector3(c.x, maxH + 1.0, c.z), w: div.offsetWidth, h: div.offsetHeight, op })
+  }
+
+  built = {
+    key: layoutKey(list),
+    cells,
+    clusters: layout.clusters,
+    width: layout.width,
+    height: layout.height,
+    objects,
+    geos,
+    attrs,
+    aH,
+    aCol,
+    aFx,
+    hTarget,
+    colTarget,
+    delay,
+    beamIdx,
+    beamBase,
+    beamAttr,
+    markers,
+    anchors,
+  }
+  recolour(true)
+  frameField()
+}
+
+/** Colours (and the glow) follow the page's metric buttons; columns ease to the new colours. */
+function recolour(snap = false) {
+  if (!built) return
+  built.cells.forEach((c, i) => {
+    built!.colTarget.set(cssRgb(props.colorOf(c.pod)), i * 3)
+    built!.aFx[i * 2] = props.glowOf(c.pod) ? 1 : 0
+  })
+  if (snap && built.cells.every((c) => heightsByUid.has(c.pod.uid))) built.aCol.set(built.colTarget)
+  built.attrs.aFx.needsUpdate = true
+  built.attrs.aCol.needsUpdate = true
+}
+
+// ------------------------------------------------------------------ camera
+// cam eases toward goal; the tour moves goal between namespaces, a drag or the wheel moves it by hand.
+const cam = { x: 0, z: 0, dist: 80, el: 0.9, az: 0.7 }
+const goal = { x: 0, z: 0, dist: 60, el: 0.88, az: 0.7 }
+let overviewDist = 60
+let sim = 0
+let tourClock = 0
+let stopIdx = -1
+let follow = 1 // how fast cam catches up with goal (fast while dragging)
+
+function frameField() {
+  if (!built || !camera) return
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
+  overviewDist = (Math.max(built.width / camera.aspect, built.height) / (2 * tanHalf)) * 1.05 + 8
+  common.uFogRange.value.set(overviewDist * 0.9, overviewDist * 2.4)
+  floorMat.uniforms.uFar.value = overviewDist * 1.6
+  if (stopIdx < 0) {
+    Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88 })
+    Object.assign(cam, { x: 0, z: 0, dist: overviewDist * 1.25, el: 0.9, az: goal.az })
+  }
+}
+
+function stops() {
+  return built ? cameraStops(built.clusters, alertsByNs.value) : []
+}
+
+function tourStop(k: number) {
+  const s = stops()
+  if (k % 5 === 0 || !s.length) return null
+  return s[(k - 1 - Math.floor(k / 5)) % s.length]
+}
+
+function stopTour() {
+  touring.value = false
+  trackName.value = null
+  stopIdx = -1
+}
+function toggleTour() {
+  if (touring.value) return stopTour()
+  touring.value = true
+  tourClock = 0
+  stopIdx = -1
+}
+function resetView() {
+  stopTour()
+  Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88, az: 0.7 })
+}
+
+/** Glide to a pod (when it is picked here or in the side list). */
+function focusPod(uid: string | null) {
+  if (!uid || !built) return
+  const c = built.cells.find((x) => x.pod.uid === uid)
+  if (!c) return
+  stopTour()
+  Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(goal.dist, 22), el: Math.max(0.45, Math.min(goal.el, 0.75)) })
+}
+
+function advance(dt: number) {
+  sim += dt
+  if (touring.value) {
+    tourClock += dt
+    const k = Math.floor(tourClock / FOCUS_S)
+    if (k !== stopIdx) {
+      stopIdx = k
+      const c = tourStop(k)
+      trackName.value = c ? c.ns.name : null
+      if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
+      else Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88 })
+    }
+    goal.az += dt * 0.045
+  }
+  const r = follow
+  cam.x = smooth(cam.x, goal.x, 0.75 * r, dt)
+  cam.z = smooth(cam.z, goal.z, 0.75 * r, dt)
+  cam.dist = smooth(cam.dist, goal.dist, 0.6 * r, dt)
+  cam.el = smooth(cam.el, goal.el + (touring.value ? 0.08 * Math.sin(sim * 0.09) : 0), 0.5 * r, dt)
+  cam.az = smooth(cam.az, goal.az, 0.9 * r, dt)
+  if (!built) return
+  // Columns rise from the floor the first time, outward from the middle; colours ease between metrics.
+  const b = built
+  let moving = false
+  for (let i = 0; i < b.cells.length; i++) {
+    if (sim > b.delay[i] && Math.abs(b.aH[i] - b.hTarget[i]) > 1e-3) {
+      b.aH[i] = smooth(b.aH[i], b.hTarget[i], 2.4, dt)
+      moving = true
+    }
+    for (let j = i * 3; j < i * 3 + 3; j++) {
+      if (Math.abs(b.aCol[j] - b.colTarget[j]) > 1e-3) {
+        b.aCol[j] = smooth(b.aCol[j], b.colTarget[j], 2.2, dt)
+        moving = true
+      }
+    }
+  }
+  if (moving) {
+    b.attrs.aH.needsUpdate = true
+    b.attrs.aCol.needsUpdate = true
+    if (b.beamAttr && b.beamBase) {
+      b.beamIdx.forEach((i, j) => (b.beamBase![j] = b.aH[i]))
+      b.beamAttr.needsUpdate = true
+    }
+  }
+}
+
+const look = new THREE.Vector3()
+function place() {
+  camera.position.set(
+    cam.x + Math.sin(cam.az) * Math.cos(cam.el) * cam.dist,
+    Math.sin(cam.el) * cam.dist,
+    cam.z + Math.cos(cam.az) * Math.cos(cam.el) * cam.dist,
+  )
+  look.set(cam.x, 1.2, cam.z)
+  camera.lookAt(look)
+  common.uCam.value.copy(camera.position)
+  common.uTime.value = sim
+  floorMat.uniforms.uFocus.value.set(cam.x, 0, cam.z)
+}
+
+// Outline on the picked (and hovered) column.
+function placeOutline(o: any, uid: string | null) {
+  const c = uid && built ? built.cells.findIndex((x) => x.pod.uid === uid) : -1
+  o.visible = c >= 0
+  if (c < 0) return
+  const cell = built!.cells[c]
+  o.position.set(cell.x, 0, cell.z)
+  o.scale.set(1.08, Math.max(0.05, built!.aH[c]) * 1.01, 1.08)
+}
+
+// Labels follow their namespaces on screen; where two would overlap, the more interesting one wins.
+const v = new THREE.Vector3()
+function placeLabels() {
+  if (!built || !root.value) return
+  const w = root.value.clientWidth
+  const h = root.value.clientHeight
+  const rank = new Map(stops().map((c, i) => [c, i]))
+  const sel = props.selectedUid ? built.cells.find((c) => c.pod.uid === props.selectedUid)?.cluster : null
+  const focusName = trackName.value ?? sel?.ns.name ?? null
+  const isFocus = (a: Built['anchors'][number]) => a.c.ns.name === focusName
+  const order = [...built.anchors].sort((a, b) => Number(isFocus(b)) - Number(isFocus(a)) || rank.get(a.c)! - rank.get(b.c)!)
+  const labelFar = overviewDist * 1.4
+  const placed: number[][] = []
+  for (const a of order) {
+    a.div.classList.toggle('focus', isFocus(a))
+    if (!a.w) {
+      a.w = a.div.offsetWidth
+      a.h = a.div.offsetHeight
+    }
+    v.copy(a.pos).project(camera)
+    let op = 0
+    if (v.z <= 1 && Math.abs(v.x) <= 1.2 && Math.abs(v.y) <= 1.2) {
+      const x = (v.x * 0.5 + 0.5) * w
+      const y = (-v.y * 0.5 + 0.5) * h
+      const r = [x - a.w / 2 - 6, y - a.h - 4, x + a.w / 2 + 6, y + 4]
+      if (!placed.some((p) => r[0] < p[2] && p[0] < r[2] && r[1] < p[3] && p[1] < r[3])) {
+        placed.push(r)
+        op = isFocus(a) ? 1 : Math.max(0, Math.min(1, 1.25 - camera.position.distanceTo(a.pos) / labelFar))
+        a.div.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`
+      }
+    }
+    if (Math.abs(op - a.op) > 0.01) {
+      a.op = op
+      a.div.style.opacity = op.toFixed(2)
+    }
+  }
+}
+
+// ------------------------------------------------------------------ picking and input
+const ray = new THREE.Raycaster()
+const ndc = new THREE.Vector2()
+function pick(clientX: number, clientY: number): any | null {
+  if (!built || !renderer) return null
+  const box = renderer.domElement.getBoundingClientRect()
+  ndc.set(((clientX - box.left) / box.width) * 2 - 1, -((clientY - box.top) / box.height) * 2 + 1)
+  ray.setFromCamera(ndc, camera)
+  const o: [number, number, number] = [ray.ray.origin.x, ray.ray.origin.y, ray.ray.origin.z]
+  const d: [number, number, number] = [ray.ray.direction.x, ray.ray.direction.y, ray.ray.direction.z]
+  let best: { t: number; pod: any } | null = null
+  built.cells.forEach((c, i) => {
+    const t = rayColumn(o, d, c.x, c.z, 0.8, Math.max(0.05, built!.aH[i]))
+    if (t != null && (!best || t < best.t)) best = { t, pod: c.pod }
+  })
+  return (best as { t: number; pod: any } | null)?.pod ?? null
+}
+
+const pointers = new Map<number, { x: number; y: number }>()
+let dragMoved = 0
+let pinch: { d: number; mx: number; my: number } | null = null
+let hoverUid: string | null = null
+let panMode = false
+
+function onPointerDown(e: PointerEvent) {
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
+  ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
+  dragMoved = 0
+  panMode = e.button === 2 || e.shiftKey || e.ctrlKey || e.metaKey
+  if (pointers.size === 2) {
+    const [a, b] = [...pointers.values()]
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 }
+  }
+}
+function panBy(dx: number, dy: number) {
+  const k = goal.dist / 600
+  const sx = Math.cos(cam.az)
+  const sz = -Math.sin(cam.az)
+  goal.x -= (dx * sx + dy * Math.sin(cam.az)) * k
+  goal.z -= (dx * sz + dy * Math.cos(cam.az)) * k
+  const lim = overviewDist
+  goal.x = Math.max(-lim, Math.min(lim, goal.x))
+  goal.z = Math.max(-lim, Math.min(lim, goal.z))
+}
+function zoomBy(f: number) {
+  goal.dist = Math.max(8, Math.min(overviewDist * 2, goal.dist * f))
+}
+function onPointerMove(e: PointerEvent) {
+  const p = pointers.get(e.pointerId)
+  if (!p) {
+    if (e.pointerType !== 'mouse') return
+    const pod = pick(e.clientX, e.clientY)
+    hoverUid = pod?.uid ?? null
+    emit('hover', pod, e.clientX, e.clientY)
+    if (renderer) renderer.domElement.style.cursor = pod ? 'pointer' : 'grab'
+    return
+  }
+  const dx = e.clientX - p.x
+  const dy = e.clientY - p.y
+  p.x = e.clientX
+  p.y = e.clientY
+  dragMoved += Math.abs(dx) + Math.abs(dy)
+  if (dragMoved < 4) return
+  if (touring.value) stopTour()
+  follow = 6
+  hoverUid = null
+  emit('hover', null, 0, 0)
+  if (pointers.size >= 2 && pinch) {
+    const [a, b] = [...pointers.values()]
+    const d = Math.hypot(a.x - b.x, a.y - b.y)
+    const mx = (a.x + b.x) / 2
+    const my = (a.y + b.y) / 2
+    if (d > 0 && pinch.d > 0) zoomBy(pinch.d / d)
+    goal.el = Math.max(0.15, Math.min(1.45, goal.el + (my - pinch.my) * 0.006))
+    pinch = { d, mx, my }
+    return
+  }
+  if (panMode) panBy(dx, dy)
+  else {
+    goal.az -= dx * 0.006
+    goal.el = Math.max(0.15, Math.min(1.45, goal.el + dy * 0.004))
+  }
+}
+function onPointerUp(e: PointerEvent) {
+  const wasClick = pointers.size === 1 && dragMoved < 4 && e.button === 0
+  pointers.delete(e.pointerId)
+  if (pointers.size < 2) pinch = null
+  follow = 1.6
+  if (!wasClick) return
+  const pod = pick(e.clientX, e.clientY)
+  if (pod) emit('select', pod)
+}
+function onWheel(e: WheelEvent) {
+  e.preventDefault()
+  if (touring.value) stopTour()
+  follow = 3
+  zoomBy(Math.exp(e.deltaY * 0.0012))
+}
+function onLeave() {
+  hoverUid = null
+  emit('hover', null, 0, 0)
+}
+
+// ------------------------------------------------------------------ alerts (namespace mentions, last 24 h)
+async function loadAlerts() {
+  try {
+    const r = await fetch('/api/alerts', { cache: 'no-store' })
+    if (!r.ok) return
+    alertList = (await r.json())?.alerts ?? []
+    countAlerts()
+  } catch {}
+}
+function countAlerts() {
+  const next = alertCounts(alertList, props.namespaces ?? [], Date.now() / 1000 - ALERT_WINDOW_S)
+  if (JSON.stringify(next) !== JSON.stringify(alertsByNs.value)) {
+    alertsByNs.value = next
+    build()
+  }
+}
+const alertTotal = computed(() => Object.values(alertsByNs.value).reduce((s, n) => s + n, 0))
+
+// ------------------------------------------------------------------ lifecycle
+let raf = 0
+let running = false
+let visible = true
+let last = 0
+let frames = 0
+let fpsAt = 0
+let ro: ResizeObserver | null = null
+let io: IntersectionObserver | null = null
+let alertTimer: ReturnType<typeof setInterval> | undefined
+const stats = { fps: 0, pods: 0, draws: 0 }
+
+function resize() {
+  if (!renderer || !root.value) return
+  const w = root.value.clientWidth || 600
+  const h = root.value.clientHeight || 400
+  renderer.setSize(w, h, false)
+  camera.aspect = w / h
+  camera.updateProjectionMatrix()
+  frameField()
+  if (built) for (const a of built.anchors) a.w = 0
+}
+
+function frame(now: number) {
+  raf = requestAnimationFrame(frame)
+  const dt = Math.min(0.1, (now - last) / 1000 || 0)
+  last = now
+  advance(dt)
+  if (built) for (const m of built.markers) {
+    m.rotation.y = sim * 1.4
+    m.position.y = m.userData.y + Math.sin(sim * 2) * 0.25
+  }
+  place()
+  placeOutline(selEdges, props.selectedUid)
+  placeOutline(hoverEdges, hoverUid !== props.selectedUid ? hoverUid : null)
+  renderer.render(scene, camera)
+  placeLabels()
+  frames++
+  if (now - fpsAt >= 1000) {
+    stats.fps = fps.value = Math.round((frames * 1000) / (now - fpsAt))
+    stats.pods = built?.cells.length ?? 0
+    stats.draws = renderer.info.render.calls
+    frames = 0
+    fpsAt = now
+  }
+}
+function start() {
+  if (running || !renderer || document.hidden || !visible) return
+  running = true
+  last = performance.now()
+  fpsAt = last
+  frames = 0
+  raf = requestAnimationFrame(frame)
+}
+function stop() {
+  running = false
+  cancelAnimationFrame(raf)
+}
+const onVis = () => (document.hidden ? stop() : start())
+
+onMounted(() => {
+  const el = root.value!
+  try {
+    renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+  } catch {
+    emit('unsupported')
+    return
+  }
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, props.lite ? 1.25 : 1.5))
+  renderer.setClearColor(0x020507, 1)
+  el.prepend(renderer.domElement)
+  scene = new THREE.Scene()
+  camera = new THREE.PerspectiveCamera(42, 16 / 9, 0.5, 900)
+
+  prism = new THREE.CylinderGeometry(0.86, 0.86, 1, 6, 1).translate(0, 0.5, 0).toNonIndexed()
+  prism.computeVertexNormals()
+  prismEdges = new THREE.EdgesGeometry(prism, 30)
+  padBase = new THREE.CircleGeometry(1, 6, Math.PI / 2).rotateX(-Math.PI / 2)
+  ringBase = new THREE.RingGeometry(0.92, 1.04, 6, 1, Math.PI / 2).rotateX(-Math.PI / 2)
+  beamBaseGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true).translate(0, 0.5, 0)
+  markerGeo = new THREE.OctahedronGeometry(0.55)
+  const additive = { transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }
+  mats.column = new THREE.ShaderMaterial({ vertexShader: COLUMN_VS, fragmentShader: COLUMN_FS, uniforms: common })
+  mats.edge = new THREE.ShaderMaterial({ vertexShader: EDGE_VS, fragmentShader: EDGE_FS, uniforms: common, ...additive })
+  mats.pad = new THREE.ShaderMaterial({ vertexShader: PAD_VS, fragmentShader: PAD_FS, uniforms: common, ...additive })
+  mats.ring = new THREE.ShaderMaterial({
+    vertexShader: RING_VS,
+    fragmentShader: RING_FS,
+    uniforms: { uTime: common.uTime, uCol: { value: new THREE.Vector3(1, 0.35, 0.22) } },
+    ...additive,
+    side: THREE.DoubleSide,
+  })
+  mats.beam = new THREE.ShaderMaterial({ vertexShader: BEAM_VS, fragmentShader: BEAM_FS, uniforms: { uTime: common.uTime }, ...additive, side: THREE.DoubleSide })
+  mats.marker = new THREE.MeshBasicMaterial({ color: 0xffc24a, wireframe: true, transparent: true, opacity: 0.95 })
+  mats.markerCore = new THREE.MeshBasicMaterial({ color: 0x7a4a00, ...additive })
+  mats.sel = new THREE.LineBasicMaterial({ color: 0xc4b5fd, transparent: true, opacity: 1, depthTest: false })
+  mats.hover = new THREE.LineBasicMaterial({ color: 0x9be7ff, transparent: true, opacity: 0.6, depthTest: false })
+  selEdges = new THREE.LineSegments(prismEdges, mats.sel)
+  hoverEdges = new THREE.LineSegments(prismEdges, mats.hover)
+  selEdges.renderOrder = hoverEdges.renderOrder = 10
+  scene.add(selEdges, hoverEdges)
+
+  floorGeo = new THREE.PlaneGeometry(1, 1)
+  floorMat = new THREE.ShaderMaterial({
+    vertexShader: FLOOR_VS,
+    fragmentShader: FLOOR_FS,
+    uniforms: { uFocus: { value: new THREE.Vector3() }, uTime: common.uTime, uBg: { value: BG.clone() }, uFar: { value: 120 } },
+  })
+  const floor = new THREE.Mesh(floorGeo, floorMat)
+  floor.rotation.x = -Math.PI / 2
+  floor.scale.set(1200, 1200, 1)
+  scene.add(floor)
+
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) touring.value = false
+  resize()
+  build()
+  if (props.selectedUid) focusPod(props.selectedUid)
+
+  const c = renderer.domElement
+  c.addEventListener('pointerdown', onPointerDown)
+  c.addEventListener('pointermove', onPointerMove)
+  c.addEventListener('pointerup', onPointerUp)
+  c.addEventListener('pointercancel', onPointerUp)
+  c.addEventListener('pointerleave', onLeave)
+  c.addEventListener('wheel', onWheel, { passive: false })
+  c.addEventListener('contextmenu', (e: Event) => e.preventDefault())
+  c.style.cursor = 'grab'
+  ro = new ResizeObserver(resize)
+  ro.observe(el)
+  io = new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting
+    visible ? start() : stop()
+  })
+  io.observe(el)
+  document.addEventListener('visibilitychange', onVis)
+  ;(window as any).__map3d = stats
+  loadAlerts()
+  alertTimer = setInterval(loadAlerts, 60_000)
+  place()
+  renderer.render(scene, camera)
+  start()
+})
+
+onBeforeUnmount(() => {
+  stop()
+  clearInterval(alertTimer)
+  document.removeEventListener('visibilitychange', onVis)
+  ro?.disconnect()
+  io?.disconnect()
+  if (!renderer) return
+  clearBuilt()
+  for (const g of [prism, prismEdges, padBase, ringBase, beamBaseGeo, markerGeo, floorGeo]) g?.dispose()
+  for (const m of Object.values(mats)) m.dispose()
+  floorMat?.dispose()
+  renderer.dispose()
+  renderer.forceContextLoss()
+  renderer.domElement.remove()
+  renderer = null
+  if ((window as any).__map3d === stats) delete (window as any).__map3d
+})
+
+// A refresh with the same pods updates heights and colours in place; new or gone pods rebuild the scene
+// (columns keep their heights, so nothing regrows).
+watch(
+  () => props.namespaces,
+  () => {
+    if (!scene) return
+    const list = sortNamespaces(props.namespaces ?? []).filter((ns: any) => ns.pods.length)
+    if (built && built.key === layoutKey(list)) {
+      const byUid = new Map(list.flatMap((ns: any) => ns.pods.map((p: any) => [p.uid, p])))
+      const changed = built.cells.some((c) => {
+        const p = byUid.get(c.pod.uid)
+        return p.health !== c.pod.health || p.restarts !== c.pod.restarts
+      })
+      if (!changed) {
+        const mem = makeScale(list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((x: any) => x != null), 'memory')
+        built.cells.forEach((c, i) => {
+          c.pod = byUid.get(c.pod.uid)
+          built!.hTarget[i] = columnHeight(c.pod.memory_bytes == null ? null : position(c.pod.memory_bytes, mem))
+        })
+        for (const cl of built.clusters) cl.ns = list.find((x: any) => x.name === cl.ns.name)
+        recolour()
+        return
+      }
+    }
+    build()
+    countAlerts()
+  },
+)
+watch(() => props.metric, () => recolour())
+watch(() => props.selectedUid, (uid) => focusPod(uid))
+
+defineExpose({ resetView, toggleTour })
+</script>
+
+<template>
+  <div ref="root" class="m3-root">
+    <div ref="labelsEl" class="m3-labels" />
+    <div class="m3-fx" />
+    <div class="m3-hud m3-tl">
+      <template v-if="touring">AUTO TOUR ▸ {{ trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
+      <template v-else>DRAG TO TURN · {{ lite ? 'PINCH' : 'SCROLL' }} TO ZOOM · {{ lite ? 'TAP' : 'CLICK' }} A COLUMN</template>
+    </div>
+    <div class="m3-ctrl">
+      <button :class="{ on: touring }" :aria-pressed="touring" @click="toggleTour">{{ touring ? 'Stop tour' : 'Auto tour' }}</button>
+      <button @click="resetView">Reset view</button>
+    </div>
+    <div v-if="!lite" class="m3-hud m3-key">
+      <span><i>▮</i>height = memory (log scale)</span>
+      <span><i style="color: #ff5a3c">◎</i>pulsing ring = restarts</span>
+      <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
+      <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.m3-root {
+  position: relative;
+  overflow: hidden;
+  background: #020507;
+  border: 1px solid var(--m-border, #262b36);
+  border-radius: 10px;
+  height: clamp(420px, 64vh, 780px);
+  user-select: none;
+}
+.m3-root :deep(canvas) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: pan-y;
+}
+.m3-fx {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(0deg, rgb(0 0 0 / 18%) 0 1px, transparent 1px 3px),
+    radial-gradient(ellipse at center, transparent 60%, rgb(0 0 0 / 55%) 100%);
+}
+.m3-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+.m3-labels :deep(.m3-label) {
+  position: absolute;
+  left: 0;
+  top: 0;
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  color: #8ff0ff;
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-align: center;
+  text-shadow: 0 0 3px #000, 0 0 8px rgb(60 200 255 / 60%);
+  will-change: transform, opacity;
+  transition: opacity 0.5s ease;
+}
+.m3-labels :deep(.m3-label b) {
+  display: block;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: #dffbff;
+}
+.m3-labels :deep(.m3-label small) {
+  color: #49b3cf;
+  font-size: 10px;
+}
+.m3-labels :deep(.m3-label.warn b) {
+  color: #ffc24a;
+}
+.m3-labels :deep(.m3-label.bad b) {
+  color: #ff6b5a;
+}
+.m3-labels :deep(.m3-label .al) {
+  color: #ffc24a;
+}
+.m3-labels :deep(.m3-label.focus b) {
+  font-size: 15px;
+  color: #fff;
+}
+.m3-hud {
+  position: absolute;
+  pointer-events: none;
+  color: #6fe7ff;
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  text-shadow: 0 0 5px rgb(80 220 255 / 55%);
+  letter-spacing: 0.04em;
+  font-size: 11.5px;
+}
+.m3-tl {
+  left: 12px;
+  top: 10px;
+}
+.cur {
+  display: inline-block;
+  width: 7px;
+  height: 13px;
+  background: #6fe7ff;
+  vertical-align: -2px;
+  margin-left: 4px;
+  animation: m3-blink 1s steps(1) infinite;
+}
+@keyframes m3-blink {
+  50% {
+    opacity: 0;
+  }
+}
+.m3-key {
+  left: 12px;
+  bottom: 10px;
+  display: grid;
+  gap: 2px;
+  background: rgb(2 12 16 / 72%);
+  border: 1px solid rgb(90 220 255 / 30%);
+  border-radius: 6px;
+  padding: 8px 10px;
+  color: #a9eefc;
+}
+.m3-key i {
+  font-style: normal;
+  display: inline-block;
+  width: 16px;
+  text-align: center;
+  margin-right: 4px;
+  color: #6fe7ff;
+}
+.m3-ctrl {
+  position: absolute;
+  right: 10px;
+  top: 8px;
+  display: flex;
+  gap: 6px;
+}
+.m3-ctrl button {
+  background: rgb(2 12 16 / 75%);
+  color: #a9eefc;
+  border: 1px solid rgb(90 220 255 / 35%);
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+}
+.m3-ctrl button:hover {
+  color: #fff;
+  border-color: rgb(90 220 255 / 70%);
+}
+.m3-ctrl button.on {
+  background: rgb(60 200 255 / 18%);
+  color: #fff;
+}
+@media (max-width: 640px) {
+  .m3-root {
+    height: 62vh;
+    min-height: 360px;
+  }
+  .m3-tl {
+    top: 44px;
+    font-size: 10.5px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cur {
+    animation: none;
+  }
+}
+</style>

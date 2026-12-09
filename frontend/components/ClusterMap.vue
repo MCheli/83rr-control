@@ -15,6 +15,7 @@ import {
   type Metric,
   type Scale,
 } from '~/utils/honeycomb'
+import { VIEW_KEY, initialView, isPhone, viewQuery, type MapView } from '~/utils/mapView'
 
 const REFRESH_MS = 12_000
 
@@ -36,6 +37,13 @@ const selectedUid = ref<string | null>(null)
 const hover = ref<{ pod: any; x: number; y: number } | null>(null)
 const stage = ref<HTMLElement | null>(null)
 const narrow = ref(false)
+// 2D honeycomb (default) or 3D columns (components/ClusterMap3D.vue, loaded only when picked).
+const view = ref<MapView>('2d')
+const webgl = ref(false)
+const phone = ref(false)
+// 3D is offered on phones too; it draws fewer pixels there (see ClusterMap3D's `lite`).
+const PHONE_3D = true
+const canPick3d = computed(() => webgl.value && (PHONE_3D || !phone.value))
 
 async function refresh() {
   try {
@@ -67,6 +75,13 @@ onMounted(() => {
   const m = params.get('metric') as Metric | null
   if (m && METRICS.some((x) => x.key === m)) metric.value = m
   wantedPod.value = params.get('pod')
+  webgl.value = hasWebgl()
+  phone.value = isPhone(window.innerWidth, !!window.matchMedia?.('(pointer: coarse)').matches)
+  let saved: string | null = null
+  try {
+    saved = localStorage.getItem(VIEW_KEY)
+  } catch {}
+  view.value = initialView({ query: params.get('view'), saved, webgl: webgl.value, allowed: canPick3d.value })
   onResize()
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onKey)
@@ -127,6 +142,39 @@ watch(data, () => {
   if (p) selectedUid.value = p.uid
   wantedPod.value = null
 })
+
+function hasWebgl(): boolean {
+  try {
+    const c = document.createElement('canvas')
+    return !!(c.getContext('webgl2') || c.getContext('webgl'))
+  } catch {
+    return false
+  }
+}
+function setView(v: MapView) {
+  if (v === view.value) return
+  view.value = v
+  hover.value = null
+  try {
+    localStorage.setItem(VIEW_KEY, v)
+  } catch {}
+  router.replace({ query: viewQuery(route.query, v) as any })
+}
+// The 3D view could not start WebGL after all: back to 2D, and stop offering 3D here.
+function no3d() {
+  webgl.value = false
+  view.value = '2d'
+  router.replace({ query: viewQuery(route.query, '2d') as any })
+}
+function onHover3d(pod: any, clientX: number, clientY: number) {
+  if (!pod || narrow.value) {
+    hover.value = null
+    return
+  }
+  const box = stage.value?.getBoundingClientRect()
+  if (!box) return
+  hover.value = { pod, x: clientX - box.left, y: clientY - box.top }
+}
 
 function setMetric(m: Metric) {
   metric.value = m
@@ -369,6 +417,10 @@ function grafana(p: any): string {
             <template v-if="data.metrics_available"> · {{ bytes(data.totals.memory_bytes) }} memory · {{ cores(data.totals.cpu_cores) }} cores</template>
           </span>
         </div>
+        <div v-if="canPick3d" class="view-toggle" role="group" aria-label="Map view">
+          <button :class="{ on: view === '2d' }" :aria-pressed="view === '2d'" @click="setView('2d')">2D</button>
+          <button :class="{ on: view === '3d' }" :aria-pressed="view === '3d'" @click="setView('3d')">3D</button>
+        </div>
         <div class="map-updated dim">
           <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
           {{ fetchError ? 'offline' : lastUpdated ? `live · updated ${ago(new Date(lastUpdated).toISOString(), now)}` : 'loading…' }}
@@ -413,7 +465,19 @@ function grafana(p: any): string {
       </div>
 
       <div class="map-body">
-        <div class="honeycomb">
+        <LazyClusterMap3D
+          v-if="view === '3d' && data"
+          :namespaces="data.namespaces"
+          :metric="metric"
+          :color-of="tileFill"
+          :glow-of="glows"
+          :selected-uid="selectedUid"
+          :lite="phone"
+          @select="select"
+          @hover="onHover3d"
+          @unsupported="no3d"
+        />
+        <div v-else class="honeycomb">
           <figure v-for="c in clusters" :key="c.name" class="cluster">
             <svg
               :viewBox="c.viewBox"
@@ -466,7 +530,11 @@ function grafana(p: any): string {
           </ol>
           <div v-else class="dim small">{{ metric === 'health' ? 'Every pod is healthy.' : 'No data yet.' }}</div>
           <div v-if="metric === 'network' && ranked.some((p) => p.host_network)" class="dim small" style="margin-top: 6px">* host-network pod: the number is the whole node’s traffic.</div>
-          <p class="explain dim small">
+          <p v-if="view === '3d'" class="explain dim small">
+            Each column is a <strong>pod</strong>, grouped by <strong>namespace</strong>. Its height is memory in use, its
+            colour the view picked above. Drag to turn, {{ phone ? 'pinch' : 'scroll' }} to zoom, {{ phone ? 'tap' : 'click' }} a column for details.
+          </p>
+          <p v-else class="explain dim small">
             Each hexagon is a <strong>pod</strong>: one running copy of an app. Pods are grouped by
             <strong>namespace</strong>, the folder each app is deployed into. Hover a tile for numbers, click it for details.
           </p>
@@ -607,6 +675,31 @@ function grafana(p: any): string {
 }
 .map-title .dim {
   font-size: 13px;
+}
+.view-toggle {
+  display: inline-flex;
+  margin-left: auto;
+  border: 1px solid var(--m-border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--m-panel);
+}
+.view-toggle button {
+  padding: 3px 12px;
+  font-size: 12.5px;
+  color: var(--m-dim);
+  background: transparent;
+}
+.view-toggle button + button {
+  border-left: 1px solid var(--m-border);
+}
+.view-toggle button:hover {
+  color: var(--m-text);
+}
+.view-toggle button.on {
+  background: rgb(139 92 246 / 22%);
+  color: var(--m-text);
+  font-weight: 650;
 }
 .map-updated {
   font-size: 12.5px;
