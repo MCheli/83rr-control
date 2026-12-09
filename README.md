@@ -44,7 +44,21 @@ app ("83rr", hexagon icon) like Cookbook, Tasks and Tallied: `public/manifest.we
 and `icon-192/512/maskable-512.png`, all rendered from `public/icon.svg`. No
 service worker: it is a live status page. `index.html` and the manifest are
 served `Cache-Control: no-cache`, so the installed app picks up a release on
-its next launch.
+its next launch; the content-hashed `/_nuxt` files are `public, max-age=31536000,
+immutable`, except Nuxt's app manifest `/_nuxt/builds/*` (`no-cache`).
+
+iOS resumes the app where it left off rather than relaunching it, so
+`plugins/update-check.client.ts` (logic in `utils/updateCheck.ts`) checks for a
+new build when the page becomes visible again (`visibilitychange`, `pageshow`,
+`focus`) and every 5 minutes while visible, at most once per 30 s: it fetches
+`/_nuxt/builds/latest.json` (`no-store`) and compares its `id` with the build the
+page runs. A newer build reloads the page at once (same URL), unless something
+is in progress: an open sheet or dialog (`role="dialog"`), a focused text field
+or a form marked `data-unsaved` (the triage editor with unsaved changes). Then a
+"New version available · Refresh" banner shows and the page reloads by itself at
+the next safe moment. Errors, redirects and non-JSON answers are ignored, and it
+never reloads twice for the same build within 60 s (sessionStorage). Nuxt's own
+hourly check is off (`experimental.checkOutdatedBuildInterval: false`).
 
 Below 768 px the shell pads by `env(safe-area-inset-*)` (the top bar runs under
 the status bar), controls are 44 px tall, fields use 16 px text on touch screens

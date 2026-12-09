@@ -31,6 +31,27 @@ def test_spa_serves_home_screen_files(tmp_path):
     assert "cache-control" not in c.get("/icon-192.png").headers
 
 
+def test_nuxt_assets_cache_forever_but_the_build_manifest_revalidates(tmp_path):
+    (tmp_path / "_nuxt" / "builds" / "meta").mkdir(parents=True)
+    (tmp_path / "index.html").write_text("<html>app</html>")
+    (tmp_path / "_nuxt" / "DNhNkKuX.js").write_text("export{}")
+    (tmp_path / "_nuxt" / "entry.DDgnKwLk.css").write_text("body{}")
+    (tmp_path / "_nuxt" / "builds" / "latest.json").write_text('{"id":"b1"}')
+    (tmp_path / "_nuxt" / "builds" / "meta" / "b1.json").write_text('{"id":"b1"}')
+    c = TestClient(create_app(make_dashboard(), mcp=False, static_dir=tmp_path))
+    for path in ("/_nuxt/DNhNkKuX.js", "/_nuxt/entry.DDgnKwLk.css"):
+        r = c.get(path)
+        assert r.status_code == 200
+        assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+        again = c.get(path, headers={"If-None-Match": r.headers["etag"]})
+        assert again.status_code == 304 and again.headers["cache-control"].endswith("immutable")
+    for path in ("/_nuxt/builds/latest.json", "/_nuxt/builds/meta/b1.json"):
+        r = c.get(path)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
+    missing = c.get("/_nuxt/gone.js")
+    assert missing.status_code == 404 and "cache-control" not in missing.headers
+
+
 def test_apps(client):
     body = client.get("/api/apps").json()
     assert body["source"]["available"] is True

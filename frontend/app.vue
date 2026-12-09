@@ -6,4 +6,5 @@ onMounted(() => initTheme())
   <NuxtLayout>
     <NuxtPage />
   </NuxtLayout>
+  <UpdateBanner />
 </template>

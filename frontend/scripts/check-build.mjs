@@ -19,6 +19,14 @@ if (!assets.some((f) => f.endsWith('.js'))) fail('no JS bundle in .output/public
 if (!assets.some((f) => f.endsWith('.css'))) fail('no stylesheet in .output/public/_nuxt')
 if (!assets.some((f) => f.endsWith('.woff2'))) fail('fonts were not bundled (no .woff2 in _nuxt)')
 
+// The new-build check (plugins/update-check.client.ts) compares this page's build id with the app
+// manifest's; both must exist and agree, or the phone would never (or always) see a new build.
+const buildId = html.match(/buildId:"([\w-]+)"/)?.[1]
+const latestFile = new URL('_nuxt/builds/latest.json', out)
+if (!buildId) fail('index.html has no app.buildId')
+if (!existsSync(latestFile)) fail('missing _nuxt/builds/latest.json (Nuxt app manifest)')
+if (JSON.parse(readFileSync(latestFile, 'utf8')).id !== buildId) fail('builds/latest.json id differs from index.html buildId')
+
 // Route paths live in the router chunk; each tab must be routable for deep links.
 const js = assets.filter((f) => f.endsWith('.js')).map((f) => readFileSync(new URL(f, assetDir), 'utf8')).join('\n')
 const routes = ['/overview', '/apps', '/apps/:name()', '/deploys', '/alerts', '/infrastructure', '/uptime', '/security', '/backups', '/logs', '/activity', '/mobile']
