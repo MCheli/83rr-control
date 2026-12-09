@@ -1,20 +1,39 @@
 // Unit tests for the 3D map's host and network layers (utils/map3dHost.ts, utils/map3dNetwork.ts; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SLAB_MARGIN, bayLights, diskTone, edacErrors, hostLines, logLevel, memorySplit, rimPoints, slabLayout, upsState } from '../utils/map3dHost.ts'
-import { PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
+import { SLAB_MARGIN, bayLights, diskTone, edacErrors, hostLines, logLevel, memorySplit, rimPoints, slabLayout, stickFill, upsState } from '../utils/map3dHost.ts'
+import { CLOUD_Y, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
 
 const slab = slabLayout(40, 30)
 
-test('the slab wraps the honeycomb with a margin and the drums stand behind its back-left corner', () => {
+test('the slab wraps the honeycomb with a margin and the drums stand behind the middle of its back edge', () => {
   assert.equal(slab.w, 40 + 2 * SLAB_MARGIN)
   assert.equal(slab.d, 30 + 2 * SLAB_MARGIN)
   assert.equal(slab.drums.length, 3)
-  for (const [x, z] of slab.drums) {
-    assert.ok(z < slab.z0, 'behind the back edge')
-    assert.ok(x < 0, 'on the left half')
-  }
+  for (const [, z] of slab.drums) assert.ok(z < slab.z0, 'behind the back edge')
+  assert.equal(slab.drums[1][0], 0, 'centred')
+  assert.ok(slab.drums[0][0] < 0 && slab.drums[2][0] > 0)
+  assert.ok(slab.ups[0] > slab.drums[2][0] && slab.bays[0] < slab.drums[0][0])
   assert.ok(slab.extentD > slab.d, 'the overview frames the drums too')
+})
+
+test('DIMM slots: two banks of 12 on the front margin, the four sticks in fill order', () => {
+  assert.equal(slab.dimms.length, 24)
+  for (const d of slab.dimms) assert.ok(d.z < slab.z1 - 1 && d.z > slab.z1 - SLAB_MARGIN, 'between the rim and the honeycomb')
+  assert.deepEqual(
+    slab.dimms.filter((d) => d.stick >= 0).map((d) => d.stick),
+    [0, 1, 2, 3],
+  )
+  assert.ok(slab.dimms[11].x < 0 && slab.dimms[12].x > 0, 'one bank either side of the middle')
+})
+
+test('sticks fill one after another: apps, then cache', () => {
+  const m = { apps: 0.3, cache: 0.15, free: 0.55 }
+  assert.deepEqual(stickFill(m, 0, 4), { apps: 1, cache: 1 })
+  const s1 = stickFill(m, 1, 4)
+  assert.ok(Math.abs(s1.apps - 0.2) < 1e-9 && Math.abs(s1.cache - 0.8) < 1e-9)
+  assert.deepEqual(stickFill(m, 2, 4), { apps: 0, cache: 0 })
+  assert.deepEqual(stickFill(null, 0, 4), { apps: 0, cache: 0 })
 })
 
 test('one rim segment per core, all on the rim, evenly spread', () => {
@@ -162,14 +181,22 @@ test('the network scene: uplink, one arc per routed namespace, allowed links das
   assert.ok(allowed[0].level > 0)
   // LAN markers only for devices something reaches; the printer is listed but nothing on the map reaches it.
   assert.deepEqual(s.lan.map((l) => l.id).sort(), ['home-assistant', 'mac-mini'])
-  assert.ok(s.mast && s.mast.head[1] > s.mast.foot[1])
+  // The uplink stands straight over the edge namespace: in comes down, out goes up, both vertical.
+  assert.ok(s.uplink)
+  assert.deepEqual([s.uplink.cloud[0], s.uplink.cloud[2]], [10, 5])
+  assert.equal(s.uplink.cloud[1], CLOUD_Y)
+  assert.ok(s.uplink.base[1] > 2 && s.uplink.base[1] < CLOUD_Y)
+  const rx = s.arcs.find((a) => a.kind === 'rx')!
+  const tx = s.arcs.find((a) => a.kind === 'tx')!
+  assert.ok(rx.p0[1] > rx.p2[1] && tx.p0[1] < tx.p2[1])
+  for (const a of [rx, tx]) assert.ok(a.p0[0] === a.p2[0] && a.p0[2] === a.p2[2] && a.p1[0] === a.p0[0], 'vertical')
   // Routes rise higher than the allowed links between the same places.
   assert.ok(tasks.p1[1] > allowed[1].p1[1])
 })
 
 test('without the edge namespace there is no uplink and no routes', () => {
   const s = netScene(NET, HOST, CLUSTERS.filter((c) => c.ns.name !== 'edge'), slab, () => 2)
-  assert.equal(s.mast, null)
+  assert.equal(s.uplink, null)
   assert.ok(s.arcs.every((a) => a.kind === 'allowed'))
 })
 

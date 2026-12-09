@@ -6,6 +6,11 @@
 // fixed-size buffers (setDrawRange / instanceCount), so a kiosk running for days allocates no new GPU objects
 // and nothing per frame. dispose() frees it all.
 import {
+  DIMM_H,
+  DIMM_LEN,
+  DIMM_POPULATED,
+  DIMM_SLOTS_PER_BANK,
+  DIMM_T,
   DRUM_H,
   DRUM_R,
   SLAB_T,
@@ -21,7 +26,8 @@ import {
 } from './map3dHost.ts'
 import { bytes, rate } from './format.ts'
 import { RIPPLE_REACH } from './ripple.ts'
-import { netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene } from './map3dNetwork.ts'
+import { CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
+import { PATH_POINTS, laneOf, pathLengths, streetGrid, streetPath, type LinkStyle } from './map3dStreets.ts'
 
 const SLAB_VS = `
 varying vec3 vW; varying vec3 vN;
@@ -71,19 +77,44 @@ void main() {
 const TINT_FS = `
 uniform vec3 uFog; varying vec3 vCol; varying float vFog;
 void main() { gl_FragColor = vec4(mix(vCol, uFog, vFog), 1.0); }`
-const MEM_VS = `
-varying vec2 vUv; varying vec3 vW;
-void main() { vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`
-const MEM_FS = `
-uniform float uApps; uniform float uCache; uniform float uCells; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
-varying vec2 vUv; varying vec3 vW;
+// Memory: one instance per DIMM slot (aSlot = x, z, the stick's place in the fill order or -1 for an empty slot).
+// A stick lights from the bottom up: apps (orange), then cache (blue), the rest dark board with faint chips.
+const DIMM_VS = `
+attribute vec3 aSlot;
+uniform float uTop;
+varying vec3 vW; varying vec3 vN; varying float vH; varying float vU; varying float vStick;
 void main() {
-  float x = vUv.x;
-  vec3 c = x < uApps ? vec3(1.0, 0.58, 0.24) : x < uApps + uCache ? vec3(0.28, 0.48, 0.95) : vec3(0.06, 0.14, 0.17);
-  float cell = fract(x * uCells);
-  c *= step(cell, 0.84) * 0.9 + 0.06;
-  float frame = step(vUv.y, 0.06) + step(0.94, vUv.y);
-  c = mix(c, vec3(0.08, 0.35, 0.42), clamp(frame, 0.0, 1.0));
+  vec3 p = position;
+  float empty = step(aSlot.z, -0.5);
+  p *= vec3(${DIMM_T.toFixed(2)} * (1.0 + empty * 1.2), mix(${DIMM_H.toFixed(2)}, 0.14, empty), ${DIMM_LEN.toFixed(2)});
+  vW = vec3(p.x + aSlot.x, p.y + uTop, p.z + aSlot.y);
+  vN = normal; vH = position.y; vU = position.z + 0.5; vStick = aSlot.z;
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const DIMM_FS = `
+uniform float uApps; uniform float uCache; uniform float uTime; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
+varying vec3 vW; varying vec3 vN; varying float vH; varying float vU; varying float vStick;
+void main() {
+  vec3 c;
+  float side = abs(vN.x) > 0.5 ? 1.0 : 0.0;
+  if (vStick < -0.5) {
+    // An empty slot: a low dark socket with a faint lit lip.
+    c = vec3(0.025, 0.06, 0.07) + vec3(0.05, 0.25, 0.3) * step(0.75, vH) * 0.6;
+  } else {
+    float n = ${DIMM_POPULATED.length.toFixed(1)};
+    float apps = clamp(uApps * n - vStick, 0.0, 1.0), cache = clamp((uApps + uCache) * n - vStick, 0.0, 1.0);
+    float lv = vN.y > 0.5 ? 0.995 : vH;
+    float chip = side * step(0.14, fract(vU * 8.0)) * step(fract(vU * 8.0), 0.86) * step(0.3, vH) * step(vH, 0.84);
+    float shimmer = 0.88 + 0.12 * sin(vH * 14.0 - uTime * 2.2 + vStick * 1.7);
+    if (lv < apps) c = vec3(1.0, 0.56, 0.2) * shimmer;
+    else if (lv < cache) c = vec3(0.3, 0.5, 1.0) * shimmer;
+    else c = vec3(0.05, 0.15, 0.15);
+    c *= 0.62 + 0.5 * chip + 0.25 * step(0.5, vN.y);
+    // Free memory: dark board, its chips and its top edge faintly lit so an empty stick still reads as a stick.
+    if (lv >= cache) c += vec3(0.04, 0.2, 0.22) * (chip + 0.8 * step(0.95, vH) * side);
+    // Gold contacts along the foot.
+    c = mix(c, vec3(0.55, 0.42, 0.14), step(vH, 0.07) * side);
+  }
   float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
   gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
 }`
@@ -111,15 +142,25 @@ void main() { if (vDash > 0.5 && fract(vS * 1.1) > 0.55) discard; gl_FragColor =
 const FLOW_VS = `
 attribute vec3 aP1; attribute vec3 aP2; attribute vec3 aCol; attribute vec3 aRun;
 uniform float uTime; uniform float uPx; uniform vec3 uCam; uniform vec2 uFogRange;
-varying vec3 vCol; varying float vA;
+varying vec3 vCol; varying float vA; varying float vBit;
 void main() {
   float k = fract(uTime * aRun.y + aRun.x), u = 1.0 - k;
   vec3 p = u * u * position + 2.0 * u * k * aP1 + k * k * aP2;
   vec4 mv = viewMatrix * vec4(p, 1.0);
   gl_Position = projectionMatrix * mv;
-  gl_PointSize = aRun.z * uPx / max(1.0, -mv.z);
+  // A negative size marks the uplink's bits: drawn as small upright bars that flicker, not round dots.
+  vBit = step(aRun.z, 0.0);
+  gl_PointSize = abs(aRun.z) * uPx / max(1.0, -mv.z);
   vA = (1.0 - smoothstep(uFogRange.x, uFogRange.y, length(uCam - p))) * smoothstep(0.0, 0.06, k) * smoothstep(1.0, 0.94, k);
+  vA *= 1.0 - vBit * 0.45 * step(0.5, fract(aRun.x * 37.0 + uTime * 2.5));
   vCol = aCol;
+}`
+const FLOW_FS = `
+varying vec3 vCol; varying float vA; varying float vBit;
+void main() {
+  vec2 c = gl_PointCoord - 0.5;
+  if (vBit > 0.5) { if (abs(c.x) > 0.17 || abs(c.y) > 0.45) discard; gl_FragColor = vec4(vCol * vA, 1.0); return; }
+  float d = dot(c, c); if (d > 0.25) discard; float a = 1.0 - d * 4.0; gl_FragColor = vec4(vCol * a * a * vA, 1.0);
 }`
 const TICK_VS = `
 attribute vec3 aTick;
@@ -140,6 +181,45 @@ void main() {
 const DOT_FS = `
 varying vec3 vCol; varying float vA;
 void main() { vec2 c = gl_PointCoord - 0.5; float d = dot(c, c); if (d > 0.25) discard; float a = 1.0 - d * 4.0; gl_FragColor = vec4(vCol * a * a * vA, 1.0); }`
+// Streets (utils/map3dStreets.ts): light-cycle trails along each link's street path. The paths are rows of a
+// small float texture (PATH_POINTS corners: x, y, z and the length so far); every trail is one instance, a flat
+// ribbon of TRAIL_SEG pieces that follows its head round the corners and fades towards the tail.
+//   aRun: path row, phase 0..1, speed (units/s), tail length   aLook: colour, half width
+const TRAIL_VS = `
+uniform highp sampler2D uPaths; uniform float uTime; uniform float uPx; uniform vec3 uCam; uniform vec2 uFogRange;
+attribute vec4 aRun; attribute vec4 aLook; attribute vec2 aSeg;
+varying vec3 vCol; varying float vA;
+vec3 along(int row, float s) {
+  vec4 prev = texelFetch(uPaths, ivec2(0, row), 0);
+  for (int i = 1; i < ${PATH_POINTS}; i++) {
+    vec4 p = texelFetch(uPaths, ivec2(i, row), 0);
+    if (s <= p.w) return mix(prev.xyz, p.xyz, clamp((s - prev.w) / max(1e-4, p.w - prev.w), 0.0, 1.0));
+    prev = p;
+  }
+  return prev.xyz;
+}
+void main() {
+  int row = int(aRun.x + 0.5);
+  float total = texelFetch(uPaths, ivec2(${PATH_POINTS - 1}, row), 0).w;
+  float cyc = total + aRun.w;
+  float s = mod(uTime * aRun.z + aRun.y * cyc, cyc) - aSeg.x * aRun.w;
+  float sc = clamp(s, 0.0, total);
+  vec3 p = along(row, sc);
+  vec3 q = along(row, min(total, sc + 0.06)) - along(row, max(0.0, sc - 0.06));
+  vec2 d = dot(q.xz, q.xz) > 1e-6 ? normalize(q.xz) : vec2(1.0, 0.0);
+  p.xz += vec2(-d.y, d.x) * aSeg.y * aLook.w;
+  vec4 mv = viewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+#ifdef HEAD
+  gl_PointSize = aLook.w * 5.0 * uPx / max(1.0, -mv.z);
+#endif
+  float fade = pow(1.0 - aSeg.x, 1.7);
+  vA = step(0.0, s) * step(s, total) * fade * (1.0 - smoothstep(uFogRange.x, uFogRange.y, length(uCam - p)));
+  vCol = mix(aLook.rgb, vec3(1.0), 0.35 * (1.0 - aSeg.x) * (1.0 - aSeg.x));
+}`
+const TRAIL_FS = `
+varying vec3 vCol; varying float vA;
+void main() { gl_FragColor = vec4(vCol * vA, 1.0); }`
 const PAD_VS = `
 attribute vec2 aPos; uniform float uY; uniform vec3 uCam; uniform vec2 uFogRange;
 varying vec3 vCol; varying float vFog;
@@ -162,6 +242,20 @@ const MAX_CORES = 128
 const MAX_BAYS = 12
 const MAX_LAN = 16
 const TICKS_PER = 16
+const TRAIL_SEG = 6
+const TRAIL_SEG_LITE = 4
+/** The uplink cloud's puffs: offset (x, y, z) from its centre and radius. */
+const CLOUD_PUFFS = [
+  [0, 0.3, 0, 1.9],
+  [2.0, -0.15, 0.2, 1.4],
+  [-2.0, -0.2, -0.15, 1.45],
+  [0.8, 1.1, -0.6, 1.25],
+  [-0.85, 0.9, 0.75, 1.2],
+  [3.5, -0.55, 0, 0.9],
+  [-3.5, -0.5, 0.05, 0.9],
+  [0, -0.45, 1.3, 1.1],
+  [0.2, -0.45, -1.3, 1.1],
+] as const
 
 export interface LayerData {
   host: any | null
@@ -175,6 +269,8 @@ export interface LayerOptions {
   onData?: (d: LayerData) => void
   /** The floor's ripple uniform (origin x, z and radius), so the ripple shows on the slab too. */
   ripple?: { value: any }
+  /** How links between namespaces are drawn: Tron streets (utils/map3dStreets.ts) or the straight arcs. */
+  links?: LinkStyle
 }
 
 const ease = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
@@ -209,8 +305,8 @@ export class SceneLayers {
   private valAttr: any
   private coreVal = new Float32Array(MAX_CORES)
   private coreTarget = new Float32Array(MAX_CORES)
-  private memBand: any
-  private memTop: any
+  private dimms: any
+  private dimmAttr: any
   private drums: { shell: any; fill: any; mat: any; fillH: number; fillTarget: number }[] = []
   private ticks: any
   private tickAttr: any
@@ -226,13 +322,18 @@ export class SceneLayers {
   private arcAttr: Record<string, any> = {}
   private flow: any
   private flowAttr: Record<string, any> = {}
+  private streets = false
+  private pathTex: any = null
+  private trails: any = null
+  private heads: any = null
+  private trailAttr: { run: any; look: any } | null = null
   private ring: any
   private ringAttr: any
   private lanPads: any
   private lanAttr: any
   private mast: any
   private mastAttr: any
-  private mastHead: any
+  private cloud: any
 
   // labels (HTML, desktop only)
   private labelBox: HTMLElement | null = null
@@ -281,14 +382,15 @@ export class SceneLayers {
     rimGeo.instanceCount = 0
     this.rim = add(this.host, new T.Mesh(rimGeo, m(new T.ShaderMaterial({ vertexShader: RIM_VS, fragmentShader: TINT_FS, uniforms: { ...fogU, uTop: this.top } }))))
 
-    this.memBand = add(this.host, new T.Mesh(g(new T.PlaneGeometry(1, 1)), m(new T.ShaderMaterial({
-      vertexShader: MEM_VS,
-      fragmentShader: MEM_FS,
-      uniforms: { ...fogU, uApps: this.memU.apps, uCache: this.memU.cache, uCells: { value: 40 } },
+    const dimmGeo = g(new T.InstancedBufferGeometry().copy(rimBase))
+    this.dimmAttr = new T.InstancedBufferAttribute(new Float32Array(2 * DIMM_SLOTS_PER_BANK * 3), 3)
+    dimmGeo.setAttribute('aSlot', this.dimmAttr)
+    dimmGeo.instanceCount = 0
+    this.dimms = add(this.host, new T.Mesh(dimmGeo, m(new T.ShaderMaterial({
+      vertexShader: DIMM_VS,
+      fragmentShader: DIMM_FS,
+      uniforms: { ...fogU, uTop: this.top, uTime: common.uTime, uApps: this.memU.apps, uCache: this.memU.cache },
     }))))
-    // The same band again, flat on the top along the front edge: the face is seen edge-on from the tour's height.
-    this.memTop = add(this.host, new T.Mesh(this.memBand.geometry, this.memBand.material))
-    this.memTop.rotation.x = -Math.PI / 2
 
     const shellGeo = g(new T.CylinderGeometry(DRUM_R, DRUM_R, DRUM_H, 40, 1, true).translate(0, DRUM_H / 2, 0))
     const solid = new T.CylinderGeometry(DRUM_R, DRUM_R, DRUM_H, 40, 1).translate(0, DRUM_H / 2, 0)
@@ -352,7 +454,43 @@ export class SceneLayers {
       flowGeo.setAttribute(k, this.flowAttr[k])
     }
     flowGeo.setDrawRange(0, 0)
-    this.flow = add(this.net, new T.Points(flowGeo, m(new T.ShaderMaterial({ vertexShader: FLOW_VS, fragmentShader: DOT_FS, uniforms: { ...fogU, uTime: common.uTime, uPx: this.px }, ...additive }))))
+    this.flow = add(this.net, new T.Points(flowGeo, m(new T.ShaderMaterial({ vertexShader: FLOW_VS, fragmentShader: FLOW_FS, uniforms: { ...fogU, uTime: common.uTime, uPx: this.px }, ...additive }))))
+
+    // Streets: the path texture, one ribbon instance per trail and a bright dot at each head (same instances).
+    this.streets = opts.links === 'streets'
+    if (this.streets) {
+      this.pathTex = new T.DataTexture(new Float32Array(PATH_POINTS * MAX_ARCS * 4), PATH_POINTS, MAX_ARCS, T.RGBAFormat, T.FloatType)
+      this.pathTex.magFilter = this.pathTex.minFilter = T.NearestFilter
+      this.pathTex.needsUpdate = true
+      const seg = opts.lite ? TRAIL_SEG_LITE : TRAIL_SEG
+      const ribbon = g(new T.InstancedBufferGeometry())
+      const sv = new Float32Array((seg + 1) * 2 * 2)
+      const idx: number[] = []
+      for (let j = 0; j <= seg; j++) {
+        sv.set([j / seg, -1, j / seg, 1], j * 4)
+        if (j < seg) idx.push(2 * j, 2 * j + 1, 2 * j + 2, 2 * j + 1, 2 * j + 3, 2 * j + 2)
+      }
+      // three.js wants a position attribute to size the draw; aSeg does the work.
+      ribbon.setAttribute('position', new T.BufferAttribute(new Float32Array((seg + 1) * 2 * 3), 3))
+      ribbon.setAttribute('aSeg', new T.BufferAttribute(sv, 2))
+      ribbon.setIndex(idx)
+      this.trailAttr = {
+        run: new T.InstancedBufferAttribute(new Float32Array(cap * 4), 4),
+        look: new T.InstancedBufferAttribute(new Float32Array(cap * 4), 4),
+      }
+      ribbon.setAttribute('aRun', this.trailAttr.run)
+      ribbon.setAttribute('aLook', this.trailAttr.look)
+      ribbon.instanceCount = 0
+      const tu = { ...fogU, uTime: common.uTime, uPx: this.px, uPaths: { value: this.pathTex } }
+      this.trails = add(this.net, new T.Mesh(ribbon, m(new T.ShaderMaterial({ vertexShader: TRAIL_VS, fragmentShader: TRAIL_FS, uniforms: tu, side: T.DoubleSide, ...additive }))))
+      const head = g(new T.InstancedBufferGeometry())
+      head.setAttribute('position', new T.BufferAttribute(new Float32Array(3), 3))
+      head.setAttribute('aSeg', new T.BufferAttribute(new Float32Array(2), 2))
+      head.setAttribute('aRun', this.trailAttr.run)
+      head.setAttribute('aLook', this.trailAttr.look)
+      head.instanceCount = 0
+      this.heads = add(this.net, new T.Points(head, m(new T.ShaderMaterial({ vertexShader: TRAIL_VS, fragmentShader: DOT_FS, uniforms: tu, defines: { HEAD: '' }, ...additive }))))
+    }
 
     const ringGeo = g(new T.BufferGeometry())
     this.ringAttr = new T.BufferAttribute(new Float32Array(8 * 3), 3)
@@ -367,9 +505,23 @@ export class SceneLayers {
     const mastGeo = g(new T.BufferGeometry())
     this.mastAttr = new T.BufferAttribute(new Float32Array(6), 3)
     mastGeo.setAttribute('position', this.mastAttr)
-    this.mast = add(this.net, new T.LineSegments(mastGeo, m(new T.LineBasicMaterial({ color: 0x3fb6d8, transparent: true, opacity: 0.6 }))))
-    this.mastHead = add(this.net, new T.Mesh(g(new T.OctahedronGeometry(0.5)), m(new T.MeshBasicMaterial({ color: 0x6fe7ff, wireframe: true }))))
-    this.mast.visible = this.mastHead.visible = false
+    this.mast = add(this.net, new T.LineSegments(mastGeo, m(new T.LineBasicMaterial({ color: 0x3fb6d8, transparent: true, opacity: 0.35 }))))
+    // The uplink's cloud: a few low-poly puffs sharing one geometry, a faint glow inside a wire shell.
+    this.cloud = new T.Group()
+    const puff = g(new T.IcosahedronGeometry(1, 1))
+    const wire = m(new T.MeshBasicMaterial({ color: 0x6fe7ff, wireframe: true, transparent: true, opacity: 0.55 }))
+    const glow = m(new T.MeshBasicMaterial({ color: 0x0f3b4c, ...additive, opacity: 0.9 }))
+    for (const [x, y, z, r] of CLOUD_PUFFS) {
+      for (const [mat, k] of [[glow, 0.94], [wire, 1]] as const) {
+        const o = new T.Mesh(puff, mat)
+        o.position.set(x, y, z)
+        o.scale.set(r * k, r * k * 0.72, r * k)
+        o.frustumCulled = false
+        this.cloud.add(o)
+      }
+    }
+    this.net.add(this.cloud)
+    this.mast.visible = this.cloud.visible = false
 
     if (!opts.lite) {
       this.labelBox = document.createElement('div')
@@ -414,16 +566,16 @@ export class SceneLayers {
   }
 
   /**
-   * The tour's host stop: the slab's back-left corner seen from behind, so the drums, the bay lights and the UPS
+   * The tour's host stop: the middle of the slab's back edge seen from behind, so the drums, the bay lights and the UPS
    * stand in front of the honeycomb. `az` is the camera's current turn (the nearest equivalent angle is used, so
    * the camera doesn't spin round); with the info panel the camera sits a little further out.
    */
   hostView(az: number, panel: boolean): { x: number; z: number; dist: number; el: number; az: number } | null {
     const s = this.slab
     if (!s) return null
-    const base = Math.PI + 0.45
+    const base = Math.PI + 0.35
     const turn = base + 2 * Math.PI * Math.round((az - base) / (2 * Math.PI))
-    return { x: s.drums[1][0] + 2, z: s.drums[1][1] + 1, dist: panel ? 27 : 31, el: 0.38, az: turn }
+    return { x: s.drums[1][0] + 2, z: s.drums[1][1] + 1.5, dist: panel ? 30 : 34, el: 0.36, az: turn }
   }
 
   /** What the overview stop frames: the slab and the drums (width, depth), or null before the first layout. */
@@ -437,10 +589,10 @@ export class SceneLayers {
     this.slabMesh.position.set(0, -SLAB_T / 2 + this.top.value, 0)
     this.slabEdges.scale.copy(this.slabMesh.scale)
     this.slabEdges.position.copy(this.slabMesh.position)
-    this.memBand.scale.set(s.w - 3, SLAB_T * 0.5, 1)
-    this.memBand.position.set(0, -SLAB_T * 0.45, s.z1 + 0.02)
-    this.memTop.scale.set(s.w - 6, 0.75, 1)
-    this.memTop.position.set(0, this.top.value + 0.012, s.z1 - 1.8)
+    const da = this.dimmAttr.array as Float32Array
+    s.dimms.forEach((d, i) => da.set([d.x, d.z, d.stick], i * 3))
+    this.dimmAttr.needsUpdate = true
+    this.dimms.geometry.instanceCount = s.dimms.length
     s.drums.forEach(([x, z], i) => {
       this.drums[i].shell.position.set(x, -SLAB_T, z)
       this.drums[i].fill.position.set(x, -SLAB_T + 0.02, z)
@@ -503,16 +655,16 @@ export class SceneLayers {
       tk[i * 3 + 2] = logLevel(write ? disk?.write_bytes_per_s : disk?.read_bytes_per_s, 1024, 2e8)
     }
     this.tickAttr.needsUpdate = true
-    // RAID bay lights along the back face, left of centre.
-    const lights = bayLights(h?.raid)
+    // RAID bay lights along the back face, ending just left of the drums.
+    const lights = bayLights(h?.raid).slice(0, MAX_BAYS)
     const pos = this.bayAttr.pos.array as Float32Array
     const col = this.bayAttr.col.array as Float32Array
-    lights.slice(0, MAX_BAYS).forEach((l, i) => {
-      pos.set([s.bays[0] + i * 0.62, -SLAB_T * 0.5, s.bays[1] - 0.05], i * 3)
+    lights.forEach((l, i) => {
+      pos.set([s.bays[0] - (lights.length - 1 - i) * 0.62, -SLAB_T * 0.5, s.bays[1] - 0.05], i * 3)
       col.set(l === 'ok' ? [0.25, 0.95, 0.55] : l === 'bad' ? [1, 0.25, 0.2] : [0.08, 0.1, 0.12], i * 3)
     })
     this.bayAttr.pos.needsUpdate = this.bayAttr.col.needsUpdate = true
-    this.bays.geometry.instanceCount = Math.min(MAX_BAYS, lights.length)
+    this.bays.geometry.instanceCount = lights.length
     this.upsMode = upsState(h?.ups)
     this.upsCharge = Math.max(0.03, Math.min(1, (h?.ups?.charge_percent ?? 0) / 100))
     this.upsShell.visible = this.upsBar.visible = !!this.upsMode
@@ -537,9 +689,27 @@ export class SceneLayers {
     const p = [0, 0, 0]
     const q = [0, 0, 0]
     const measured = this.data.net.routes_measured !== false
-    for (const a of arcs) {
+    // Streets: links between namespaces follow their street path (its row in the path texture); the uplink and
+    // the links inside a namespace stay arcs.
+    const paths = this.streets ? this.streetPaths(arcs, w.clusters, s) : []
+    arcs.forEach((a, ai) => {
       const col = COL[a.kind]
       const alpha = a.kind === 'allowed' ? 0.16 + 0.12 * a.level : a.kind === 'route' ? (measured ? 0.1 + 0.4 * a.level : 0.22) : 0.3
+      const path = paths[ai]?.pts
+      if (path) {
+        const at = pathLengths(path)
+        for (let i = 1; i < path.length; i++) {
+          for (const k of [i - 1, i]) {
+            P.set(path[k], v * 3)
+            A.aS.array[v] = at[k]
+            ;(A.aCol.array as Float32Array).set(col, v * 3)
+            A.aA.array[v] = alpha * 0.8
+            A.aDash.array[v] = a.dashed ? 1 : 0
+            v++
+          }
+        }
+        return
+      }
       let sLen = 0
       bez(a, 0, p)
       for (let i = 0; i < ARC_SEG; i++) {
@@ -558,7 +728,7 @@ export class SceneLayers {
         p[1] = q[1]
         p[2] = q[2]
       }
-    }
+    })
     for (const k in A) A[k].needsUpdate = true
     this.arcs.geometry.setDrawRange(0, v)
     // Particles: each arc's share of the budget, spread evenly along it; speed in world units per second.
@@ -566,10 +736,26 @@ export class SceneLayers {
     const F = this.flowAttr
     const cap = (F.position.array as Float32Array).length / 3
     let n = 0
+    let nt = 0
     arcs.forEach((a, i) => {
+      if (paths[i]) {
+        // A light-cycle trail per packet: routes faster and wider than allowed links, phases spread evenly.
+        const T = this.trailAttr!
+        const row = paths[i]!.row
+        const speed = a.kind === 'allowed' ? 1.8 : 3 + 6 * a.level
+        const tail = a.kind === 'allowed' ? 1.6 : 2.6
+        const half = a.kind === 'allowed' ? 0.045 : 0.07
+        const c = COL[a.kind]
+        for (let j = 0; j < counts[i] && nt < cap; j++, nt++) {
+          T.run.array.set([row, (j / counts[i] + i * 0.137) % 1, speed, tail], nt * 4)
+          T.look.array.set([c[0], c[1], c[2], half], nt * 4)
+        }
+        return
+      }
       const len = Math.hypot(a.p2[0] - a.p0[0], a.p2[2] - a.p0[2]) + Math.abs(a.p1[1] - a.p0[1]) * 1.5 + 1
       const speed = (a.kind === 'allowed' ? 2.2 : 4 + 8 * a.level) / len
-      const size = a.kind === 'allowed' ? 0.28 : a.kind === 'route' ? 0.36 : 0.32
+      // The uplink's in/out streams are bits (negative size: FLOW_VS draws them as bars).
+      const size = a.kind === 'allowed' ? 0.28 : a.kind === 'route' ? 0.36 : -0.5
       for (let j = 0; j < counts[i] && n < cap; j++, n++) {
         F.position.array.set(a.p0, n * 3)
         F.aP1.array.set(a.p1, n * 3)
@@ -580,21 +766,49 @@ export class SceneLayers {
     })
     for (const k in F) F[k].needsUpdate = true
     this.flow.geometry.setDrawRange(0, n)
-    // LAN devices and the uplink mast.
+    if (this.trails) {
+      this.trailAttr!.run.needsUpdate = this.trailAttr!.look.needsUpdate = true
+      this.trails.geometry.instanceCount = this.heads.geometry.instanceCount = nt
+    }
+    // LAN devices, and the uplink: a faint guide line from the edge namespace up to its cloud.
     const lan = this.ns.lan.slice(0, MAX_LAN)
     const la = this.lanAttr.array as Float32Array
     lan.forEach((l, i) => la.set([l.x, l.z], i * 2))
     this.lanAttr.needsUpdate = true
     this.lanPads.geometry.instanceCount = lan.length
-    const mast = this.ns.mast
-    this.mast.visible = this.mastHead.visible = !!mast
-    if (mast) {
-      ;(this.mastAttr.array as Float32Array).set([...mast.foot, ...mast.head])
+    const up = this.ns.uplink
+    this.mast.visible = this.cloud.visible = !!up
+    if (up) {
+      const ma = this.mastAttr.array as Float32Array
+      ma.set(up.base, 0)
+      ma.set(up.cloud, 3)
+      ma[4] -= 1
       this.mastAttr.needsUpdate = true
       this.mast.geometry.computeBoundingSphere()
-      this.mastHead.position.set(mast.head[0], mast.head[1], mast.head[2])
+      this.cloud.position.set(up.cloud[0], up.cloud[1], up.cloud[2])
     }
     this.updateLabels()
+  }
+
+  /** Each link's street path (null: stays an arc), written into the path texture one row per path. */
+  private streetPaths(arcs: Arc[], clusters: any[], s: Slab): ({ pts: Vec3[]; row: number } | null)[] {
+    const grid = streetGrid(clusters, s)
+    const tex = this.pathTex.image.data as Float32Array
+    const lanes = { route: 0, allowed: 0 }
+    let row = 0
+    const out = arcs.map((a) => {
+      if (!a.from || !a.to || (a.kind !== 'route' && a.kind !== 'allowed')) return null
+      const pts = streetPath(grid, a.from, a.to, laneOf(a.kind, lanes[a.kind]++))
+      if (!pts || pts.length < 2 || pts.length > PATH_POINTS) return null
+      const at = pathLengths(pts)
+      for (let k = 0; k < PATH_POINTS; k++) {
+        const i = Math.min(k, pts.length - 1)
+        tex.set([pts[i][0], pts[i][1], pts[i][2], at[i]], (row * PATH_POINTS + k) * 4)
+      }
+      return { pts, row: row++ }
+    })
+    this.pathTex.needsUpdate = true
+    return out
   }
 
   // ------------------------------------------------------------------ labels
@@ -623,7 +837,7 @@ export class SceneLayers {
       const cores = h.cpu?.cores?.length ?? 0
       if (cores) this.label(i++, 'host', `CPU · ${cores} CORES · ${Math.round((h.cpu.busy ?? 0) * 100)} %`, s.x0 + 6, 0.3, s.z1 - 0.4)
       if (h.memory?.total_bytes)
-        this.label(i++, 'host', `MEMORY · ${bytes(h.memory.apps_bytes)} APPS · ${bytes(h.memory.cache_bytes)} CACHE · ${bytes(h.memory.free_bytes)} FREE`, 0, 0.3, s.z1 - 1.8)
+        this.label(i++, 'host', `MEMORY · ${bytes(h.memory.apps_bytes)} APPS · ${bytes(h.memory.cache_bytes)} CACHE · ${bytes(h.memory.free_bytes)} FREE`, 0, DIMM_H + 0.5, s.dimms[0].z)
       ;(h.disks ?? []).slice(0, 3).forEach((d: any, k: number) => {
         const [x, z] = s.drums[k]
         this.label(i++, 'host', `${d.mount} ${d.used_percent != null ? Math.round(d.used_percent) : '—'} %`, x, -SLAB_T + DRUM_H + 0.5, z, diskTone(d.used_percent))
@@ -636,7 +850,7 @@ export class SceneLayers {
       if (edacErrors(h.edac)) this.label(i++, 'host', `ECC ERRORS ${edacErrors(h.edac)}`, s.x1 - 1.2, 1.4, s.z1 - 1.2, 'bad')
     }
     const ns = this.ns
-    if (ns?.mast && h?.nic) this.label(i++, 'net', `LAN ↓ ${rate(h.nic.rx_bytes_per_s)} ↑ ${rate(h.nic.tx_bytes_per_s)}`, ns.mast.head[0], ns.mast.head[1] + 0.9, ns.mast.head[2])
+    if (ns?.uplink && h?.nic) this.label(i++, 'net', `LAN PORT ↓ ${rate(h.nic.rx_bytes_per_s)} ↑ ${rate(h.nic.tx_bytes_per_s)}`, ns.uplink.cloud[0], ns.uplink.cloud[1] + 1.8, ns.uplink.cloud[2])
     for (const l of ns?.lan ?? []) this.label(i++, 'net', l.name.toUpperCase(), l.x, -SLAB_T + 0.6, l.z, 'net')
     for (const l of this.labels) if (!l.on) l.div.style.opacity = '0'
   }
@@ -682,7 +896,10 @@ export class SceneLayers {
       this.spark.scale.set(k, k, k)
       this.spark.rotation.y = t * 2
     }
-    if (this.mastHead.visible) this.mastHead.rotation.y = t * 0.8
+    if (this.cloud.visible) {
+      this.cloud.rotation.y = t * 0.12
+      this.cloud.position.y = CLOUD_Y + 0.25 * Math.sin(t * 0.6)
+    }
     this.placeLabels(camera, w, h, labelFar)
   }
 
@@ -714,6 +931,7 @@ export class SceneLayers {
     this.scene.remove(this.host, this.net)
     for (const g of this.geos) g.dispose()
     for (const m of this.mats) m.dispose()
+    this.pathTex?.dispose()
     this.labelBox?.remove()
     this.labels = []
   }

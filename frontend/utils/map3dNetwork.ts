@@ -1,6 +1,7 @@
 // The 3D map's network layer (utils/map3dLayers.ts draws it) from /api/net3d and /api/host3d. Pure functions.
-//   uplink        a mast over the slab edge nearest the edge namespace (nginx): two particle streams for the
-//                 host's LAN port, in and out (log-scaled density). MEASURED (cAdvisor, eno*).
+//   uplink        a small cloud straight above the edge namespace (nginx) and a vertical stream of bits between
+//                 them: the host's LAN port, in coming down, out going up (log-scaled density). MEASURED
+//                 (cAdvisor, eno*).
 //   edge routes   arcs from the edge namespace to every namespace (or LAN device) it proxies, from the vhost map
 //                 in homelab-k8s apps/edge/conf.d; particles = MEASURED requests/min per route from the edge's
 //                 access log. Idle routes stay faint. Without the log counts: arcs only, "configured routes".
@@ -25,6 +26,9 @@ export interface Arc {
   dashed: boolean
   /** For the info panel and tests. */
   label: string
+  /** The namespaces (or LAN pad) it joins, for the street routing (utils/map3dStreets.ts); none inside a namespace. */
+  from?: string
+  to?: { ns: string } | { lan: [number, number] }
 }
 
 export interface LanMark {
@@ -37,15 +41,17 @@ export interface LanMark {
 export interface NetScene {
   arcs: Arc[]
   lan: LanMark[]
-  /** The uplink mast: foot on the floor ring, head in the air. */
-  mast: { foot: Vec3; head: Vec3 } | null
+  /** The uplink: `base` just over the edge namespace's tallest column, the cloud straight above it. */
+  uplink: { base: Vec3; cloud: Vec3 } | null
   ring: { off: number; y: number }
 }
 
 /** Where the home-network ring runs: this far outside the slab, on the floor. */
 export const RING_OFF = 1.6
 const RING_Y = -SLAB_T + 0.04
-const MAST_H = 10
+/** The uplink cloud's height over the slab top, and how far apart the in and out streams run. */
+export const CLOUD_Y = 15
+const STREAM_GAP = 0.32
 
 interface CellLike {
   pod: { uid: string; net_tx_bytes_per_s?: number | null; host_network?: boolean | null }
@@ -151,17 +157,25 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
   const lan: LanMark[] = placed.map((p) => ({ id: p.id, name: p.name, ...ringAt(s, p.t) }))
   const lanPos = new Map(lan.map((l) => [l.id, [l.x, RING_Y, l.z] as Vec3]))
 
-  // The uplink: over the slab edge nearest the edge namespace.
+  // The uplink: a cloud straight above the edge namespace, in coming down and out going up side by side.
   const edge = byNs.get(net?.edge_namespace ?? 'edge')
-  let mast: NetScene['mast'] = null
+  let uplink: NetScene['uplink'] = null
   if (edge) {
-    const foot = onRing(s, edge.x, edge.z, RING_OFF * 0.5)
-    mast = { foot: [foot.x, RING_Y, foot.z], head: [foot.x, MAST_H, foot.z] }
-    const e = centre(edge, 3)
+    const top = Math.max(0.5, ...edge.cells.map((q) => heights(q.pod.uid))) + 0.3
+    uplink = { base: [edge.x, top, edge.z], cloud: [edge.x, CLOUD_Y, edge.z] }
     const nic = host?.nic
-    // 2 KB/s (a trickle) .. 20 MB/s (a busy gigabit port) on a log scale.
-    arcs.push(arc('rx', mast.head, e, () => 2, logLevel(nic?.rx_bytes_per_s, 2e3, 2e7), false, 'LAN in', 0.6))
-    arcs.push(arc('tx', e, mast.head, () => 2, logLevel(nic?.tx_bytes_per_s, 2e3, 2e7), false, 'LAN out', 0.6))
+    const line = (kind: ArcKind, from: number, to: number, dx: number, level: number, label: string): Arc => ({
+      kind,
+      p0: [edge.x + dx, from, edge.z],
+      p1: [edge.x + dx, (from + to) / 2, edge.z],
+      p2: [edge.x + dx, to, edge.z],
+      level,
+      dashed: false,
+      label,
+    })
+    // 2 KB/s (a trickle) .. 20 MB/s (a busy gigabit port) on a log scale. The cloud's underside is ~1 below it.
+    arcs.push(line('rx', CLOUD_Y - 1, top, -STREAM_GAP, logLevel(nic?.rx_bytes_per_s, 2e3, 2e7), 'LAN in'))
+    arcs.push(line('tx', top, CLOUD_Y - 1, STREAM_GAP, logLevel(nic?.tx_bytes_per_s, 2e3, 2e7), 'LAN out'))
 
     // Edge -> app routes, one arc per target (its vhosts' requests summed).
     const perTarget = new Map<string, { rpm: number | null; hosts: string[] }>()
@@ -177,7 +191,10 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
       const p2 = target ? centre(target) : lanPos.get(key.slice(4))
       if (!p2 || target === edge) continue
       // 0.05 req/min (one an hour or so) .. 300 req/min.
-      arcs.push(arc('route', centre(edge), p2, ROUTE_LIFT, logLevel(t.rpm, 0.05, 300), false, `${t.hosts[0]} → ${key.slice(key.indexOf(':') + 1)}`))
+      const a = arc('route', centre(edge), p2, ROUTE_LIFT, logLevel(t.rpm, 0.05, 300), false, `${t.hosts[0]} → ${key.slice(key.indexOf(':') + 1)}`)
+      a.from = edge.ns.name
+      a.to = target ? { ns: target.ns.name } : { lan: [p2[0], p2[2]] }
+      arcs.push(a)
     }
   }
 
@@ -198,9 +215,14 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
     else if (l.to?.whole && byNs.get(l.to.namespace)) p2 = centre(byNs.get(l.to.namespace)!)
     else p2 = centroid(l.to?.uids ?? [], inside)
     if (!p2) continue
-    arcs.push(arc('allowed', p0, p2, inside ? LOCAL_LIFT : ALLOWED_LIFT, level, true, `${l.from.namespace} → ${l.to.lan ?? l.to.namespace}`))
+    const a = arc('allowed', p0, p2, inside ? LOCAL_LIFT : ALLOWED_LIFT, level, true, `${l.from.namespace} → ${l.to.lan ?? l.to.namespace}`)
+    if (!inside) {
+      a.from = l.from.namespace
+      a.to = l.kind === 'lan' ? { lan: [p2[0], p2[2]] } : { ns: l.to.namespace }
+    }
+    arcs.push(a)
   }
-  return { arcs, lan, mast, ring: { off: RING_OFF, y: RING_Y } }
+  return { arcs, lan, uplink, ring: { off: RING_OFF, y: RING_Y } }
 }
 
 /** Particle budget per arc kind (full size; phones get a third). */

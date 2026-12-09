@@ -7,6 +7,8 @@ defineProps<{
   kiosk?: boolean
   /** /api/net3d could count the edge's requests per route (else the arcs are the configured routes only). */
   measured?: boolean | null
+  /** Links drawn as Tron streets (utils/map3dStreets.ts) rather than arcs. */
+  streets?: boolean
 }>()
 const emit = defineEmits<{ toggle: [layer: 'host' | 'net'] }>()
 </script>
@@ -19,7 +21,7 @@ const emit = defineEmits<{ toggle: [layer: 'host' | 'net'] }>()
     </div>
     <template v-if="showHost">
       <span><i style="color: #7ff3ff">▬</i>rim: one per CPU core, lit = busy</span>
-      <span><i style="color: #ff944a">▭</i>front band: memory apps · <b style="color: #6f8ff5">cache</b> · free</span>
+      <span><i style="color: #ff944a">▮</i>4 sticks of RAM fill up: apps · <b style="color: #6f8ff5">cache</b> · free</span>
       <span><i style="color: #2db3db">◯</i>drums: disks filled = used · ticks = I/O</span>
       <span><i style="color: #40f28c">▪</i>bay lights = RAID disks · block = UPS</span>
     </template>
@@ -28,10 +30,18 @@ const emit = defineEmits<{ toggle: [layer: 'host' | 'net'] }>()
       <button v-if="!kiosk" :class="{ on: showNet }" :aria-pressed="showNet" @click="emit('toggle', 'net')">{{ showNet ? 'on' : 'off' }}</button>
     </div>
     <template v-if="showNet">
-      <span><i style="color: #5fd4ff">⇅</i>mast: LAN port, <b style="color: #5fd4ff">in</b> / <b style="color: #ffb454">out</b> (log)</span>
-      <span v-if="measured !== false"><i style="color: #73f2ff">⌒</i>edge → app: requests/min, measured</span>
-      <span v-else><i style="color: #73f2ff">⌒</i>edge → app: configured routes</span>
-      <span><i style="color: #9d8cff">┄</i>allowed route; flow = the app's own traffic</span>
+      <span><i style="color: #5fd4ff">☁</i>cloud over edge: LAN port, <b style="color: #5fd4ff">in ↓</b> / <b style="color: #ffb454">out ↑</b> (log)</span>
+      <template v-if="streets">
+        <span v-if="measured !== false"><i style="color: #73f2ff">┗</i>edge → app trails: requests/min, measured</span>
+        <span v-else><i style="color: #73f2ff">┗</i>edge → app: configured routes</span>
+        <span><i style="color: #9d8cff">┅</i>allowed route; trails = the app's own traffic</span>
+        <span><i style="color: #4f8fa0">╋</i>streets between namespaces: drawn, not wiring</span>
+      </template>
+      <template v-else>
+        <span v-if="measured !== false"><i style="color: #73f2ff">⌒</i>edge → app: requests/min, measured</span>
+        <span v-else><i style="color: #73f2ff">⌒</i>edge → app: configured routes</span>
+        <span><i style="color: #9d8cff">┄</i>allowed route; flow = the app's own traffic</span>
+      </template>
       <span><i style="color: #7a6fd6">⬡</i>floor ring: home network devices</span>
     </template>
   </div>

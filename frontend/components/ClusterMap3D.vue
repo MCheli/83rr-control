@@ -30,6 +30,7 @@ import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
+import { LINK_STYLE_DEFAULT, linkStyle, type LinkStyle } from '~/utils/map3dStreets'
 import { SLAB_T } from '~/utils/map3dHost'
 
 const props = defineProps<{
@@ -98,6 +99,8 @@ let layers: SceneLayers | null = null
 const layerData = shallowRef<LayerData>({ host: null, net: null })
 const LAYERS_KEY = 'map3d.layers'
 const layerShow = ref({ host: true, net: true })
+// Links between namespaces as Tron streets or straight arcs (utils/map3dStreets.ts: default, ?links=...).
+const links = ref<LinkStyle>(LINK_STYLE_DEFAULT)
 function toggleLayer(k: 'host' | 'net') {
   layerShow.value = { ...layerShow.value, [k]: !layerShow.value[k] }
   layers?.setVisible(layerShow.value.host, layerShow.value.net)
@@ -531,6 +534,7 @@ function frameField() {
   const ext = layers?.extent()
   const fw = Math.max(built.width, ext?.w ?? 0)
   const fh = Math.max(built.height, ext?.d ?? 0)
+  stats.field = [built.width, built.height]
   overviewDist = (Math.max(fw / camera.aspect, fh) / (2 * tanHalf)) * 1.05 + 8
   const freeAspect = camera.aspect * (1 - panelFrac())
   overviewDistPanel = (Math.max(fw / freeAspect, fh) / (2 * tanHalf)) * 1.05 + 8
@@ -594,6 +598,11 @@ function toggleTour() {
 function resetView() {
   stopTour()
   Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88, az: 0.7 })
+}
+function lookAt(x: number, z: number, dist: number, el: number, az: number) {
+  stopTour()
+  touched()
+  Object.assign(goal, { x, z, dist, el, az })
 }
 
 /** Glide to a pod (when it is picked here or in the side list). */
@@ -900,7 +909,7 @@ let io: IntersectionObserver | null = null
 let alertTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 // window.__map3d: what a soak test reads (renderer.info's live geometries, textures and shader programs too).
-const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0, ripple: null as ReturnType<typeof newRipple>['fired'], sim: 0 }
+const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0, ripple: null as ReturnType<typeof newRipple>['fired'], sim: 0, field: [0, 0] }
 
 function resize() {
   if (!renderer || !root.value) return
@@ -1033,11 +1042,13 @@ onMounted(() => {
       if (saved && typeof saved === 'object') layerShow.value = { host: saved.host !== false, net: saved.net !== false }
     } catch {}
   }
+  links.value = linkStyle(window.location.search)
   layers = new SceneLayers(THREE, scene, common, el, {
     lite: !!props.lite,
     active: () => running,
     onData: (d) => (layerData.value = d),
     ripple: floorMat.uniforms.uRipple,
+    links: links.value,
   })
   layers.setVisible(layerShow.value.host, layerShow.value.net)
 
@@ -1066,6 +1077,8 @@ onMounted(() => {
   io.observe(el)
   document.addEventListener('visibilitychange', onVis)
   ;(window as any).__map3d = stats
+  // For screenshot scripts: stop the tour and glide to a view (target x, z; distance, elevation, turn).
+  ;(window as any).__map3dLook = lookAt
   loadAlerts()
   loadDeploys()
   alertTimer = setInterval(() => {
@@ -1098,6 +1111,7 @@ onBeforeUnmount(() => {
   renderer.domElement.remove()
   renderer = null
   if ((window as any).__map3d === stats) delete (window as any).__map3d
+  if ((window as any).__map3dLook === lookAt) delete (window as any).__map3dLook
 })
 
 // A refresh with the same pods updates heights and colours in place; new or gone pods rebuild the scene
@@ -1169,6 +1183,7 @@ defineExpose({ resetView, toggleTour })
       :show-net="layerShow.net"
       :kiosk="kiosk"
       :measured="layerData.net ? layerData.net.routes_measured : null"
+      :streets="links === 'streets'"
       @toggle="toggleLayer"
     />
     <!-- The auto tour's info panel: what this stop is and how it is doing, readable from across the room. -->
