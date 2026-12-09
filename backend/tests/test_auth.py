@@ -1,4 +1,7 @@
+import dataclasses
 import json
+import pathlib
+import re
 import time
 from urllib.parse import parse_qs, urlparse
 
@@ -12,6 +15,7 @@ from fastapi.testclient import TestClient
 from app import signing
 from app.actions_api import ActionsClient
 from app.auth import (
+    DAY,
     OAUTH_COOKIE,
     SESSION_COOKIE,
     AuthSettings,
@@ -136,14 +140,99 @@ def test_full_sign_in(setup):
     assert r.status_code == 302 and r.headers["location"] == "/"
     cookies = r.headers.get_list("set-cookie")
     sess = next(c for c in cookies if c.startswith(SESSION_COOKIE + "="))
-    assert "HttpOnly" in sess and "Max-Age=43200" in sess and "samesite=lax" in sess.lower()
+    attrs = [a.strip().lower() for a in sess.split(";")[1:]]
+    assert "httponly" in attrs and "samesite=lax" in attrs and "path=/" in attrs
+    assert any(a.startswith("expires=") for a in attrs)
+    assert not any(a.startswith("domain=") for a in attrs)
+    max_age = int(next(a for a in attrs if a.startswith("max-age="))[8:])
+    assert 30 * DAY - 60 <= max_age <= 30 * DAY
     me = client.get("/api/me").json()
     assert me["signed_in"] and me["email"] == EMAIL and me["csrf_token"]
+    assert me["expires_at"] >= time.time() + 30 * DAY - 60
     assert google.last["grant_type"] == ["authorization_code"]
 
 
-def test_secure_flag_by_default():
-    assert AuthSettings().cookie_secure
+def test_secure_flag_and_30_day_default():
+    cfg = AuthSettings()
+    assert cfg.cookie_secure and cfg.session_ttl == 30 * DAY
+    assert cfg.session_renew_after == DAY and cfg.session_max_age == 90 * DAY
+
+
+def test_secure_cookie_attributes(setup):
+    client, google, _, cfg = setup
+    client.app.state.auth_settings = dataclasses.replace(cfg, cookie_secure=True)
+    r, _ = sign_in(client, google)
+    sess = next(c for c in r.headers.get_list("set-cookie") if c.startswith(SESSION_COOKIE + "="))
+    assert "Secure" in sess and "HttpOnly" in sess
+
+
+def _session_cookie(age: float, signed_in_ago: float | None = None, email=EMAIL) -> str:
+    now = time.time()
+    return seal(SECRET, "session", {
+        "e": email, "c": "csrf-keep", "i": int(now - (signed_in_ago or age)),
+        "r": int(now - age), "x": now - age + 30 * DAY})
+
+
+def test_fresh_session_not_reissued(setup):
+    client, *_ = setup
+    client.cookies.set(SESSION_COOKIE, _session_cookie(age=3600))
+    r = client.get("/api/me")
+    assert r.json()["signed_in"] and "set-cookie" not in r.headers
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_sliding_renewal(setup):
+    client, *_ = setup
+    client.cookies.set(SESSION_COOKIE, _session_cookie(age=2 * DAY))
+    r = client.get("/api/me")
+    me = r.json()
+    assert me["signed_in"] and me["csrf_token"] == "csrf-keep"
+    assert me["expires_at"] >= time.time() + 30 * DAY - 60
+    sess = r.headers["set-cookie"]
+    assert sess.startswith(SESSION_COOKIE + "=") and "HttpOnly" in sess
+    assert "samesite=lax" in sess.lower() and "Path=/" in sess
+    assert 30 * DAY - 60 <= int(sess.split("Max-Age=")[1].split(";")[0]) <= 30 * DAY
+    # The renewed cookie works and still carries the same CSRF token.
+    assert client.get("/api/me").json()["csrf_token"] == "csrf-keep"
+
+
+def test_renewal_capped_at_max_age(setup):
+    client, *_ = setup
+    client.cookies.set(SESSION_COOKIE, _session_cookie(age=2 * DAY, signed_in_ago=80 * DAY))
+    r = client.get("/api/me")
+    max_age = int(r.headers["set-cookie"].split("Max-Age=")[1].split(";")[0])
+    assert 10 * DAY - 60 <= max_age <= 10 * DAY
+
+
+def test_expired_session_not_renewed(setup):
+    client, *_ = setup
+    client.cookies.set(SESSION_COOKIE, _session_cookie(age=31 * DAY))
+    r = client.get("/api/me")
+    assert r.json()["signed_in"] is False and "set-cookie" not in r.headers
+
+
+def test_session_for_removed_address_not_renewed(setup):
+    client, *_ = setup
+    client.cookies.set(SESSION_COOKIE, _session_cookie(age=2 * DAY, email="old@example.com"))
+    r = client.get("/api/me")
+    assert r.json()["signed_in"] is False and "set-cookie" not in r.headers
+
+
+def test_login_is_same_window_navigation():
+    # Sign-in must be a plain top-level link (no popup / new tab), so an iOS
+    # home-screen web app gets the Google round trip back in its own window.
+    root = pathlib.Path(__file__).resolve().parents[2] / "frontend"
+    hits = 0
+    for f in root.rglob("*.vue"):
+        if "node_modules" in f.parts:
+            continue
+        for tag in re.findall(r"<a\b[^>]*/auth/login[^>]*>", f.read_text()):
+            hits += 1
+            assert "target=" not in tag, f"{f}: {tag}"
+    assert hits
+    for f in [*root.rglob("*.vue"), *root.rglob("*.ts")]:
+        if "node_modules" not in f.parts and ".nuxt" not in f.parts:
+            assert not re.search(r"window\.open\([^)]*auth/login", f.read_text()), f
 
 
 @pytest.mark.parametrize("kw,needle", [

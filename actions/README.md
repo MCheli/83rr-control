@@ -168,10 +168,23 @@ written; successful catalog/audit reads are not. The backend shows it at
   expiry, `email_verified`, nonce; then the email against
   `CONTROL_ALLOWED_EMAILS` (Mark's address only).
 - Session: signed cookie `cp_session` (HMAC-SHA256 with
-  `CONTROL_SESSION_SECRET`), HttpOnly, Secure, SameSite=Lax, 12 h, re-checked
-  against the allowlist on every request. It carries a random CSRF token;
-  every POST must send it as `X-CSRF-Token` (403 otherwise). Rotating
-  `CONTROL_SESSION_SECRET` signs everyone out.
+  `CONTROL_SESSION_SECRET`), HttpOnly, Secure, SameSite=Lax, Path=/,
+  host-only, persistent (Max-Age and Expires) for 30 days, re-checked against
+  the allowlist on every request. Sliding: `/api/me` (loaded on every page
+  open, polled every minute) re-issues it with a fresh 30 days once it is a
+  day old, never past 90 days after the Google sign-in
+  (`CONTROL_SESSION_TTL`, `CONTROL_SESSION_RENEW_AFTER`,
+  `CONTROL_SESSION_MAX_AGE`, in seconds). The persistent cookie is what keeps
+  an iPhone signed in after Safari or a home-screen web app is closed. It
+  carries a random CSRF token, kept across renewals; every POST must send it
+  as `X-CSRF-Token` (403 otherwise). Rotating `CONTROL_SESSION_SECRET` signs
+  everyone out.
+- Sign-in is a same-window link to `/auth/login` (no popup or new tab), and
+  the state/nonce/PKCE verifier ride in the signed `cp_oauth` cookie, so
+  Google's redirect comes back into the window, or iOS home-screen web app,
+  that started it. Keep it that way (`test_login_is_same_window_navigation`).
+- The MCP connector's Google sign-ins return to the same `/auth/callback`;
+  mcp_oauth handles those first and never touches `cp_session`/`cp_oauth`.
 - Secure cookies need HTTPS: sign in at https://server.ops.markcheli.com (the
   NodePort fallback on plain HTTP can read but not sign in).
 - Read-only endpoints stay open on the LAN as in v1. `/api/actions/*` and
