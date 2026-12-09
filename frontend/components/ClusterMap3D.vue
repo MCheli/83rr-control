@@ -45,6 +45,10 @@ const props = defineProps<{
   fullscreen?: boolean
   /** Kept alive under the 2D phase of the kiosk cycle: hidden, nothing drawn, the scene and its WebGL context kept. */
   hidden?: boolean
+  /** Framed by the ambient display while its slide is off screen: nothing drawn, the tour resumes when shown. */
+  paused?: boolean
+  /** The ambient display's privacy mode: the info panel's alerts show their count only (utils/embed.ts). */
+  privacy?: boolean
   /** The rest of /api/map (totals, node boot time) for the info panel's overview stops. */
   map?: any
 }>()
@@ -919,7 +923,7 @@ function frame(now: number) {
   }
 }
 function start() {
-  if (running || !renderer || document.hidden || !visible || props.hidden) return
+  if (running || !renderer || document.hidden || !visible || props.hidden || props.paused) return
   running = true
   last = performance.now()
   fpsAt = last
@@ -1087,7 +1091,7 @@ watch(() => props.selectedUid, (uid) => focusPod(uid))
 watch(touring, (on) => emit('touring', on), { immediate: true })
 // Under the 2D phase: stop drawing; back on screen: size up again and carry on.
 watch(
-  () => props.hidden,
+  () => props.hidden || props.paused,
   (h) => {
     if (h) return stop()
     resize()
@@ -1145,12 +1149,15 @@ defineExpose({ resetView, toggleTour })
           <div class="al" :class="{ none: !info.alertCount }">
             <div class="k">◆ ALERTS · LAST 24 H<template v-if="info.alertCount"> · {{ info.alertCount }}</template></div>
             <div v-if="!info.alertCount" class="st">None</div>
-            <div v-for="(a, i) in info.alerts" :key="i" class="it">
-              <div class="ti">{{ a.title }}</div>
-              <div class="st" :class="a.state"><b>{{ alertWhen(a).word }}</b>{{ alertWhen(a).when }}<span v-if="a.review" class="rv"> · {{ reviewWord(a.review) }}</span></div>
-              <div v-if="a.note" class="nt">“{{ a.note }}”</div>
-            </div>
-            <div v-if="info.moreAlerts" class="more">+ {{ info.moreAlerts }} more on the Alerts page</div>
+            <div v-else-if="privacy" class="st">Details hidden in privacy mode</div>
+            <template v-if="!privacy">
+              <div v-for="(a, i) in info.alerts" :key="i" class="it">
+                <div class="ti">{{ a.title }}</div>
+                <div class="st" :class="a.state"><b>{{ alertWhen(a).word }}</b>{{ alertWhen(a).when }}<span v-if="a.review" class="rv"> · {{ reviewWord(a.review) }}</span></div>
+                <div v-if="a.note" class="nt">“{{ a.note }}”</div>
+              </div>
+              <div v-if="info.moreAlerts" class="more">+ {{ info.moreAlerts }} more on the Alerts page</div>
+            </template>
           </div>
         </template>
         <template v-else>
