@@ -121,11 +121,40 @@ no WebGL the toggle is hidden and the map stays 2D.
 the browser has no Fullscreen API, e.g. an iPhone) puts the 3D map alone on
 the screen, with the details panel floating over it when a column is tapped;
 Esc or the button leaves. For a screen left running, the kiosk URL opens
-straight into it with no sidebar, header or map controls, Health colours and
-the auto tour on (it picks the tour up again a minute after a tap, and closes
-an open details panel after a minute):
+straight into it with no sidebar, header or map controls and the auto tour on
+(it picks the tour up again a minute after a tap, and closes an open details
+panel after a minute):
 
     https://server.ops.markcheli.com/?view=3d&kiosk=1
+
+**Mode cycle.** Alongside the camera tour the kiosk steps through the colour
+modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
+Health, Network, Health, Restarts, Health, Since deploy), one round in 3D and
+then one round on the flat 2D map (bigger tiles there): about 4 minutes per
+view, 8⅓ minutes for the whole cycle. A label at the top says which colours
+are on, with their legend and a bar running down to the next mode. While the
+tour stops at a namespace that alerts named in the last 24 h, a panel at the
+top right lists those alerts (title, firing / recovered / no recovery seen and
+when, the triage status and note), as on the ambient display's Cluster 3D
+slide. A tap, drag, scroll or key holds the cycle for a minute, as it does the
+tour, and so does an open details panel. Full screen cycles the same way while
+its auto tour is on (after one dwell on what was picked), and gives the
+picked view and colours back when it ends. URL parameters:
+
+| parameter | default | |
+|---|---|---|
+| `modes=health,cpu` | all six | `health`, `memory`, `cpu`, `network`, `restarts`, `deploy` (or `since`); Health goes in every other slot when it is listed |
+| `views=3d,2d` | `3d,2d` | one round of modes per view, in this order; `views=3d` stays in 3D |
+| `dwell=30` | `25` | seconds per mode, 3 to 600 |
+| `cycle=0` | on | no cycle: Health in 3D, as before |
+
+The 3D scene stays alive under the 2D phase (hidden, its render loop
+stopped) instead of being torn down and rebuilt, so a WebGL context is made
+once per page load. A 50-cycle soak (100 switches between 3D and 2D, 200 mode
+changes, headless Chrome at 1920×1080) ended with the same live geometries
+(7), shader programs (7), textures (0), canvases (1), DOM nodes (605) and
+listeners (59) as it started, and the JS heap after a forced GC at 6.8 MB
+(6.4 MB after the first cycle).
 
 A corner line shows the pod count, failing / not ready and how fresh the
 data is (or "offline" with the age of the last good map while the API
