@@ -6,6 +6,10 @@
 // fixed-size buffers (setDrawRange / instanceCount), so a kiosk running for days allocates no new GPU objects
 // and nothing per frame. dispose() frees it all.
 import {
+  CORE_TILE,
+  CPU_PLATE_H,
+  CPU_SOCKETS,
+  DIMM_GIB,
   DIMM_H,
   DIMM_LEN,
   DIMM_POPULATED,
@@ -15,19 +19,19 @@ import {
   DRUM_R,
   SLAB_T,
   bayLights,
+  cpuLayout,
   diskTone,
   edacErrors,
   logLevel,
   memorySplit,
-  rimPoints,
   slabLayout,
   upsState,
   type Slab,
 } from './map3dHost.ts'
 import { bytes, rate } from './format.ts'
 import { RIPPLE_REACH } from './ripple.ts'
-import { CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
-import { PATH_POINTS, laneOf, pathLengths, streetGrid, streetPath, type LinkStyle } from './map3dStreets.ts'
+import { CLOUD_UNDER, CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
+import { PATH_POINTS, laneOf, pathLengths, streetGrid, streetPath } from './map3dStreets.ts'
 
 const SLAB_VS = `
 varying vec3 vW; varying vec3 vN;
@@ -59,17 +63,17 @@ void main() {
   float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
   gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
 }`
-const RIM_VS = `
-attribute vec4 aRim; attribute float aVal;
+// CPU: one square tile per logical core on its chip's package (aCore = x, z), raised and lit by its busy % (aVal):
+// an idle core is a dim ice-blue tile, a busy one rises white, a pegged one turns amber.
+const CORE_VS = `
+attribute vec2 aCore; attribute float aVal;
 uniform vec3 uCam; uniform vec2 uFogRange; uniform float uTop;
 varying vec3 vCol; varying float vFog;
 void main() {
-  vec3 p = position;
-  p.x *= aRim.w; p.z *= 0.32; p.y *= 0.1 + aVal * 0.7;
-  float c = cos(aRim.z), s = sin(aRim.z);
-  vec3 w = vec3(c * p.x + s * p.z + aRim.x, p.y + uTop, -s * p.x + c * p.z + aRim.y);
-  vec3 dim = vec3(0.07, 0.3, 0.36), hot = vec3(0.5, 1.0, 1.0);
-  vCol = mix(dim, hot, smoothstep(0.0, 0.9, aVal)) * (0.75 + 0.25 * step(0.5, normal.y));
+  vec3 p = position * vec3(${CORE_TILE.toFixed(2)}, 0.06 + aVal * 0.6, ${CORE_TILE.toFixed(2)});
+  vec3 w = vec3(p.x + aCore.x, p.y + uTop + ${CPU_PLATE_H.toFixed(2)}, p.z + aCore.y);
+  vec3 dim = vec3(0.16, 0.34, 0.5), hot = vec3(0.82, 0.96, 1.0);
+  vCol = mix(dim, hot, smoothstep(0.0, 0.9, aVal)) * (0.7 + 0.3 * step(0.5, normal.y));
   vCol = mix(vCol, vec3(1.0, 0.72, 0.3), smoothstep(0.85, 1.0, aVal));
   vFog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - w));
   gl_Position = projectionMatrix * viewMatrix * vec4(w, 1.0);
@@ -236,6 +240,8 @@ const COL = {
   allowed: [0.62, 0.55, 1.0],
 } as const
 const DISK_COL = { ok: [0.18, 0.7, 0.86], warn: [1.0, 0.7, 0.16], bad: [1.0, 0.3, 0.22] } as const
+/** Label colours: the CPU's ice blue and the memory's orange match their elements. */
+const LABEL_TONE: Record<string, string> = { '': '#8fe3f5', warn: '#ffc24a', bad: '#ff6b5a', net: '#b7adff', cpu: '#cfeaff', mem: '#ffb06a' }
 const ARC_SEG = 20
 const MAX_ARCS = 160
 const MAX_CORES = 128
@@ -244,7 +250,8 @@ const MAX_LAN = 16
 const TICKS_PER = 16
 const TRAIL_SEG = 6
 const TRAIL_SEG_LITE = 4
-/** The uplink cloud's puffs: offset (x, y, z) from its centre and radius. */
+/** The uplink cloud's size (its puffs are scaled by this) and its puffs: offset (x, y, z) from its centre and radius. */
+const CLOUD_SCALE = 0.6
 const CLOUD_PUFFS = [
   [0, 0.3, 0, 1.9],
   [2.0, -0.15, 0.2, 1.4],
@@ -269,8 +276,6 @@ export interface LayerOptions {
   onData?: (d: LayerData) => void
   /** The floor's ripple uniform (origin x, z and radius), so the ripple shows on the slab too. */
   ripple?: { value: any }
-  /** How links between namespaces are drawn: Tron streets (utils/map3dStreets.ts) or the straight arcs. */
-  links?: LinkStyle
 }
 
 const ease = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
@@ -300,8 +305,10 @@ export class SceneLayers {
   // parts
   private slabMesh: any
   private slabEdges: any
-  private rim: any
-  private rimAttr: any
+  private cores: any
+  private coreAttr: any
+  private coreN = -1
+  private plates: any[] = []
   private valAttr: any
   private coreVal = new Float32Array(MAX_CORES)
   private coreTarget = new Float32Array(MAX_CORES)
@@ -322,11 +329,10 @@ export class SceneLayers {
   private arcAttr: Record<string, any> = {}
   private flow: any
   private flowAttr: Record<string, any> = {}
-  private streets = false
-  private pathTex: any = null
-  private trails: any = null
-  private heads: any = null
-  private trailAttr: { run: any; look: any } | null = null
+  private pathTex: any
+  private trails: any
+  private heads: any
+  private trailAttr: { run: any; look: any }
   private ring: any
   private ringAttr: any
   private lanPads: any
@@ -373,16 +379,26 @@ export class SceneLayers {
     }))))
     this.slabEdges = add(this.host, new T.LineSegments(g(new T.EdgesGeometry(box)), m(new T.LineBasicMaterial({ color: 0x2a9fb8, transparent: true, opacity: 0.8 }))))
 
-    const rimBase = g(new T.BoxGeometry(1, 1, 1).translate(0, 0.5, 0))
-    const rimGeo = g(new T.InstancedBufferGeometry().copy(rimBase))
-    this.rimAttr = new T.InstancedBufferAttribute(new Float32Array(MAX_CORES * 4), 4)
+    // CPU: a package plate per chip (dark, with a silver lid edge) and the core tiles on top, instanced.
+    const upBox = g(new T.BoxGeometry(1, 1, 1).translate(0, 0.5, 0))
+    const plateMat = m(new T.MeshBasicMaterial({ color: 0x101c26 }))
+    const plateEdge = g(new T.EdgesGeometry(upBox))
+    const lidMat = m(new T.LineBasicMaterial({ color: 0xc8dcea, transparent: true, opacity: 0.85 }))
+    for (let k = 0; k < CPU_SOCKETS; k++) {
+      const p = add(this.host, new T.Mesh(upBox, plateMat))
+      p.add(new T.LineSegments(plateEdge, lidMat))
+      p.visible = false
+      this.plates.push(p)
+    }
+    const coreGeo = g(new T.InstancedBufferGeometry().copy(upBox))
+    this.coreAttr = new T.InstancedBufferAttribute(new Float32Array(MAX_CORES * 2), 2)
     this.valAttr = new T.InstancedBufferAttribute(this.coreVal, 1)
-    rimGeo.setAttribute('aRim', this.rimAttr)
-    rimGeo.setAttribute('aVal', this.valAttr)
-    rimGeo.instanceCount = 0
-    this.rim = add(this.host, new T.Mesh(rimGeo, m(new T.ShaderMaterial({ vertexShader: RIM_VS, fragmentShader: TINT_FS, uniforms: { ...fogU, uTop: this.top } }))))
+    coreGeo.setAttribute('aCore', this.coreAttr)
+    coreGeo.setAttribute('aVal', this.valAttr)
+    coreGeo.instanceCount = 0
+    this.cores = add(this.host, new T.Mesh(coreGeo, m(new T.ShaderMaterial({ vertexShader: CORE_VS, fragmentShader: TINT_FS, uniforms: { ...fogU, uTop: this.top } }))))
 
-    const dimmGeo = g(new T.InstancedBufferGeometry().copy(rimBase))
+    const dimmGeo = g(new T.InstancedBufferGeometry().copy(upBox))
     this.dimmAttr = new T.InstancedBufferAttribute(new Float32Array(2 * DIMM_SLOTS_PER_BANK * 3), 3)
     dimmGeo.setAttribute('aSlot', this.dimmAttr)
     dimmGeo.instanceCount = 0
@@ -433,7 +449,7 @@ export class SceneLayers {
     this.upsShell = add(this.host, new T.Mesh(box, m(new T.MeshBasicMaterial({ color: 0x0c1a20 }))))
     this.upsShell.add(new T.LineSegments(this.slabEdges.geometry, m(new T.LineBasicMaterial({ color: 0x2aa9c4, transparent: true, opacity: 0.6 }))))
     this.upsMat = m(new T.MeshBasicMaterial({ color: 0x3ad07a }))
-    this.upsBar = add(this.host, new T.Mesh(g(new T.BoxGeometry(1, 1, 1).translate(0, 0.5, 0)), this.upsMat))
+    this.upsBar = add(this.host, new T.Mesh(upBox, this.upsMat))
     this.spark = add(this.host, new T.Mesh(g(new T.OctahedronGeometry(0.45)), m(new T.MeshBasicMaterial({ color: 0xff3b2e, ...additive }))))
     this.spark.visible = false
 
@@ -457,8 +473,7 @@ export class SceneLayers {
     this.flow = add(this.net, new T.Points(flowGeo, m(new T.ShaderMaterial({ vertexShader: FLOW_VS, fragmentShader: FLOW_FS, uniforms: { ...fogU, uTime: common.uTime, uPx: this.px }, ...additive }))))
 
     // Streets: the path texture, one ribbon instance per trail and a bright dot at each head (same instances).
-    this.streets = opts.links === 'streets'
-    if (this.streets) {
+    {
       this.pathTex = new T.DataTexture(new Float32Array(PATH_POINTS * MAX_ARCS * 4), PATH_POINTS, MAX_ARCS, T.RGBAFormat, T.FloatType)
       this.pathTex.magFilter = this.pathTex.minFilter = T.NearestFilter
       this.pathTex.needsUpdate = true
@@ -514,8 +529,9 @@ export class SceneLayers {
     for (const [x, y, z, r] of CLOUD_PUFFS) {
       for (const [mat, k] of [[glow, 0.94], [wire, 1]] as const) {
         const o = new T.Mesh(puff, mat)
-        o.position.set(x, y, z)
-        o.scale.set(r * k, r * k * 0.72, r * k)
+        const q = r * k * CLOUD_SCALE
+        o.position.set(x * CLOUD_SCALE, y * CLOUD_SCALE, z * CLOUD_SCALE)
+        o.scale.set(q, q * 0.72, q)
         o.frustumCulled = false
         this.cloud.add(o)
       }
@@ -586,7 +602,8 @@ export class SceneLayers {
   private layoutHost() {
     const s = this.slab!
     this.slabMesh.scale.set(s.w, SLAB_T, s.d)
-    this.slabMesh.position.set(0, -SLAB_T / 2 + this.top.value, 0)
+    this.slabMesh.position.set(0, -SLAB_T / 2 + this.top.value, s.zMid)
+    this.coreN = -1
     this.slabEdges.scale.copy(this.slabMesh.scale)
     this.slabEdges.position.copy(this.slabMesh.position)
     const da = this.dimmAttr.array as Float32Array
@@ -632,12 +649,23 @@ export class SceneLayers {
     if (!s) return
     const cores: number[] = h?.cpu?.cores ?? []
     const n = Math.min(MAX_CORES, cores.length)
-    const pts = rimPoints(s, n)
-    const a = this.rimAttr.array as Float32Array
-    pts.forEach((p, i) => a.set([p.x, p.z, p.rot, p.len], i * 4))
+    // The chips and their tiles move only when the layout or the core count changes.
+    if (n !== this.coreN) {
+      this.coreN = n
+      const cpu = cpuLayout(s, n)
+      const a = this.coreAttr.array as Float32Array
+      cpu.tiles.forEach((p, i) => a.set([p.x, p.z], i * 2))
+      this.coreAttr.needsUpdate = true
+      this.cores.geometry.instanceCount = n
+      this.plates.forEach((p, k) => {
+        const pl = cpu.plates[k]
+        p.visible = !!pl
+        if (!pl) return
+        p.scale.set(pl.w, CPU_PLATE_H, pl.d)
+        p.position.set(pl.x, this.top.value, pl.z)
+      })
+    }
     for (let i = 0; i < n; i++) this.coreTarget[i] = cores[i]
-    this.rimAttr.needsUpdate = true
-    this.rim.geometry.instanceCount = n
     this.cpuTarget = h?.cpu?.busy ?? 0
     const mem = memorySplit(h?.memory)
     this.memTarget = mem ? { apps: mem.apps, cache: mem.cache } : { apps: 0, cache: 0 }
@@ -689,13 +717,14 @@ export class SceneLayers {
     const p = [0, 0, 0]
     const q = [0, 0, 0]
     const measured = this.data.net.routes_measured !== false
-    // Streets: links between namespaces follow their street path (its row in the path texture); the uplink and
-    // the links inside a namespace stay arcs.
-    const paths = this.streets ? this.streetPaths(arcs, w.clusters, s) : []
+    // Links between namespaces (they have a `from`) follow their street path (its row in the path texture), or are
+    // left out when no street reaches them; the uplink's streams and the links inside a namespace are arcs.
+    const paths = this.streetPaths(arcs, w.clusters, s)
     arcs.forEach((a, ai) => {
       const col = COL[a.kind]
       const alpha = a.kind === 'allowed' ? 0.16 + 0.12 * a.level : a.kind === 'route' ? (measured ? 0.1 + 0.4 * a.level : 0.22) : 0.3
       const path = paths[ai]?.pts
+      if (a.from && !path) return
       if (path) {
         const at = pathLengths(path)
         for (let i = 1; i < path.length; i++) {
@@ -738,9 +767,10 @@ export class SceneLayers {
     let n = 0
     let nt = 0
     arcs.forEach((a, i) => {
+      if (a.from && !paths[i]) return
       if (paths[i]) {
         // A light-cycle trail per packet: routes faster and wider than allowed links, phases spread evenly.
-        const T = this.trailAttr!
+        const T = this.trailAttr
         const row = paths[i]!.row
         const speed = a.kind === 'allowed' ? 1.8 : 3 + 6 * a.level
         const tail = a.kind === 'allowed' ? 1.6 : 2.6
@@ -766,10 +796,8 @@ export class SceneLayers {
     })
     for (const k in F) F[k].needsUpdate = true
     this.flow.geometry.setDrawRange(0, n)
-    if (this.trails) {
-      this.trailAttr!.run.needsUpdate = this.trailAttr!.look.needsUpdate = true
-      this.trails.geometry.instanceCount = this.heads.geometry.instanceCount = nt
-    }
+    this.trailAttr.run.needsUpdate = this.trailAttr.look.needsUpdate = true
+    this.trails.geometry.instanceCount = this.heads.geometry.instanceCount = nt
     // LAN devices, and the uplink: a faint guide line from the edge namespace up to its cloud.
     const lan = this.ns.lan.slice(0, MAX_LAN)
     const la = this.lanAttr.array as Float32Array
@@ -782,7 +810,7 @@ export class SceneLayers {
       const ma = this.mastAttr.array as Float32Array
       ma.set(up.base, 0)
       ma.set(up.cloud, 3)
-      ma[4] -= 1
+      ma[4] -= CLOUD_UNDER
       this.mastAttr.needsUpdate = true
       this.mast.geometry.computeBoundingSphere()
       this.cloud.position.set(up.cloud[0], up.cloud[1], up.cloud[2])
@@ -790,7 +818,7 @@ export class SceneLayers {
     this.updateLabels()
   }
 
-  /** Each link's street path (null: stays an arc), written into the path texture one row per path. */
+  /** Each link's street path (null: no street, or not a link between namespaces), one path texture row per path. */
   private streetPaths(arcs: Arc[], clusters: any[], s: Slab): ({ pts: Vec3[]; row: number } | null)[] {
     const grid = streetGrid(clusters, s)
     const tex = this.pathTex.image.data as Float32Array
@@ -818,12 +846,12 @@ export class SceneLayers {
     if (!l) {
       const div = document.createElement('div')
       div.style.cssText =
-        "position:absolute;left:0;top:0;white-space:nowrap;font:600 11px/1.25 'JetBrains Mono Variable','SF Mono',Menlo,monospace;letter-spacing:.06em;color:#8fe3f5;text-shadow:0 0 3px #000,0 0 8px rgb(0 0 0 / 80%);opacity:0;transition:opacity .5s;will-change:transform,opacity"
+        "position:absolute;left:0;top:0;white-space:nowrap;text-align:center;font:600 11px/1.25 'JetBrains Mono Variable','SF Mono',Menlo,monospace;letter-spacing:.06em;color:#8fe3f5;text-shadow:0 0 3px #000,0 0 8px rgb(0 0 0 / 80%);opacity:0;transition:opacity .5s;will-change:transform,opacity"
       this.labelBox.appendChild(div)
       l = this.labels[i] = { div, x, y, z, group, on: true, op: 0 }
     }
     if (l.div.innerHTML !== html) l.div.innerHTML = html
-    l.div.style.color = tone === 'warn' ? '#ffc24a' : tone === 'bad' ? '#ff6b5a' : tone === 'net' ? '#b7adff' : '#8fe3f5'
+    l.div.style.color = LABEL_TONE[tone] ?? LABEL_TONE['']
     Object.assign(l, { x, y, z, group, on: true })
   }
 
@@ -834,10 +862,24 @@ export class SceneLayers {
     for (const l of this.labels) l.on = false
     let i = 0
     if (h) {
+      // CPU and memory: a two-line label centred over the middle of each, in that element's own colour.
+      const sub = (t: string) => `<br><span style="font-size:10px;font-weight:500;opacity:.78">${t}</span>`
       const cores = h.cpu?.cores?.length ?? 0
-      if (cores) this.label(i++, 'host', `CPU · ${cores} CORES · ${Math.round((h.cpu.busy ?? 0) * 100)} %`, s.x0 + 6, 0.3, s.z1 - 0.4)
-      if (h.memory?.total_bytes)
-        this.label(i++, 'host', `MEMORY · ${bytes(h.memory.apps_bytes)} APPS · ${bytes(h.memory.cache_bytes)} CACHE · ${bytes(h.memory.free_bytes)} FREE`, 0, DIMM_H + 0.5, s.dimms[0].z)
+      if (cores) {
+        const temp = h.cpu.temp_c != null ? ` · ${Math.round(h.cpu.temp_c)} °C` : ''
+        this.label(i++, 'host', `<b style="font-size:13px">CPU</b> · ${cores} CORES · ${Math.round((h.cpu.busy ?? 0) * 100)} %${sub(`${CPU_SOCKETS} chips · a tile per core${temp}`)}`, s.cpu[0], CPU_PLATE_H + 1.1, s.cpu[1], 'cpu')
+      }
+      const mem = memorySplit(h.memory)
+      if (mem)
+        this.label(
+          i++,
+          'host',
+          `<b style="font-size:13px">MEMORY</b> · ${DIMM_POPULATED.length * DIMM_GIB} GiB · ${Math.round(mem.apps * 100)} % USED${sub(`${bytes(h.memory.apps_bytes)} apps · ${bytes(h.memory.cache_bytes)} cache · ${bytes(h.memory.free_bytes)} free`)}`,
+          s.mem[0],
+          DIMM_H + 0.45,
+          s.mem[1],
+          'mem',
+        )
       ;(h.disks ?? []).slice(0, 3).forEach((d: any, k: number) => {
         const [x, z] = s.drums[k]
         this.label(i++, 'host', `${d.mount} ${d.used_percent != null ? Math.round(d.used_percent) : '—'} %`, x, -SLAB_T + DRUM_H + 0.5, z, diskTone(d.used_percent))
@@ -850,7 +892,7 @@ export class SceneLayers {
       if (edacErrors(h.edac)) this.label(i++, 'host', `ECC ERRORS ${edacErrors(h.edac)}`, s.x1 - 1.2, 1.4, s.z1 - 1.2, 'bad')
     }
     const ns = this.ns
-    if (ns?.uplink && h?.nic) this.label(i++, 'net', `LAN PORT ↓ ${rate(h.nic.rx_bytes_per_s)} ↑ ${rate(h.nic.tx_bytes_per_s)}`, ns.uplink.cloud[0], ns.uplink.cloud[1] + 1.8, ns.uplink.cloud[2])
+    if (ns?.uplink && h?.nic) this.label(i++, 'net', `LAN PORT ↓ ${rate(h.nic.rx_bytes_per_s)} ↑ ${rate(h.nic.tx_bytes_per_s)}`, ns.uplink.cloud[0], ns.uplink.cloud[1] + 1.3, ns.uplink.cloud[2])
     for (const l of ns?.lan ?? []) this.label(i++, 'net', l.name.toUpperCase(), l.x, -SLAB_T + 0.6, l.z, 'net')
     for (const l of this.labels) if (!l.on) l.div.style.opacity = '0'
   }
@@ -869,7 +911,7 @@ export class SceneLayers {
     this.cpu.value = ease(this.cpu.value, this.cpuTarget, 1.5, dt)
     this.memU.apps.value = ease(this.memU.apps.value, this.memTarget.apps, 1.5, dt)
     this.memU.cache.value = ease(this.memU.cache.value, this.memTarget.cache, 1.5, dt)
-    const n = this.rim.geometry.instanceCount
+    const n = this.cores.geometry.instanceCount
     let moved = false
     for (let i = 0; i < n; i++) {
       const next = ease(this.coreVal[i], this.coreTarget[i], 2, dt)
@@ -931,7 +973,7 @@ export class SceneLayers {
     this.scene.remove(this.host, this.net)
     for (const g of this.geos) g.dispose()
     for (const m of this.mats) m.dispose()
-    this.pathTex?.dispose()
+    this.pathTex.dispose()
     this.labelBox?.remove()
     this.labels = []
   }

@@ -1,9 +1,12 @@
 // The 3D map's host layer (utils/map3dLayers.ts draws it): the honeycomb stands on a dark chassis slab for the
 // R630, and the slab carries the server's own numbers from /api/host3d. Pure functions, so they can be unit tested.
-//   rim        one small segment per CPU core around the slab's top edge, lit by that core's busy %
+// CPU and memory stand apart on a deeper front margin (the "front bay"), each with its own label over its middle,
+// and they look nothing alike: the CPU is flat and square, the memory tall and thin.
+//   CPU        the R630's two processors as two flat square chips (dark package, silver lid edge), one small
+//              square tile per logical core in a grid on each, raised and lit ice-blue -> white -> amber by its busy %
 //   top grid   breathes very softly with the total CPU
-//   DIMM banks memory: the R630's 24 DIMM slots in two banks of 12 (one per CPU) on the front margin; the four
-//              real sticks (4 x 32 GiB, EDAC) fill bottom-up, one after another: apps in use / cache + buffers / free
+//   DIMM banks memory, right of the CPU: the R630's 24 DIMM slots in two banks of 12, upright; the four real
+//              sticks (4 x 32 GiB, EDAC) fill bottom-up, one after another: apps (orange) / cache (blue) / free
 //   drums      /, /data and /storage, big, centred along the back edge, filled to used % (amber from 85 %, red
 //              from 90 %), with small ticks rising by read / write rate
 //   bay lights RAID md0's disks (green active, red failed, dark missing); battery block = UPS charge
@@ -25,10 +28,29 @@ export const DRUM_GAP = 1.0
  */
 export const DIMM_SLOTS_PER_BANK = 12
 export const DIMM_POPULATED = [0, 1, 12, 13]
+/** Each stick's size (GiB): the memory label shows the installed total, 128 GiB, not the kernel's usable total. */
+export const DIMM_GIB = 32
 export const DIMM_PITCH = 0.46
 export const DIMM_LEN = 1.35
 export const DIMM_H = 1.8
 export const DIMM_T = 0.16
+const DIMM_BANK_GAP = 0.8
+
+/** Extra slab depth in front of the honeycomb for the CPU and memory, so the front street stays clear of them. */
+export const FRONT_BAY = 3.4
+/** How far in from the slab's front edge the CPU and memory stand (their centre line). */
+const HW_INSET = 2.4
+/** CPU: sockets, the core tiles' pitch and size, the package plate's padding and thickness, gap between chips. */
+export const CPU_SOCKETS = 2
+export const CORE_PITCH = 0.4
+export const CORE_TILE = 0.31
+export const CPU_PAD = 0.3
+export const CPU_PLATE_H = 0.16
+const CPU_GAP = 0.9
+/** Width kept for the CPU (two chips of up to 36 cores each) and the gap between the CPU and the memory. */
+const CPU_W = 2 * (6 * CORE_PITCH + 2 * CPU_PAD) + CPU_GAP
+const MEM_W = 2 * (DIMM_SLOTS_PER_BANK - 1) * DIMM_PITCH + DIMM_BANK_GAP + DIMM_T
+const HW_SEP = 6
 
 export interface Slab {
   /** Outer size of the slab (x, z) and its corners. */
@@ -43,8 +65,15 @@ export interface Slab {
   /** The UPS block (right of the drums) and the RAID bay strip (its right end, on the back face left of them). */
   ups: [number, number]
   bays: [number, number]
-  /** Every DIMM slot (x, z) on the front margin, left bank first; `stick` = the stick's place in the fill order, or -1 empty. */
+  /** Every DIMM slot (x, z) in the front bay, left bank first; `stick` = the stick's place in the fill order, or -1 empty. */
   dimms: { x: number; z: number; stick: number }[]
+  /** Middles of the CPU (left) and memory (right) groups in the front bay: where their labels stand. */
+  cpu: [number, number]
+  mem: [number, number]
+  /** x ranges the CPU and the memory take (a little padded), for the street routing to keep clear of. */
+  hw: [number, number][]
+  /** The slab's middle in z (the front bay makes it deeper in front). */
+  zMid: number
   /** Everything the overview stop should frame: slab and drums (x, z extents, centred like the field). */
   extentW: number
   extentD: number
@@ -53,11 +82,11 @@ export interface Slab {
 /** The slab for a honeycomb field of width x height (centred on the origin). */
 export function slabLayout(width: number, height: number): Slab {
   const w = Math.max(8, width) + 2 * SLAB_MARGIN
-  const d = Math.max(8, height) + 2 * SLAB_MARGIN
+  const d = Math.max(8, height) + 2 * SLAB_MARGIN + FRONT_BAY
   const x0 = -w / 2
   const x1 = w / 2
-  const z0 = -d / 2
-  const z1 = d / 2
+  const z0 = -Math.max(8, height) / 2 - SLAB_MARGIN
+  const z1 = z0 + d
   // Back = -z (the camera starts on the +x/+z side, so the front margin and its DIMMs face it). The drums stand
   // side by side in the middle of the back edge, just behind the slab, so the overview sees them over the honeycomb.
   const dz = z0 - DRUM_R - DRUM_GAP
@@ -65,25 +94,66 @@ export function slabLayout(width: number, height: number): Slab {
   const drums: [number, number][] = [-1, 0, 1].map((i) => [i * step, dz])
   const ups: [number, number] = [step + DRUM_R + 1.6, dz]
   const bays: [number, number] = [-step - DRUM_R - 1.0, z0]
+  // The overview is centred on the origin, so it frames the farther of the front edge and the drums' back.
   const extentW = w
-  const extentD = d + 2 * (2 * DRUM_R + DRUM_GAP)
-  return { w, d, x0, x1, z0, z1, drums, ups, bays, dimms: dimmSlots(z1), extentW, extentD }
+  const extentD = 2 * Math.max(z1, -(dz - DRUM_R))
+  // Front bay: the CPU on the left, the memory on the right, HW_SEP apart (less on a narrow slab), centred.
+  const sep = Math.max(2.5, Math.min(HW_SEP, w - 2 * SLAB_MARGIN - CPU_W - MEM_W))
+  const left = -(CPU_W + sep + MEM_W) / 2
+  const hz = z1 - HW_INSET
+  const cpu: [number, number] = [left + CPU_W / 2, hz]
+  const mem: [number, number] = [left + CPU_W + sep + MEM_W / 2, hz]
+  const hw: [number, number][] = [
+    [cpu[0] - CPU_W / 2 - 0.5, cpu[0] + CPU_W / 2 + 0.5],
+    [mem[0] - MEM_W / 2 - 0.5, mem[0] + MEM_W / 2 + 0.5],
+  ]
+  return { w, d, x0, x1, z0, z1, drums, ups, bays, dimms: dimmSlots(mem[0], hz), cpu, mem, hw, zMid: (z0 + z1) / 2, extentW, extentD }
 }
 
-/** The DIMM slots on the front margin: two banks either side of the middle, sticks numbered in fill order. */
-export function dimmSlots(z1: number): { x: number; z: number; stick: number }[] {
-  const bankW = (DIMM_SLOTS_PER_BANK - 1) * DIMM_PITCH
-  const gap = 2.4
-  const z = z1 - 1.8
+/**
+ * The DIMM slots centred on (cx, z), left to right: two banks side by side, mirrored so each bank's slot 1 is next
+ * to the middle. The real sticks (slots 1 and 2 of each bank) then stand together in the middle, under the label;
+ * they are numbered left to right, which is their fill order.
+ */
+export function dimmSlots(cx: number, z: number): { x: number; z: number; stick: number }[] {
   const out: { x: number; z: number; stick: number }[] = []
   for (let b = 0; b < 2; b++) {
-    const start = b === 0 ? -gap / 2 - bankW : gap / 2
     for (let i = 0; i < DIMM_SLOTS_PER_BANK; i++) {
-      const slot = b * DIMM_SLOTS_PER_BANK + i
-      out.push({ x: start + i * DIMM_PITCH, z, stick: DIMM_POPULATED.indexOf(slot) })
+      const off = DIMM_BANK_GAP / 2 + i * DIMM_PITCH
+      out.push({ x: b === 0 ? cx - off : cx + off, z, stick: DIMM_POPULATED.includes(b * DIMM_SLOTS_PER_BANK + i) ? 0 : -1 })
     }
   }
+  out.sort((a, b) => a.x - b.x)
+  let k = 0
+  for (const d of out) if (d.stick >= 0) d.stick = k++
   return out
+}
+
+/**
+ * The CPU for n logical cores: CPU_SOCKETS square chips side by side round the CPU's middle, each a package plate
+ * (centre x, z and size w, d) with its share of the cores as square tiles in a grid (rows front to back, left to
+ * right), core 0 first. Fixed by n, so the tiles only change when the core count does.
+ */
+export function cpuLayout(s: Slab, n: number): { tiles: { x: number; z: number }[]; plates: { x: number; z: number; w: number; d: number }[] } {
+  const tiles: { x: number; z: number }[] = []
+  const plates: { x: number; z: number; w: number; d: number }[] = []
+  if (n <= 0) return { tiles, plates }
+  const per = Math.ceil(n / CPU_SOCKETS)
+  const cols = Math.ceil(Math.sqrt(per))
+  const rows = Math.ceil(per / cols)
+  const pw = cols * CORE_PITCH + 2 * CPU_PAD
+  const pd = rows * CORE_PITCH + 2 * CPU_PAD
+  const [cx, cz] = s.cpu
+  for (let k = 0; k < CPU_SOCKETS; k++) {
+    const px = cx + (k - (CPU_SOCKETS - 1) / 2) * (pw + CPU_GAP)
+    plates.push({ x: px, z: cz, w: pw, d: pd })
+    for (let j = 0; j < per && tiles.length < n; j++) {
+      const c = j % cols
+      const r = Math.floor(j / cols)
+      tiles.push({ x: px + (c - (cols - 1) / 2) * CORE_PITCH, z: cz + (r - (rows - 1) / 2) * CORE_PITCH })
+    }
+  }
+  return { tiles, plates }
 }
 
 /**
@@ -95,42 +165,6 @@ export function stickFill(m: MemSplit | null, i: number, n: number): { apps: num
   if (!m || n <= 0) return { apps: 0, cache: 0 }
   const part = (v: number) => Math.max(0, Math.min(1, v * n - i))
   return { apps: part(m.apps), cache: part(m.apps + m.cache) }
-}
-
-/**
- * Points (x, z) and the edge direction (radians about y) of n segments spread evenly around the slab's top rim,
- * inset from the edge. Starts at the front-left corner and runs counter-clockwise seen from above.
- */
-export function rimPoints(s: Slab, n: number, inset = 0.85): { x: number; z: number; rot: number; len: number }[] {
-  const ax0 = s.x0 + inset
-  const ax1 = s.x1 - inset
-  const az0 = s.z0 + inset
-  const az1 = s.z1 - inset
-  const wx = ax1 - ax0
-  const wz = az1 - az0
-  const per = 2 * (wx + wz)
-  const len = (per / Math.max(1, n)) * 0.72
-  const out = []
-  for (let i = 0; i < n; i++) {
-    let t = ((i + 0.5) / n) * per
-    if (t < wx) {
-      out.push({ x: ax0 + t, z: az1, rot: 0, len })
-      continue
-    }
-    t -= wx
-    if (t < wz) {
-      out.push({ x: ax1, z: az1 - t, rot: Math.PI / 2, len })
-      continue
-    }
-    t -= wz
-    if (t < wx) {
-      out.push({ x: ax1 - t, z: az0, rot: 0, len })
-      continue
-    }
-    t -= wx
-    out.push({ x: ax0, z: az0 + t, rot: Math.PI / 2, len })
-  }
-  return out
 }
 
 export interface MemSplit {

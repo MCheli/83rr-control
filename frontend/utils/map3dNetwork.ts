@@ -2,10 +2,12 @@
 //   uplink        a small cloud straight above the edge namespace (nginx) and a vertical stream of bits between
 //                 them: the host's LAN port, in coming down, out going up (log-scaled density). MEASURED
 //                 (cAdvisor, eno*).
-//   edge routes   arcs from the edge namespace to every namespace (or LAN device) it proxies, from the vhost map
-//                 in homelab-k8s apps/edge/conf.d; particles = MEASURED requests/min per route from the edge's
-//                 access log. Idle routes stay faint. Without the log counts: arcs only, "configured routes".
-//   allowed       dashed faint arcs from the NetworkPolicies' egress rules: app -> its own database, one namespace
+// Links between namespaces are drawn along Tron streets (utils/map3dStreets.ts); an Arc here carries its ends
+// (from / to) for that, and only the links inside one namespace are drawn as the small arcs themselves.
+//   edge routes   from the edge namespace to every namespace (or LAN device) it proxies, from the vhost map
+//                 in homelab-k8s apps/edge/conf.d; trails = MEASURED requests/min per route from the edge's
+//                 access log. Idle routes stay faint. Without the log counts: the streets only, "configured routes".
+//   allowed       dashed faint links from the NetworkPolicies' egress rules: app -> its own database, one namespace
 //                 to another, a pod to a LAN device. The flow hint on them is the SOURCE pods' own transmit
 //                 bytes (cAdvisor), not traffic on that link: there is no pod-to-pod flow data on this cluster.
 //   home network  a faint ring on the floor around the slab, with a marker per LAN device the policies name.
@@ -51,6 +53,8 @@ export const RING_OFF = 1.6
 const RING_Y = -SLAB_T + 0.04
 /** The uplink cloud's height over the slab top, and how far apart the in and out streams run. */
 export const CLOUD_Y = 15
+/** How far below its centre the (small) cloud's underside is: where the bit stream meets it. */
+export const CLOUD_UNDER = 0.6
 const STREAM_GAP = 0.32
 
 interface CellLike {
@@ -113,10 +117,13 @@ function arc(kind: ArcKind, p0: Vec3, p2: Vec3, lift: number, level: number, das
   const p1: Vec3 = [(p0[0] + p2[0]) / 2 + nx * side, Math.max(p0[1], p2[1]) + lift(d), (p0[2] + p2[2]) / 2 + nz * side]
   return { kind, p0: [p0[0] + nx * side * 0.3, p0[1], p0[2] + nz * side * 0.3], p1, p2: [p2[0] + nx * side * 0.3, p2[1], p2[2] + nz * side * 0.3], level, dashed, label }
 }
-// lift as a function of distance, per kind
-const ROUTE_LIFT = (d: number) => 3 + d * 0.22
-const ALLOWED_LIFT = (d: number) => 1.4 + d * 0.12
+// A link inside one namespace arcs over its columns, higher the farther apart its ends are.
 const LOCAL_LIFT = (d: number) => 1.1 + d * 0.35
+/** A link between namespaces: its ends only (the streets draw it), so the curve's middle is just their midpoint. */
+function link(kind: ArcKind, p0: Vec3, p2: Vec3, level: number, dashed: boolean, label: string, from: string, to: NonNullable<Arc['to']>): Arc {
+  const p1: Vec3 = [(p0[0] + p2[0]) / 2, (p0[1] + p2[1]) / 2, (p0[2] + p2[2]) / 2]
+  return { kind, p0, p1, p2, level, dashed, label, from, to }
+}
 
 /**
  * Everything the network layer draws, for the honeycomb's clusters (worldLayout) on slab `s`. `heights` gives a
@@ -173,9 +180,9 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
       dashed: false,
       label,
     })
-    // 2 KB/s (a trickle) .. 20 MB/s (a busy gigabit port) on a log scale. The cloud's underside is ~1 below it.
-    arcs.push(line('rx', CLOUD_Y - 1, top, -STREAM_GAP, logLevel(nic?.rx_bytes_per_s, 2e3, 2e7), 'LAN in'))
-    arcs.push(line('tx', top, CLOUD_Y - 1, STREAM_GAP, logLevel(nic?.tx_bytes_per_s, 2e3, 2e7), 'LAN out'))
+    // 2 KB/s (a trickle) .. 20 MB/s (a busy gigabit port) on a log scale. The cloud's underside is ~0.6 below it.
+    arcs.push(line('rx', CLOUD_Y - CLOUD_UNDER, top, -STREAM_GAP, logLevel(nic?.rx_bytes_per_s, 2e3, 2e7), 'LAN in'))
+    arcs.push(line('tx', top, CLOUD_Y - CLOUD_UNDER, STREAM_GAP, logLevel(nic?.tx_bytes_per_s, 2e3, 2e7), 'LAN out'))
 
     // Edge -> app routes, one arc per target (its vhosts' requests summed).
     const perTarget = new Map<string, { rpm: number | null; hosts: string[] }>()
@@ -191,10 +198,9 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
       const p2 = target ? centre(target) : lanPos.get(key.slice(4))
       if (!p2 || target === edge) continue
       // 0.05 req/min (one an hour or so) .. 300 req/min.
-      const a = arc('route', centre(edge), p2, ROUTE_LIFT, logLevel(t.rpm, 0.05, 300), false, `${t.hosts[0]} → ${key.slice(key.indexOf(':') + 1)}`)
-      a.from = edge.ns.name
-      a.to = target ? { ns: target.ns.name } : { lan: [p2[0], p2[2]] }
-      arcs.push(a)
+      const label = `${t.hosts[0]} → ${key.slice(key.indexOf(':') + 1)}`
+      const to = target ? { ns: target.ns.name } : { lan: [p2[0], p2[2]] as [number, number] }
+      arcs.push(link('route', centre(edge), p2, logLevel(t.rpm, 0.05, 300), false, label, edge.ns.name, to))
     }
   }
 
@@ -215,12 +221,9 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
     else if (l.to?.whole && byNs.get(l.to.namespace)) p2 = centre(byNs.get(l.to.namespace)!)
     else p2 = centroid(l.to?.uids ?? [], inside)
     if (!p2) continue
-    const a = arc('allowed', p0, p2, inside ? LOCAL_LIFT : ALLOWED_LIFT, level, true, `${l.from.namespace} → ${l.to.lan ?? l.to.namespace}`)
-    if (!inside) {
-      a.from = l.from.namespace
-      a.to = l.kind === 'lan' ? { lan: [p2[0], p2[2]] } : { ns: l.to.namespace }
-    }
-    arcs.push(a)
+    const label = `${l.from.namespace} → ${l.to.lan ?? l.to.namespace}`
+    if (inside) arcs.push(arc('allowed', p0, p2, LOCAL_LIFT, level, true, label))
+    else arcs.push(link('allowed', p0, p2, level, true, label, l.from.namespace, l.kind === 'lan' ? { lan: [p2[0], p2[2]] } : { ns: l.to.namespace }))
   }
   return { arcs, lan, uplink, ring: { off: RING_OFF, y: RING_Y } }
 }

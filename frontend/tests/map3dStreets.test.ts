@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { slabLayout } from '../utils/map3dHost.ts'
 import type { Vec3 } from '../utils/map3dNetwork.ts'
-import { LINK_STYLE_DEFAULT, PATH_POINTS, STREET_Y, alleyX, laneOf, linkStyle, pathLengths, streetGrid, streetPath } from '../utils/map3dStreets.ts'
+import { PATH_POINTS, STREET_Y, alleyX, laneOf, pathLengths, streetGrid, streetPath } from '../utils/map3dStreets.ts'
 
 // Two rows of namespaces, the way the packer lays them out: row 0 at z -6..-2, row 1 at z 2..6, gaps between.
 const block = (name: string, x0: number, x1: number, z0: number, z1: number) => {
@@ -40,12 +40,14 @@ function manhattan(p: Vec3[], ends: string[]) {
   }
 }
 
-test('the default is streets; ?links= picks one, junk falls back', () => {
-  assert.equal(LINK_STYLE_DEFAULT, 'streets')
-  assert.equal(linkStyle('?view=3d&links=straight'), 'straight')
-  assert.equal(linkStyle('?links=streets'), 'streets')
-  assert.equal(linkStyle('?links=zigzag'), LINK_STYLE_DEFAULT)
-  assert.equal(linkStyle(''), LINK_STYLE_DEFAULT)
+test('a path to a LAN pad in front goes round the CPU and the memory, not through them', () => {
+  for (const [h0, h1] of slab.hw) {
+    const p = streetPath(grid, 'd', { lan: [(h0 + h1) / 2, slab.z1 + 1.6] }, laneOf('route', 0))!
+    // The leg that crosses the front bay (front street -> slab edge) stays outside the element's x range.
+    const front = grid.streets[grid.streets.length - 1]
+    for (let i = 1; i < p.length; i++)
+      if (p[i][1] > 0 && p[i][2] > front + 0.5) assert.ok(p[i][0] <= h0 + 0.3 || p[i][0] >= h1 - 0.3, `crosses the bay at x ${p[i][0]}`)
+  }
 })
 
 test('rows and streets from the layout', () => {
