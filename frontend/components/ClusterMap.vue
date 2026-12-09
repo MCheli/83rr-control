@@ -489,7 +489,8 @@ const ranked = computed(() => {
       .slice(0, 10)
   }
   const m = metric.value
-  const measured = allPods.value.filter((p) => valueOf(p, m) != null)
+  // Restarts lists only pods with a restart that counts (not the one a node boot caused).
+  const measured = allPods.value.filter((p) => valueOf(p, m) != null && (m !== 'restarts' || valueOf(p, m)! > 0))
   measured.sort((a, b) =>
     m === 'deploy' ? valueOf(a, m)! - valueOf(b, m)! : valueOf(b, m)! - valueOf(a, m)!,
   )
@@ -726,7 +727,7 @@ function grafana(p: any): string {
               <span class="rv">{{ metric === 'health' ? p.status : fmt(valueOf(p, metric), metric) }}<span v-if="metric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
             </li>
           </ol>
-          <div v-else class="dim small">{{ metric === 'health' ? 'Every pod is healthy.' : 'No data yet.' }}</div>
+          <div v-else class="dim small">{{ metric === 'health' ? 'Every pod is healthy.' : metric === 'restarts' ? 'No restarts apart from the node boot.' : 'No data yet.' }}</div>
           <div v-if="metric === 'network' && ranked.some((p) => p.host_network)" class="dim small" style="margin-top: 6px">* host-network pod: the number is the whole node’s traffic.</div>
           <p v-if="view === '3d'" class="explain dim small">
             Each column is a <strong>pod</strong>, grouped by <strong>namespace</strong>. Its height is memory in use, its
