@@ -7,7 +7,7 @@ const icons = { ok: CircleCheck, bad: CircleX, warn: TriangleAlert, info: Info }
 
 <template>
   <Teleport to="body">
-    <div class="pointer-events-none fixed right-4 bottom-4 z-[60] flex w-[min(380px,calc(100vw-2rem))] flex-col gap-2">
+    <div class="pointer-events-none fixed right-[max(1rem,env(safe-area-inset-right))] bottom-[max(1rem,env(safe-area-inset-bottom))] z-[60] flex w-[min(380px,calc(100vw-2rem))] flex-col gap-2">
       <TransitionGroup name="toast">
         <div
           v-for="t in toasts"

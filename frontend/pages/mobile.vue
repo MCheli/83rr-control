@@ -104,7 +104,7 @@ const tabs = computed(() => NAV.filter((n) => n.to !== '/'))
         <div v-if="selected" class="fixed inset-0 z-50 bg-black/60" @click="sheet = null" />
       </Transition>
       <Transition name="pop">
-        <div v-if="selected" class="fixed inset-x-0 bottom-0 z-50 flex max-h-[88vh] flex-col overflow-hidden rounded-t-2xl border-t border-line-2 bg-surface shadow-2xl" role="dialog" aria-modal="true" :aria-label="selected.title">
+        <div v-if="selected" class="fixed inset-x-0 bottom-0 z-50 flex max-h-[min(88vh,calc(100vh-env(safe-area-inset-top)-12px))] flex-col overflow-hidden rounded-t-2xl border-t border-line-2 bg-surface pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] shadow-2xl" role="dialog" aria-modal="true" :aria-label="selected.title">
           <div class="flex items-start gap-3 border-b border-line px-4 py-3">
             <div class="min-w-0 flex-1">
               <div class="text-[15px] font-semibold break-words">{{ selected.title }}</div>
@@ -117,7 +117,7 @@ const tabs = computed(() => NAV.filter((n) => n.to !== '/'))
             </div>
             <button class="grid h-11 w-11 shrink-0 place-items-center rounded-lg text-muted active:bg-surface-2" aria-label="Close" @click="sheet = null"><X class="h-5 w-5" /></button>
           </div>
-          <div class="flex-1 overflow-y-auto overscroll-contain px-4 py-3">
+          <div class="flex-1 overflow-y-auto overscroll-contain px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
             <TriageEditor :incident="selected" compact @saved="sheet = null" />
             <div class="mt-4 mb-1 text-[12px] font-medium text-muted">Alerts</div>
             <div v-for="a in selected.alerts" :key="a.id" class="border-b border-line/40 py-2 text-[12.5px] last:border-0">

@@ -26,6 +26,8 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   select: [pod: any]
+  // A tap on empty space (no column under it): the map closes an open details panel.
+  deselect: []
   hover: [pod: any | null, clientX: number, clientY: number]
   unsupported: []
 }>()
@@ -651,6 +653,7 @@ function onPointerUp(e: PointerEvent) {
   if (!wasClick) return
   const pod = pick(e.clientX, e.clientY)
   if (pod) emit('select', pod)
+  else emit('deselect')
 }
 function onWheel(e: WheelEvent) {
   e.preventDefault()

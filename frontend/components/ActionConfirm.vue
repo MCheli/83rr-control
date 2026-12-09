@@ -54,7 +54,7 @@ function onKey(e: KeyboardEvent) {
     <Transition name="pop">
       <div
         v-if="d.open"
-        class="fixed inset-x-3 top-[10vh] z-50 mx-auto max-w-lg overflow-hidden rounded-2xl border border-line-2 bg-surface shadow-2xl"
+        class="fixed inset-x-3 top-[max(10vh,calc(env(safe-area-inset-top)+8px))] z-50 mx-auto max-h-[calc(90vh-env(safe-area-inset-bottom)-8px)] max-w-lg overflow-y-auto rounded-2xl border border-line-2 bg-surface shadow-2xl"
         role="dialog"
         aria-modal="true"
         @keydown="onKey"
@@ -67,7 +67,7 @@ function onKey(e: KeyboardEvent) {
             <div class="text-[15px] font-semibold">{{ ACTION_LABELS[d.action] }} <span class="font-mono">{{ d.app }}</span>?</div>
             <p class="mt-1 text-[13px] text-fg-2">{{ actionSummary(d.action, d.app, rev) }}</p>
           </div>
-          <button class="text-muted hover:text-fg" aria-label="Close" @click="close"><X class="h-4 w-4" /></button>
+          <button class="tap -m-1 rounded-md p-1 text-muted hover:text-fg" aria-label="Close" @click="close"><X class="h-4 w-4" /></button>
         </div>
 
         <div class="flex flex-col gap-4 p-5">
