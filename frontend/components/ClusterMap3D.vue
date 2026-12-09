@@ -7,15 +7,19 @@
 //   pulsing ring  a pod restarting now (the API's `restarting`, which leaves out the restarts a node
 //                 boot causes); in the Restarts colour view every pod that ever restarted; faster = more
 //   beam          a light beam up from a pod that's not ready (amber) or failing (red)
-//   ◆ marker      over a namespace that alerts mentioned in the last 24 h; while the tour is on that namespace a
-//                 panel lists its alert incidents (title, firing or recovered and when, the triage note)
+//   ◆ marker      over a namespace that alerts mentioned in the last 24 h
+// While the auto tour is on, an info panel on the right says what the stop is (utils/nsInfo.ts): at a namespace
+// its description, pods and health, memory and CPU, restarts, last deploy, Argo CD state, age and its alert
+// incidents with their triage notes; at an overview stop the whole server. The camera keeps the namespace in the
+// part of the screen the panel leaves free (a view offset).
 // three.js r170 is vendored in vendor/three (MIT). Nuxt loads this component (and three.js with it) only
 // when someone picks 3D. Each kind of mark is one instanced draw; the render loop runs only while the view
 // is on screen and the tab is visible, and everything is disposed when the view closes.
 import * as THREE from '../vendor/three/three.module.min.js'
-import { bytes } from '~/utils/format'
+import { ago, bytes, cores, duration } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
-import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringed, sortNamespaces, worldLayout, NS_ALERTS_MAX, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
+import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringed, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
+import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 
 const props = defineProps<{
@@ -33,6 +37,8 @@ const props = defineProps<{
   fullscreen?: boolean
   /** Kept alive under the 2D phase of the kiosk cycle: hidden, nothing drawn, the scene and its WebGL context kept. */
   hidden?: boolean
+  /** The rest of /api/map (totals, node boot time) for the info panel's overview stops. */
+  map?: any
 }>()
 const emit = defineEmits<{
   select: [pod: any]
@@ -55,9 +61,21 @@ const alertsByNs = ref<Record<string, number>>({})
 let alertList: any[] = []
 // Alert incidents (a failure and its recovery joined, with the triage note), when /api/alerts/incidents answers.
 let incidentList: any[] | null = null
-let alertItems: Record<string, NsAlert[]> = {}
-// The alerts of the namespace the tour is on, listed at the top right (as on the ambient display's slide).
-const alertPanel = ref<{ ns: string; count: number; items: NsAlert[]; more: number; key: number } | null>(null)
+const alertItems = shallowRef<Record<string, NsAlert[]>>({})
+// Argo CD's deploy history (/api/deploys), for the panel's "last deploy" and what it changed.
+const deploys = shallowRef<any[]>([])
+// The tour stop the info panel is about: a namespace, or null for an overview stop. A new key fades it in again.
+const infoStop = ref<{ ns: string | null; key: number } | null>(null)
+const infoNow = ref(Date.now())
+const info = computed(() => {
+  const s = infoStop.value
+  if (!s || props.lite) return null
+  if (s.ns == null) return clusterInfo({ ...(props.map ?? {}), namespaces: props.namespaces }, { deploys: deploys.value, alertsByNs: alertsByNs.value })
+  const ns = (props.namespaces ?? []).find((x: any) => x.name === s.ns)
+  if (!ns) return null
+  return namespaceInfo(ns, { deploys: deploys.value, alerts: alertItems.value[s.ns] ?? [], alertCount: alertsByNs.value[s.ns] ?? 0, nowMs: infoNow.value })
+})
+const agoIso = (iso: string | null | undefined) => ago(iso, infoNow.value)
 
 // ------------------------------------------------------------------ shaders (as on the ambient slide)
 const COLUMN_VS = `
@@ -161,7 +179,7 @@ void main() {
 
 const smooth = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]!)
-const FOCUS_S = 9 // seconds per tour stop
+const FOCUS_S = 12 // seconds per tour stop: time to read the info panel from across the room
 const BG = new THREE.Vector3(0.008, 0.02, 0.028)
 
 // ------------------------------------------------------------------ renderer and the parts that outlive a refresh
@@ -424,6 +442,8 @@ function recolour(snap = false) {
 const cam = { x: 0, z: 0, dist: 80, el: 0.9, az: 0.7 }
 const goal = { x: 0, z: 0, dist: 60, el: 0.88, az: 0.7 }
 let overviewDist = 60
+// The overview distance that fits the field into the part of the screen the info panel leaves free.
+let overviewDistPanel = 60
 let sim = 0
 let tourClock = 0
 let stopIdx = -1
@@ -433,6 +453,8 @@ function frameField() {
   if (!built || !camera) return
   const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
   overviewDist = (Math.max(built.width / camera.aspect, built.height) / (2 * tanHalf)) * 1.05 + 8
+  const freeAspect = camera.aspect * (1 - panelFrac())
+  overviewDistPanel = (Math.max(built.width / freeAspect, built.height) / (2 * tanHalf)) * 1.05 + 8
   common.uFogRange.value.set(overviewDist * 0.9, overviewDist * 2.4)
   floorMat.uniforms.uFar.value = overviewDist * 1.6
   if (stopIdx < 0) {
@@ -455,20 +477,33 @@ function stopTour() {
   touring.value = false
   trackName.value = null
   stopIdx = -1
-  setAlertPanel(null)
+  infoStop.value = null
+}
+
+// The info panel's share of the view's width (as its CSS sizes it: min(32cqw, 58cqh)), and the view offset that
+// centres the camera's target in the rest. No panel on phones.
+let viewW = 600
+let viewH = 400
+function panelFrac(): number {
+  if (props.lite) return 0
+  return Math.min(0.32 * viewW, 0.58 * viewH) / viewW + 24 / viewW
+}
+let shift = 0
+function placeShift(dt: number) {
+  const target = infoStop.value ? (panelFrac() * viewW) / 2 : 0
+  if (shift === target) return
+  shift = Math.abs(shift - target) < 0.5 ? target : smooth(shift, target, 1.6, dt)
+  applyShift()
+}
+function applyShift() {
+  if (shift === 0) camera.clearViewOffset()
+  else camera.setViewOffset(viewW, viewH, shift, 0, viewW, viewH)
 }
 
 let panelKey = 0
-function setAlertPanel(ns: string | null) {
-  const count = ns ? alertsByNs.value[ns] || 0 : 0
-  if (!ns || !count) {
-    alertPanel.value = null
-    return
-  }
-  const items = alertItems[ns] ?? []
-  // A new namespace slides the panel in again; the minute's alert refresh only updates it.
-  const key = alertPanel.value?.ns === ns ? alertPanel.value.key : ++panelKey
-  alertPanel.value = { ns, count, items: items.slice(0, NS_ALERTS_MAX), more: Math.max(0, items.length - NS_ALERTS_MAX), key }
+function setInfoStop(ns: string | null) {
+  infoNow.value = Date.now()
+  infoStop.value = { ns, key: ++panelKey }
 }
 function toggleTour() {
   if (touring.value) return stopTour()
@@ -506,9 +541,9 @@ function advance(dt: number) {
       stopIdx = k
       const c = tourStop(k)
       trackName.value = c ? c.ns.name : null
-      setAlertPanel(c ? c.ns.name : null)
+      setInfoStop(c ? c.ns.name : null)
       if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
-      else Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88 })
+      else Object.assign(goal, { x: 0, z: 0, dist: props.lite ? overviewDist : overviewDistPanel, el: 0.88 })
     }
     goal.az += dt * 0.045
   }
@@ -729,18 +764,25 @@ async function loadAlerts() {
   incidentList = Array.isArray(inc?.incidents) ? inc.incidents : null
   countAlerts()
 }
+async function loadDeploys() {
+  if (props.lite) return
+  try {
+    const r = await fetch('/api/deploys', { cache: 'no-store' })
+    const d = r.ok ? await r.json() : null
+    if (renderer && Array.isArray(d?.deploys)) deploys.value = d.deploys
+  } catch {}
+}
 function countAlerts() {
   const since = Date.now() / 1000 - ALERT_WINDOW_S
-  alertItems = incidentList ? alertLists(incidentList, props.namespaces ?? [], since) : {}
+  alertItems.value = incidentList ? alertLists(incidentList, props.namespaces ?? [], since) : {}
   // With incidents a repeat or a recovery doesn't count twice; without them it's the raw mentions.
   const next = incidentList
-    ? Object.fromEntries(Object.entries(alertItems).map(([k, v]) => [k, v.length]))
+    ? Object.fromEntries(Object.entries(alertItems.value).map(([k, v]) => [k, v.length]))
     : alertCounts(alertList, props.namespaces ?? [], since)
   if (JSON.stringify(next) !== JSON.stringify(alertsByNs.value)) {
     alertsByNs.value = next
     build()
   }
-  if (trackName.value) setAlertPanel(trackName.value)
 }
 const alertTotal = computed(() => Object.values(alertsByNs.value).reduce((s, n) => s + n, 0))
 
@@ -754,6 +796,7 @@ let fpsAt = 0
 let ro: ResizeObserver | null = null
 let io: IntersectionObserver | null = null
 let alertTimer: ReturnType<typeof setInterval> | undefined
+let clockTimer: ReturnType<typeof setInterval> | undefined
 // window.__map3d: what a soak test reads (renderer.info's live geometries, textures and shader programs too).
 const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0 }
 
@@ -763,6 +806,10 @@ function resize() {
   const h = root.value.clientHeight || 400
   renderer.setSize(w, h, false)
   camera.aspect = w / h
+  viewW = w
+  viewH = h
+  if (shift) shift = Math.min(shift, (panelFrac() * w) / 2)
+  applyShift()
   camera.updateProjectionMatrix()
   frameField()
   if (built) for (const a of built.anchors) a.w = 0
@@ -773,6 +820,7 @@ function frame(now: number) {
   const dt = Math.min(0.1, (now - last) / 1000 || 0)
   last = now
   advance(dt)
+  placeShift(dt)
   if (built) for (const m of built.markers) {
     m.rotation.y = sim * 1.4
     m.position.y = m.userData.y + Math.sin(sim * 2) * 0.25
@@ -887,7 +935,13 @@ onMounted(() => {
   document.addEventListener('visibilitychange', onVis)
   ;(window as any).__map3d = stats
   loadAlerts()
-  alertTimer = setInterval(loadAlerts, 60_000)
+  loadDeploys()
+  alertTimer = setInterval(() => {
+    loadAlerts()
+    loadDeploys()
+  }, 60_000)
+  // "4h 12m ago" in the info panel moves on while a stop is up.
+  clockTimer = setInterval(() => (infoNow.value = Date.now()), 10_000)
   place()
   renderer.render(scene, camera)
   start()
@@ -896,6 +950,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   stop()
   clearInterval(alertTimer)
+  clearInterval(clockTimer)
   document.removeEventListener('visibilitychange', onVis)
   ro?.disconnect()
   io?.disconnect()
@@ -977,17 +1032,79 @@ defineExpose({ resetView, toggleTour })
         {{ fullscreen ? 'Exit full screen' : 'Full screen' }}
       </button>
     </div>
-    <Transition name="m3-al">
-      <div v-if="alertPanel && !lite" :key="alertPanel.key" class="m3-hud m3-al" :class="{ low: !kiosk }">
-        <div class="k">◆ ALERTS NAMING {{ alertPanel.ns.toUpperCase() }} · 24 H</div>
-        <div v-if="!alertPanel.items.length" class="st">{{ alertPanel.count }} alert{{ alertPanel.count === 1 ? '' : 's' }}</div>
-        <div v-for="(a, i) in alertPanel.items" :key="i" class="it">
-          <div class="ti">{{ a.title }}</div>
-          <div class="st" :class="a.state"><b>{{ alertWhen(a).word }}</b>{{ alertWhen(a).when }}<span v-if="a.review" class="rv"> · {{ reviewWord(a.review) }}</span></div>
-          <div v-if="a.note" class="nt">“{{ a.note }}”</div>
-        </div>
-        <div v-if="alertPanel.more" class="more">+ {{ alertPanel.more }} more on the Alerts page</div>
-      </div>
+    <!-- The auto tour's info panel: what this stop is and how it is doing, readable from across the room. -->
+    <Transition name="m3-info" mode="out-in">
+      <aside v-if="info && infoStop" :key="infoStop.key" class="m3-info" :class="{ low: !kiosk && !fullscreen, bare: kiosk || fullscreen }" aria-live="polite">
+        <template v-if="info.kind === 'ns'">
+          <div class="cap">NAMESPACE · AUTO TOUR</div>
+          <div class="title">{{ info.title }}</div>
+          <div v-if="info.title.toLowerCase() !== info.name" class="ns">{{ info.name }}</div>
+          <p class="desc">{{ info.description }}</p>
+          <div class="state" :class="info.tone"><i />{{ info.healthLine }}</div>
+          <dl class="grid">
+            <div><dt>Memory</dt><dd>{{ bytes(info.memoryBytes) }}</dd><small v-if="info.memoryLimitBytes">of {{ bytes(info.memoryLimitBytes) }} limit</small></div>
+            <div><dt>CPU</dt><dd>{{ cores(info.cpuCores) }}</dd><small>cores</small></div>
+            <div>
+              <dt>Restarts</dt><dd :class="{ bad: info.restartingNow }">{{ info.restarts }}</dd>
+              <small v-if="info.restartingNow" class="bad">{{ info.restartingNow }} restarting now</small>
+              <small v-else-if="info.bootOnly">all at the node boot</small>
+            </div>
+            <div><dt>Up</dt><dd>{{ duration(info.newestAgeS) }}</dd><small v-if="duration(info.oldestAgeS) !== duration(info.newestAgeS)">oldest pod {{ duration(info.oldestAgeS) }}</small><small v-else>since pods started</small></div>
+            <div class="wide">
+              <dt>Last deploy</dt><dd>{{ info.deploy ? agoIso(info.deploy.at) : '—' }}</dd>
+              <small v-if="info.deploy?.what">{{ info.deploy.what }}<template v-if="info.deploy.app && info.apps.length > 1"> ({{ info.deploy.app }})</template></small>
+            </div>
+            <div class="wide">
+              <dt>Argo CD</dt>
+              <dd v-if="info.argo" :class="info.argo.tone">{{ info.argo.sync }} · {{ info.argo.health }}</dd>
+              <dd v-else>—</dd>
+              <small>{{ info.argo ? (info.argo.apps > 1 ? `${info.argo.apps} apps, deployed from Git` : 'deployed from Git') : 'not deployed by Argo CD' }}</small>
+            </div>
+          </dl>
+          <div class="al" :class="{ none: !info.alertCount }">
+            <div class="k">◆ ALERTS · LAST 24 H<template v-if="info.alertCount"> · {{ info.alertCount }}</template></div>
+            <div v-if="!info.alertCount" class="st">None</div>
+            <div v-for="(a, i) in info.alerts" :key="i" class="it">
+              <div class="ti">{{ a.title }}</div>
+              <div class="st" :class="a.state"><b>{{ alertWhen(a).word }}</b>{{ alertWhen(a).when }}<span v-if="a.review" class="rv"> · {{ reviewWord(a.review) }}</span></div>
+              <div v-if="a.note" class="nt">“{{ a.note }}”</div>
+            </div>
+            <div v-if="info.moreAlerts" class="more">+ {{ info.moreAlerts }} more on the Alerts page</div>
+          </div>
+        </template>
+        <template v-else>
+          <div class="cap">THE WHOLE SERVER · AUTO TOUR</div>
+          <div class="title">{{ info.title }}</div>
+          <div class="ns">{{ info.namespaces }} namespaces · {{ info.pods }} pods</div>
+          <p class="desc">{{ info.description }}</p>
+          <div class="state" :class="info.tone"><i />{{ info.healthLine }}</div>
+          <dl class="grid">
+            <div><dt>Memory</dt><dd>{{ bytes(info.memoryBytes) }}</dd><small>in use</small></div>
+            <div><dt>CPU</dt><dd>{{ cores(info.cpuCores) }}</dd><small>cores busy</small></div>
+            <div>
+              <dt>Restarts</dt><dd :class="{ bad: info.restartingNow }">{{ info.restarts }}</dd>
+              <small v-if="info.restartingNow" class="bad">{{ info.restartingNow }} restarting now</small>
+              <small v-else-if="info.bootOnly">all at the node boot</small>
+              <small v-else>none restarting now</small>
+            </div>
+            <div><dt>Server up</dt><dd>{{ info.bootAt ? duration(Math.max(0, (infoNow - Date.parse(info.bootAt)) / 1000)) : '—' }}</dd><small>since the last boot</small></div>
+            <div class="wide">
+              <dt>Last deploy</dt><dd>{{ info.deploy ? agoIso(info.deploy.at) : '—' }}</dd>
+              <small v-if="info.deploy">{{ info.deploy.app }}<template v-if="info.deploy.what">: {{ info.deploy.what }}</template></small>
+            </div>
+            <div class="wide">
+              <dt>Argo CD</dt><dd :class="info.argo.tone">{{ info.argo.synced }} of {{ info.argo.apps }} apps synced</dd>
+              <small>{{ info.argo.healthy }} healthy</small>
+            </div>
+          </dl>
+          <div class="al" :class="{ none: !info.alertCount }">
+            <div class="k">◆ ALERTS · LAST 24 H<template v-if="info.alertCount"> · {{ info.alertCount }}</template></div>
+            <div v-if="!info.alertCount" class="st">None</div>
+            <div v-for="a in info.alertNamespaces" :key="a.name" class="it row"><span class="ti">{{ a.name }}</span><b>{{ a.count }}</b></div>
+            <div v-if="info.moreAlertNamespaces" class="more">+ {{ info.moreAlertNamespaces }} more namespaces</div>
+          </div>
+        </template>
+      </aside>
     </Transition>
     <div v-if="!lite" class="m3-hud m3-key">
       <span><i>▮</i>height = memory (log scale)</span>
@@ -1007,6 +1124,8 @@ defineExpose({ resetView, toggleTour })
   border-radius: 10px;
   height: clamp(420px, 64vh, 780px);
   user-select: none;
+  /* The info panel sizes its type from the view's height (cqh). */
+  container-type: size;
 }
 .m3-root :deep(canvas) {
   position: absolute;
@@ -1111,89 +1230,221 @@ defineExpose({ resetView, toggleTour })
   margin-right: 4px;
   color: #6fe7ff;
 }
-.m3-al {
+/* The info panel. Sized in container units (1cqh = 1% of the view's height), so the kiosk at 1920x1080 gets
+   type readable across a room and the same panel fits the smaller view on the page. Its width is what
+   panelFrac() in the script reserves when it shifts the camera. */
+.m3-info {
+  position: absolute;
+  z-index: 2;
   right: 12px;
   top: 12px;
-  width: min(420px, 38%);
-  font-size: 12.5px;
-  line-height: 1.4;
-  background: rgb(2 12 16 / 78%);
-  border: 1px solid rgb(255 194 74 / 45%);
-  border-radius: 6px;
-  padding: 9px 12px;
-  box-shadow: 0 0 18px rgb(255 170 40 / 12%) inset;
+  width: min(32cqw, 58cqh);
+  max-height: calc(100% - 24px);
+  overflow: hidden;
+  box-sizing: border-box;
+  pointer-events: none;
+  padding: max(10px, 1.8cqh) max(12px, 2cqh);
+  font-size: max(12px, 1.9cqh);
+  line-height: 1.35;
   color: #a9eefc;
-  text-shadow: none;
+  background: rgb(2 12 16 / 92%);
+  border: 1px solid rgb(90 220 255 / 32%);
+  border-radius: 8px;
+  box-shadow: 0 0 24px rgb(60 200 255 / 8%) inset;
 }
-/* Below the tour / full screen buttons when they are there. */
-.m3-al.low {
+/* Below the tour / full screen buttons when they are there; clear of the status line on the bare map. */
+.m3-info.low {
   top: 46px;
+  max-height: calc(100% - 58px);
 }
-.m3-al .k {
+.m3-info.bare {
+  max-height: calc(100% - 64px);
+}
+.m3-info .cap {
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: max(10px, 1.35cqh);
+  letter-spacing: 0.16em;
+  color: #49b3cf;
+}
+.m3-info .title {
+  margin-top: 0.3em;
+  font-size: max(19px, 3.9cqh);
+  font-weight: 750;
+  line-height: 1.1;
+  color: #fff;
+}
+.m3-info .ns {
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: max(11px, 1.6cqh);
+  color: #8ff0ff;
+  margin-top: 0.2em;
+}
+.m3-info .desc {
+  margin: 0.7em 0 0;
+  font-size: max(13px, 2.15cqh);
+  color: #dff7ff;
+}
+.m3-info .state {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  margin-top: 0.8em;
+  font-size: max(13px, 2.2cqh);
+  font-weight: 650;
+  color: #5fe08a;
+}
+.m3-info .state i {
+  width: 0.62em;
+  height: 0.62em;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 8px currentColor;
+  flex: none;
+}
+.m3-info .state.warn,
+.m3-info .warn {
   color: #ffc24a;
-  font-size: 11.5px;
+}
+.m3-info .state.bad,
+.m3-info .bad {
+  color: #ff6b5a;
+}
+.m3-info dd.ok {
+  color: #5fe08a;
+}
+.m3-info .grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.75em 1em;
+  margin: 0.9em 0 0;
+  padding-top: 0.8em;
+  border-top: 1px solid rgb(90 220 255 / 18%);
+}
+.m3-info .grid > div {
+  min-width: 0;
+}
+.m3-info .grid .wide {
+  grid-column: 1 / -1;
+}
+.m3-info dt {
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: max(10px, 1.3cqh);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: #49b3cf;
+}
+.m3-info dd {
+  margin: 0.1em 0 0;
+  font-size: max(15px, 2.6cqh);
+  font-weight: 700;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m3-info small {
+  display: block;
+  font-size: max(11px, 1.55cqh);
+  color: #8fd8ff;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.m3-info .al {
+  margin-top: 0.9em;
+  padding-top: 0.8em;
+  border-top: 1px solid rgb(255 194 74 / 30%);
+}
+.m3-info .al.none {
+  border-top-color: rgb(90 220 255 / 18%);
+}
+.m3-info .al .k {
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  color: #ffc24a;
+  font-size: max(10px, 1.35cqh);
   letter-spacing: 0.14em;
-  margin-bottom: 4px;
+  margin-bottom: 0.3em;
 }
-.m3-al .it {
-  padding: 6px 0;
-  border-top: 1px solid rgb(255 194 74 / 18%);
+.m3-info .al.none .k {
+  color: #49b3cf;
 }
-.m3-al .it:first-of-type {
+.m3-info .al.none .st {
+  color: #5fe08a;
+}
+.m3-info .al .it {
+  padding: 0.45em 0;
+  border-top: 1px solid rgb(255 194 74 / 16%);
+}
+.m3-info .al .it:first-of-type {
   border-top: 0;
   padding-top: 0;
 }
-.m3-al .ti {
-  font-size: 14px;
+.m3-info .al .it.row {
+  display: flex;
+  justify-content: space-between;
+  gap: 1em;
+  padding: 0.2em 0;
+  border-top: 0;
+}
+.m3-info .al .it.row b {
+  color: #ffc24a;
+}
+.m3-info .al .ti {
+  font-size: max(13px, 2cqh);
   color: #fff;
-  font-weight: 600;
+  font-weight: 650;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.m3-al .st {
-  margin-top: 2px;
+.m3-info .al .st {
+  margin-top: 0.15em;
+  font-size: max(11px, 1.65cqh);
   font-variant-numeric: tabular-nums;
 }
-.m3-al .st b {
+.m3-info .al .st b {
   font-weight: 700;
   letter-spacing: 0.08em;
-  margin-right: 6px;
+  margin-right: 0.5em;
   color: #ffc24a;
 }
-.m3-al .st.firing b {
+.m3-info .al .st.firing b {
   color: #ff6b5a;
 }
-.m3-al .st.recovered b {
+.m3-info .al .st.recovered b {
   color: #5fe08a;
 }
-.m3-al .rv {
+.m3-info .al .rv {
   color: #8fd8ff;
 }
-.m3-al .nt {
+.m3-info .al .nt {
   color: #e6fbff;
   font-style: italic;
-  margin-top: 2px;
+  font-size: max(11px, 1.65cqh);
+  margin-top: 0.15em;
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.m3-al .more {
+.m3-info .al .more {
   color: #ffc24a;
-  margin-top: 2px;
+  font-size: max(11px, 1.6cqh);
+  margin-top: 0.2em;
 }
-.m3-al-enter-active,
-.m3-al-leave-active {
+/* Fades between tour stops: out, then the next one in. */
+.m3-info-enter-active,
+.m3-info-leave-active {
   transition:
-    opacity 0.6s ease,
-    transform 0.6s ease;
+    opacity 0.45s ease,
+    transform 0.45s ease;
 }
-.m3-al-enter-from,
-.m3-al-leave-to {
+.m3-info-enter-from,
+.m3-info-leave-to {
   opacity: 0;
-  transform: translateY(6px);
+  transform: translateX(10px);
 }
 .m3-ctrl {
   position: absolute;
@@ -1231,6 +1482,14 @@ defineExpose({ resetView, toggleTour })
 @media (prefers-reduced-motion: reduce) {
   .cur {
     animation: none;
+  }
+  .m3-info-enter-active,
+  .m3-info-leave-active {
+    transition: opacity 0.3s ease;
+  }
+  .m3-info-enter-from,
+  .m3-info-leave-to {
+    transform: none;
   }
 }
 </style>

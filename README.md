@@ -127,16 +127,33 @@ panel after a minute):
 
     https://server.ops.markcheli.com/?view=3d&kiosk=1
 
+**Info panel.** Whenever the auto tour is on (the kiosk, Full screen, or the
+page's Auto tour button), a panel on the right says what the camera is
+looking at, in type sized to the view's height so it reads from across a
+room at 1920×1080. At a namespace stop: its name and a one- or two-sentence
+description of what it is for, pods and their health, memory and CPU in use
+(with the memory limit), restarts (and "restarting now", or "all at the node
+boot"), how long the pods have been up, the last deploy and what it changed
+(a new image digest, a config change in Git, or a re-sync, from Argo CD's
+history), the Argo CD sync and health, and the alert incidents that named it
+in the last 24 h with their review status and triage note. At an overview
+stop: the whole server (pods and health, memory, CPU, restarts, time since
+the node booted, the newest deploy, how many Argo CD apps are synced and
+healthy, and the namespaces alerts named). It fades between stops (12 s
+each), and the camera keeps the namespace centred in the part of the screen
+the panel leaves free. It uses what the page already fetches (`/api/map`,
+`/api/deploys`, `/api/alerts/incidents`); phones don't show it. The
+descriptions live in `frontend/utils/namespaceDescriptions.ts` (every
+namespace on the server; a new one gets a generic line until it is added
+there) and also show in the pod details panel.
+
 **Mode cycle.** Alongside the camera tour the kiosk steps through the colour
 modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
-Health, Network, Health, Restarts, Health, Since deploy), one round in 3D and
-then one round on the flat 2D map (bigger tiles there): about 4 minutes per
-view, 8⅓ minutes for the whole cycle. A label at the top says which colours
-are on, with their legend and a bar running down to the next mode. While the
-tour stops at a namespace that alerts named in the last 24 h, a panel at the
-top right lists those alerts (title, firing / recovered / no recovery seen and
-when, the triage status and note), as on the ambient display's Cluster 3D
-slide. A tap, drag, scroll or key holds the cycle for a minute, as it does the
+Health, Network, Health, Restarts, Health, Since deploy), in 3D: about 4
+minutes per round. `&views=3d,2d` adds a round on the flat 2D map (bigger
+tiles there) after each 3D round. A label at the top says which colours
+are on, with their legend and a bar running down to the next mode. A tap,
+drag, scroll or key holds the cycle for a minute, as it does the
 tour, and so does an open details panel. Full screen cycles the same way while
 its auto tour is on (after one dwell on what was picked), and gives the
 picked view and colours back when it ends. URL parameters:
@@ -144,11 +161,11 @@ picked view and colours back when it ends. URL parameters:
 | parameter | default | |
 |---|---|---|
 | `modes=health,cpu` | all six | `health`, `memory`, `cpu`, `network`, `restarts`, `deploy` (or `since`); Health goes in every other slot when it is listed |
-| `views=3d,2d` | `3d,2d` | one round of modes per view, in this order; `views=3d` stays in 3D |
+| `views=3d,2d` | `3d` | one round of modes per view, in this order; `views=3d,2d` adds the 2D map |
 | `dwell=30` | `25` | seconds per mode, 3 to 600 |
 | `cycle=0` | on | no cycle: Health in 3D, as before |
 
-The 3D scene stays alive under the 2D phase (hidden, its render loop
+With `views=3d,2d` the 3D scene stays alive under the 2D phase (hidden, its render loop
 stopped) instead of being torn down and rebuilt, so a WebGL context is made
 once per page load. A 50-cycle soak (100 switches between 3D and 2D, 200 mode
 changes, headless Chrome at 1920×1080) ended with the same live geometries
@@ -157,7 +174,7 @@ listeners (59) as it started, and the JS heap after a forced GC at 6.8 MB
 (6.4 MB after the first cycle).
 
 ![Kiosk cycle: CPU in 3D with an alert panel](docs/screenshots/kiosk/kiosk-cycle-cpu-3d-1920x1080.png)
-![Kiosk cycle: the 2D phase](docs/screenshots/kiosk/kiosk-cycle-health-2d-1920x1080.png)
+![Kiosk cycle: the 2D phase (with views=3d,2d)](docs/screenshots/kiosk/kiosk-cycle-health-2d-1920x1080.png)
 
 A corner line shows the pod count, failing / not ready and how fresh the
 data is (or "offline" with the age of the last good map while the API

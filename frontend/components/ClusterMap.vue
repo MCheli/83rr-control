@@ -17,6 +17,7 @@ import {
 } from '~/utils/honeycomb'
 import { KIOSK_IDLE_MS, KIOSK_RELOAD_MS, VIEW_KEY, initialView, isKiosk, isPhone, viewQuery, type MapView } from '~/utils/mapView'
 import { cycleSchedule, cycles, parseCycle, slotAt, tick, type CycleClock } from '~/utils/kioskCycle'
+import { describeNamespace } from '~/utils/namespaceDescriptions'
 
 const REFRESH_MS = 12_000
 
@@ -65,7 +66,7 @@ function onFullscreenChange() {
 }
 
 // Mode cycle (utils/kioskCycle.ts): on the kiosk page, and in Full screen while the auto tour is on, the bare map
-// also steps through the colour modes and between 3D and 2D. A tap, drag, scroll or key holds it for a minute, as
+// also steps through the colour modes (and between 3D and 2D with &views=3d,2d). A tap, drag, scroll or key holds it for a minute, as
 // it does the camera tour, and so does an open details panel. Full screen gives back the user's view and colours
 // when it ends; nothing the cycle shows is remembered on the device.
 const tourOn = ref(false)
@@ -545,6 +546,12 @@ const tipStyle = computed(() => {
   return { left: `${Math.max(4, left)}px`, top: `${h.y + 14}px` }
 })
 
+// What the selected pod's namespace is for (utils/namespaceDescriptions.ts); nothing for one not listed there.
+const nsDescription = computed(() => {
+  const d = selected.value ? describeNamespace(selected.value.namespace) : null
+  return d?.known ? d : null
+})
+
 function healthWord(p: any): string {
   return { ok: 'Healthy', warn: 'Not ready', bad: 'Failing', done: 'Completed' }[p.health as string] ?? p.health
 }
@@ -653,6 +660,7 @@ function grafana(p: any): string {
           :can-fullscreen="canFullscreen && !kiosk"
           :fullscreen="fullscreen"
           :hidden="view !== '3d'"
+          :map="data"
           @select="select"
           @deselect="close"
           @hover="onHover3d"
@@ -774,6 +782,7 @@ function grafana(p: any): string {
           <strong>{{ healthWord(selected) }}</strong>
           <span class="dim">· {{ selected.status }} · {{ selected.ready }} containers ready</span>
         </div>
+        <p v-if="nsDescription" class="d-desc"><strong>{{ nsDescription.title }}:</strong> {{ nsDescription.text }}</p>
 
         <div class="d-stats">
           <div><div class="k">Memory</div><div class="v">{{ bytes(selected.memory_bytes) }}</div><div class="dim small" v-if="selected.memory_limit_bytes">limit {{ bytes(selected.memory_limit_bytes) }}</div></div>
@@ -1243,6 +1252,16 @@ function grafana(p: any): string {
   gap: 6px;
   align-items: center;
   flex-wrap: wrap;
+}
+.d-desc {
+  margin: -4px 0 12px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--m-dim);
+}
+.d-desc strong {
+  color: var(--m-text);
+  font-weight: 600;
 }
 .d-stats {
   display: grid;
