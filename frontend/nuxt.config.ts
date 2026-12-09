@@ -12,6 +12,9 @@ export default defineNuxtConfig({
   compatibilityDate: '2025-07-15',
   css: ['uplot/dist/uPlot.min.css', '~/assets/main.css'],
   vite: { plugins: [tailwindcss()] },
+  // plugins/update-check.client.ts replaces Nuxt's hourly outdated-build check (the app manifest it
+  // reads, /_nuxt/builds/latest.json, stays on).
+  experimental: { checkOutdatedBuildInterval: false },
   app: {
     pageTransition: { name: 'page', mode: 'out-in' },
     head: {

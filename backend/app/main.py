@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .auth import register as register_auth
@@ -25,8 +25,20 @@ from .routes_incidents import incidents_router
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
 # Files a Home Screen web app must re-check on every launch (it keeps its own cache), so a new
-# release shows up without reinstalling; hashed /_nuxt assets and icons cache normally.
+# release shows up without reinstalling; icons cache normally.
 REVALIDATE = {".html": "text/html", ".webmanifest": "application/manifest+json"}
+# /_nuxt holds content-hashed build files (a new build gets new names), except builds/: Nuxt's app
+# manifest, whose latest.json names the live build (plugins/update-check.client.ts polls it).
+IMMUTABLE = "public, max-age=31536000, immutable"
+
+
+class NuxtAssets(StaticFiles):
+    async def get_response(self, path: str, scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            builds = path.replace("\\", "/").startswith("builds/")
+            response.headers["Cache-Control"] = "no-cache" if builds else IMMUTABLE
+        return response
 
 
 def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None,
@@ -94,7 +106,7 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
 
     static = static_dir or settings.static_dir
     if static.is_dir():
-        app.mount("/_nuxt", StaticFiles(directory=static / "_nuxt", check_dir=False), name="nuxt")
+        app.mount("/_nuxt", NuxtAssets(directory=static / "_nuxt", check_dir=False), name="nuxt")
 
         @app.get("/{rest:path}", include_in_schema=False)
         def spa(rest: str) -> FileResponse:

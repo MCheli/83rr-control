@@ -40,7 +40,8 @@ async function save() {
 </script>
 
 <template>
-  <div class="flex flex-col gap-3">
+  <!-- data-unsaved: the new-build check (utils/updateCheck.ts) won't reload over a half-written review. -->
+  <div class="flex flex-col gap-3" :data-unsaved="changed || busy ? '' : undefined">
     <div v-if="incident.triage" class="rounded-lg border border-line bg-surface px-3 py-2 text-[12.5px]">
       <div class="flex flex-wrap items-center gap-2">
         <Badge :tone="statusTone(incident.status)" :label="STATUS_LABEL[incident.status]" dot />
