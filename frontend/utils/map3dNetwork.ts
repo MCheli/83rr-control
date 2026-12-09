@@ -26,6 +26,9 @@ export interface Arc {
   dashed: boolean
   /** For the info panel and tests. */
   label: string
+  /** The namespaces (or LAN pad) it joins, for the street routing (utils/map3dStreets.ts); none inside a namespace. */
+  from?: string
+  to?: { ns: string } | { lan: [number, number] }
 }
 
 export interface LanMark {
@@ -188,7 +191,10 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
       const p2 = target ? centre(target) : lanPos.get(key.slice(4))
       if (!p2 || target === edge) continue
       // 0.05 req/min (one an hour or so) .. 300 req/min.
-      arcs.push(arc('route', centre(edge), p2, ROUTE_LIFT, logLevel(t.rpm, 0.05, 300), false, `${t.hosts[0]} → ${key.slice(key.indexOf(':') + 1)}`))
+      const a = arc('route', centre(edge), p2, ROUTE_LIFT, logLevel(t.rpm, 0.05, 300), false, `${t.hosts[0]} → ${key.slice(key.indexOf(':') + 1)}`)
+      a.from = edge.ns.name
+      a.to = target ? { ns: target.ns.name } : { lan: [p2[0], p2[2]] }
+      arcs.push(a)
     }
   }
 
@@ -209,7 +215,12 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
     else if (l.to?.whole && byNs.get(l.to.namespace)) p2 = centre(byNs.get(l.to.namespace)!)
     else p2 = centroid(l.to?.uids ?? [], inside)
     if (!p2) continue
-    arcs.push(arc('allowed', p0, p2, inside ? LOCAL_LIFT : ALLOWED_LIFT, level, true, `${l.from.namespace} → ${l.to.lan ?? l.to.namespace}`))
+    const a = arc('allowed', p0, p2, inside ? LOCAL_LIFT : ALLOWED_LIFT, level, true, `${l.from.namespace} → ${l.to.lan ?? l.to.namespace}`)
+    if (!inside) {
+      a.from = l.from.namespace
+      a.to = l.kind === 'lan' ? { lan: [p2[0], p2[2]] } : { ns: l.to.namespace }
+    }
+    arcs.push(a)
   }
   return { arcs, lan, uplink, ring: { off: RING_OFF, y: RING_Y } }
 }

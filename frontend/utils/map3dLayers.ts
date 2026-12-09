@@ -26,7 +26,8 @@ import {
 } from './map3dHost.ts'
 import { bytes, rate } from './format.ts'
 import { RIPPLE_REACH } from './ripple.ts'
-import { CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene } from './map3dNetwork.ts'
+import { CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
+import { PATH_POINTS, laneOf, pathLengths, streetGrid, streetPath, type LinkStyle } from './map3dStreets.ts'
 
 const SLAB_VS = `
 varying vec3 vW; varying vec3 vN;
@@ -180,6 +181,45 @@ void main() {
 const DOT_FS = `
 varying vec3 vCol; varying float vA;
 void main() { vec2 c = gl_PointCoord - 0.5; float d = dot(c, c); if (d > 0.25) discard; float a = 1.0 - d * 4.0; gl_FragColor = vec4(vCol * a * a * vA, 1.0); }`
+// Streets (utils/map3dStreets.ts): light-cycle trails along each link's street path. The paths are rows of a
+// small float texture (PATH_POINTS corners: x, y, z and the length so far); every trail is one instance, a flat
+// ribbon of TRAIL_SEG pieces that follows its head round the corners and fades towards the tail.
+//   aRun: path row, phase 0..1, speed (units/s), tail length   aLook: colour, half width
+const TRAIL_VS = `
+uniform highp sampler2D uPaths; uniform float uTime; uniform float uPx; uniform vec3 uCam; uniform vec2 uFogRange;
+attribute vec4 aRun; attribute vec4 aLook; attribute vec2 aSeg;
+varying vec3 vCol; varying float vA;
+vec3 along(int row, float s) {
+  vec4 prev = texelFetch(uPaths, ivec2(0, row), 0);
+  for (int i = 1; i < ${PATH_POINTS}; i++) {
+    vec4 p = texelFetch(uPaths, ivec2(i, row), 0);
+    if (s <= p.w) return mix(prev.xyz, p.xyz, clamp((s - prev.w) / max(1e-4, p.w - prev.w), 0.0, 1.0));
+    prev = p;
+  }
+  return prev.xyz;
+}
+void main() {
+  int row = int(aRun.x + 0.5);
+  float total = texelFetch(uPaths, ivec2(${PATH_POINTS - 1}, row), 0).w;
+  float cyc = total + aRun.w;
+  float s = mod(uTime * aRun.z + aRun.y * cyc, cyc) - aSeg.x * aRun.w;
+  float sc = clamp(s, 0.0, total);
+  vec3 p = along(row, sc);
+  vec3 q = along(row, min(total, sc + 0.06)) - along(row, max(0.0, sc - 0.06));
+  vec2 d = dot(q.xz, q.xz) > 1e-6 ? normalize(q.xz) : vec2(1.0, 0.0);
+  p.xz += vec2(-d.y, d.x) * aSeg.y * aLook.w;
+  vec4 mv = viewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+#ifdef HEAD
+  gl_PointSize = aLook.w * 5.0 * uPx / max(1.0, -mv.z);
+#endif
+  float fade = pow(1.0 - aSeg.x, 1.7);
+  vA = step(0.0, s) * step(s, total) * fade * (1.0 - smoothstep(uFogRange.x, uFogRange.y, length(uCam - p)));
+  vCol = mix(aLook.rgb, vec3(1.0), 0.35 * (1.0 - aSeg.x) * (1.0 - aSeg.x));
+}`
+const TRAIL_FS = `
+varying vec3 vCol; varying float vA;
+void main() { gl_FragColor = vec4(vCol * vA, 1.0); }`
 const PAD_VS = `
 attribute vec2 aPos; uniform float uY; uniform vec3 uCam; uniform vec2 uFogRange;
 varying vec3 vCol; varying float vFog;
@@ -202,6 +242,8 @@ const MAX_CORES = 128
 const MAX_BAYS = 12
 const MAX_LAN = 16
 const TICKS_PER = 16
+const TRAIL_SEG = 6
+const TRAIL_SEG_LITE = 4
 /** The uplink cloud's puffs: offset (x, y, z) from its centre and radius. */
 const CLOUD_PUFFS = [
   [0, 0.3, 0, 1.9],
@@ -227,6 +269,8 @@ export interface LayerOptions {
   onData?: (d: LayerData) => void
   /** The floor's ripple uniform (origin x, z and radius), so the ripple shows on the slab too. */
   ripple?: { value: any }
+  /** How links between namespaces are drawn: Tron streets (utils/map3dStreets.ts) or the straight arcs. */
+  links?: LinkStyle
 }
 
 const ease = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
@@ -278,6 +322,11 @@ export class SceneLayers {
   private arcAttr: Record<string, any> = {}
   private flow: any
   private flowAttr: Record<string, any> = {}
+  private streets = false
+  private pathTex: any = null
+  private trails: any = null
+  private heads: any = null
+  private trailAttr: { run: any; look: any } | null = null
   private ring: any
   private ringAttr: any
   private lanPads: any
@@ -406,6 +455,42 @@ export class SceneLayers {
     }
     flowGeo.setDrawRange(0, 0)
     this.flow = add(this.net, new T.Points(flowGeo, m(new T.ShaderMaterial({ vertexShader: FLOW_VS, fragmentShader: FLOW_FS, uniforms: { ...fogU, uTime: common.uTime, uPx: this.px }, ...additive }))))
+
+    // Streets: the path texture, one ribbon instance per trail and a bright dot at each head (same instances).
+    this.streets = opts.links === 'streets'
+    if (this.streets) {
+      this.pathTex = new T.DataTexture(new Float32Array(PATH_POINTS * MAX_ARCS * 4), PATH_POINTS, MAX_ARCS, T.RGBAFormat, T.FloatType)
+      this.pathTex.magFilter = this.pathTex.minFilter = T.NearestFilter
+      this.pathTex.needsUpdate = true
+      const seg = opts.lite ? TRAIL_SEG_LITE : TRAIL_SEG
+      const ribbon = g(new T.InstancedBufferGeometry())
+      const sv = new Float32Array((seg + 1) * 2 * 2)
+      const idx: number[] = []
+      for (let j = 0; j <= seg; j++) {
+        sv.set([j / seg, -1, j / seg, 1], j * 4)
+        if (j < seg) idx.push(2 * j, 2 * j + 1, 2 * j + 2, 2 * j + 1, 2 * j + 3, 2 * j + 2)
+      }
+      // three.js wants a position attribute to size the draw; aSeg does the work.
+      ribbon.setAttribute('position', new T.BufferAttribute(new Float32Array((seg + 1) * 2 * 3), 3))
+      ribbon.setAttribute('aSeg', new T.BufferAttribute(sv, 2))
+      ribbon.setIndex(idx)
+      this.trailAttr = {
+        run: new T.InstancedBufferAttribute(new Float32Array(cap * 4), 4),
+        look: new T.InstancedBufferAttribute(new Float32Array(cap * 4), 4),
+      }
+      ribbon.setAttribute('aRun', this.trailAttr.run)
+      ribbon.setAttribute('aLook', this.trailAttr.look)
+      ribbon.instanceCount = 0
+      const tu = { ...fogU, uTime: common.uTime, uPx: this.px, uPaths: { value: this.pathTex } }
+      this.trails = add(this.net, new T.Mesh(ribbon, m(new T.ShaderMaterial({ vertexShader: TRAIL_VS, fragmentShader: TRAIL_FS, uniforms: tu, side: T.DoubleSide, ...additive }))))
+      const head = g(new T.InstancedBufferGeometry())
+      head.setAttribute('position', new T.BufferAttribute(new Float32Array(3), 3))
+      head.setAttribute('aSeg', new T.BufferAttribute(new Float32Array(2), 2))
+      head.setAttribute('aRun', this.trailAttr.run)
+      head.setAttribute('aLook', this.trailAttr.look)
+      head.instanceCount = 0
+      this.heads = add(this.net, new T.Points(head, m(new T.ShaderMaterial({ vertexShader: TRAIL_VS, fragmentShader: DOT_FS, uniforms: tu, defines: { HEAD: '' }, ...additive }))))
+    }
 
     const ringGeo = g(new T.BufferGeometry())
     this.ringAttr = new T.BufferAttribute(new Float32Array(8 * 3), 3)
@@ -604,9 +689,27 @@ export class SceneLayers {
     const p = [0, 0, 0]
     const q = [0, 0, 0]
     const measured = this.data.net.routes_measured !== false
-    for (const a of arcs) {
+    // Streets: links between namespaces follow their street path (its row in the path texture); the uplink and
+    // the links inside a namespace stay arcs.
+    const paths = this.streets ? this.streetPaths(arcs, w.clusters, s) : []
+    arcs.forEach((a, ai) => {
       const col = COL[a.kind]
       const alpha = a.kind === 'allowed' ? 0.16 + 0.12 * a.level : a.kind === 'route' ? (measured ? 0.1 + 0.4 * a.level : 0.22) : 0.3
+      const path = paths[ai]?.pts
+      if (path) {
+        const at = pathLengths(path)
+        for (let i = 1; i < path.length; i++) {
+          for (const k of [i - 1, i]) {
+            P.set(path[k], v * 3)
+            A.aS.array[v] = at[k]
+            ;(A.aCol.array as Float32Array).set(col, v * 3)
+            A.aA.array[v] = alpha * 0.8
+            A.aDash.array[v] = a.dashed ? 1 : 0
+            v++
+          }
+        }
+        return
+      }
       let sLen = 0
       bez(a, 0, p)
       for (let i = 0; i < ARC_SEG; i++) {
@@ -625,7 +728,7 @@ export class SceneLayers {
         p[1] = q[1]
         p[2] = q[2]
       }
-    }
+    })
     for (const k in A) A[k].needsUpdate = true
     this.arcs.geometry.setDrawRange(0, v)
     // Particles: each arc's share of the budget, spread evenly along it; speed in world units per second.
@@ -633,7 +736,22 @@ export class SceneLayers {
     const F = this.flowAttr
     const cap = (F.position.array as Float32Array).length / 3
     let n = 0
+    let nt = 0
     arcs.forEach((a, i) => {
+      if (paths[i]) {
+        // A light-cycle trail per packet: routes faster and wider than allowed links, phases spread evenly.
+        const T = this.trailAttr!
+        const row = paths[i]!.row
+        const speed = a.kind === 'allowed' ? 1.8 : 3 + 6 * a.level
+        const tail = a.kind === 'allowed' ? 1.6 : 2.6
+        const half = a.kind === 'allowed' ? 0.045 : 0.07
+        const c = COL[a.kind]
+        for (let j = 0; j < counts[i] && nt < cap; j++, nt++) {
+          T.run.array.set([row, (j / counts[i] + i * 0.137) % 1, speed, tail], nt * 4)
+          T.look.array.set([c[0], c[1], c[2], half], nt * 4)
+        }
+        return
+      }
       const len = Math.hypot(a.p2[0] - a.p0[0], a.p2[2] - a.p0[2]) + Math.abs(a.p1[1] - a.p0[1]) * 1.5 + 1
       const speed = (a.kind === 'allowed' ? 2.2 : 4 + 8 * a.level) / len
       // The uplink's in/out streams are bits (negative size: FLOW_VS draws them as bars).
@@ -648,6 +766,10 @@ export class SceneLayers {
     })
     for (const k in F) F[k].needsUpdate = true
     this.flow.geometry.setDrawRange(0, n)
+    if (this.trails) {
+      this.trailAttr!.run.needsUpdate = this.trailAttr!.look.needsUpdate = true
+      this.trails.geometry.instanceCount = this.heads.geometry.instanceCount = nt
+    }
     // LAN devices, and the uplink: a faint guide line from the edge namespace up to its cloud.
     const lan = this.ns.lan.slice(0, MAX_LAN)
     const la = this.lanAttr.array as Float32Array
@@ -666,6 +788,27 @@ export class SceneLayers {
       this.cloud.position.set(up.cloud[0], up.cloud[1], up.cloud[2])
     }
     this.updateLabels()
+  }
+
+  /** Each link's street path (null: stays an arc), written into the path texture one row per path. */
+  private streetPaths(arcs: Arc[], clusters: any[], s: Slab): ({ pts: Vec3[]; row: number } | null)[] {
+    const grid = streetGrid(clusters, s)
+    const tex = this.pathTex.image.data as Float32Array
+    const lanes = { route: 0, allowed: 0 }
+    let row = 0
+    const out = arcs.map((a) => {
+      if (!a.from || !a.to || (a.kind !== 'route' && a.kind !== 'allowed')) return null
+      const pts = streetPath(grid, a.from, a.to, laneOf(a.kind, lanes[a.kind]++))
+      if (!pts || pts.length < 2 || pts.length > PATH_POINTS) return null
+      const at = pathLengths(pts)
+      for (let k = 0; k < PATH_POINTS; k++) {
+        const i = Math.min(k, pts.length - 1)
+        tex.set([pts[i][0], pts[i][1], pts[i][2], at[i]], (row * PATH_POINTS + k) * 4)
+      }
+      return { pts, row: row++ }
+    })
+    this.pathTex.needsUpdate = true
+    return out
   }
 
   // ------------------------------------------------------------------ labels
@@ -788,6 +931,7 @@ export class SceneLayers {
     this.scene.remove(this.host, this.net)
     for (const g of this.geos) g.dispose()
     for (const m of this.mats) m.dispose()
+    this.pathTex?.dispose()
     this.labelBox?.remove()
     this.labels = []
   }

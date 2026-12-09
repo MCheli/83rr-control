@@ -216,6 +216,21 @@ every 60 s, fetched only while the view is drawing):
   the legend says "allowed route; flow = the app's own traffic". The policies
   are read live once the ServiceAccount may list them (homelab-k8s #74), else
   from `backend/app/netpol_snapshot.json` (taken 2026-12-09).
+- *Streets* (the default, an experiment). The links between namespaces don't
+  fly as arcs: they run across the slab top Tron-style, along right-angle
+  streets in the gaps between the namespaces (Manhattan routing on the
+  honeycomb's rows: out of the namespace to the street beside it, along it, up
+  or down an alley that crosses no namespace, into the target), and their
+  packets are light-cycle trails. Routes keep to one side of a street, allowed
+  routes (dashed) to the other; links to LAN devices leave the slab, drop down
+  its side and cross the floor to their pad. The streets are a way of
+  drawing, not the real wiring, and the legend says so; the uplink stays the
+  vertical stream of bits and links inside a namespace stay small arcs
+  (`utils/map3dStreets.ts`). `&links=straight` shows the arcs instead,
+  `&links=streets` the streets. To make the arcs the default again, set
+  `LINK_STYLE_DEFAULT` to `'straight'` in `frontend/utils/map3dStreets.ts`
+  (one line); to drop streets entirely, `git revert` the commit that added
+  that file.
 - The legend (top left) has a Host and a Network part, each with an on/off
   toggle on the page (remembered on the device); the kiosk always shows both.
   The overview frames the slab and the drums, and every other overview stop

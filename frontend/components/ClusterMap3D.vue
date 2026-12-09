@@ -30,6 +30,7 @@ import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
+import { LINK_STYLE_DEFAULT, linkStyle, type LinkStyle } from '~/utils/map3dStreets'
 import { SLAB_T } from '~/utils/map3dHost'
 
 const props = defineProps<{
@@ -98,6 +99,8 @@ let layers: SceneLayers | null = null
 const layerData = shallowRef<LayerData>({ host: null, net: null })
 const LAYERS_KEY = 'map3d.layers'
 const layerShow = ref({ host: true, net: true })
+// Links between namespaces as Tron streets or straight arcs (utils/map3dStreets.ts: default, ?links=...).
+const links = ref<LinkStyle>(LINK_STYLE_DEFAULT)
 function toggleLayer(k: 'host' | 'net') {
   layerShow.value = { ...layerShow.value, [k]: !layerShow.value[k] }
   layers?.setVisible(layerShow.value.host, layerShow.value.net)
@@ -1039,11 +1042,13 @@ onMounted(() => {
       if (saved && typeof saved === 'object') layerShow.value = { host: saved.host !== false, net: saved.net !== false }
     } catch {}
   }
+  links.value = linkStyle(window.location.search)
   layers = new SceneLayers(THREE, scene, common, el, {
     lite: !!props.lite,
     active: () => running,
     onData: (d) => (layerData.value = d),
     ripple: floorMat.uniforms.uRipple,
+    links: links.value,
   })
   layers.setVisible(layerShow.value.host, layerShow.value.net)
 
@@ -1178,6 +1183,7 @@ defineExpose({ resetView, toggleTour })
       :show-net="layerShow.net"
       :kiosk="kiosk"
       :measured="layerData.net ? layerData.net.routes_measured : null"
+      :streets="links === 'streets'"
       @toggle="toggleLayer"
     />
     <!-- The auto tour's info panel: what this stop is and how it is doing, readable from across the room. -->
