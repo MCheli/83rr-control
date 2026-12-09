@@ -72,6 +72,17 @@ namespace (the label under each group gives its pod count and memory).
   (green ready, amber not ready/pending, red crashing or failed, grey
   completed), **Restarts**, **Since deploy** (when the running revision was
   rolled out: the owning ReplicaSet's creation time, else the pod start).
+- **Reboot-aware health.** A pod counts as restarting (red) when it is in a
+  back-off now (CrashLoopBackOff, image pull) or restarted in the last hour,
+  except when that restart came within 15 minutes of the node booting
+  (Prometheus `node_boot_time_seconds`) and the pod is ready again. After the
+  Dec 9 2026 kernel-update reboot every pod had one restart and the map went
+  red; now a reboot leaves it green, and pods still not ready or crashing
+  stay amber/red. The raw count stays in `restarts` (the Restarts view);
+  `boot_restart` marks a pod whose last restart was the boot. Without
+  Prometheus every recent restart counts, as before. The same flag feeds
+  `/api/summary` (`pods.restarting`, plus `boot_restarted` and
+  `node_boot_at`) and the MCP connector's `control_summary`.
 - Usage metrics use a one-hue orange heat scale, time since deploy a blue
   one (newest brightest). Every scale is logarithmic so the biggest users
   stand out without blacking out the rest; the legend shows min, middle and
@@ -94,7 +105,8 @@ namespace (the label under each group gives its pod count and memory).
 honeycomb (the default) and a 3D view of the same pods, ported from the
 ambient display's Cluster 3D slide: each pod is a hexagonal column whose
 height is its memory (log scale) and whose colour follows the metric buttons.
-A pulsing ring at a column's foot means restarts (faster = more), a light
+A pulsing ring at a column's foot means the pod is restarting now (in the
+Restarts view: every pod that ever restarted; faster = more), a light
 beam means not ready (amber) or failing (red), and a ◆ hangs over a namespace
 that alerts named in the last 24 h. Drag to turn (right- or shift-drag to
 pan), scroll or pinch to zoom, click or tap a column for the same details
@@ -104,6 +116,28 @@ remembered on the device; `?view=3d` links straight to it. three.js r170 is
 vendored in `frontend/vendor/three` (MIT) and only loads when 3D is picked;
 the render loop stops when the map is off screen or the tab is hidden. With
 no WebGL the toggle is hidden and the map stays 2D.
+
+**Full screen and kiosk.** The 3D view's **Full screen** button (hidden where
+the browser has no Fullscreen API, e.g. an iPhone) puts the 3D map alone on
+the screen, with the details panel floating over it when a column is tapped;
+Esc or the button leaves. For a screen left running, the kiosk URL opens
+straight into it with no sidebar, header or map controls, Health colours and
+the auto tour on (it picks the tour up again a minute after a tap, and closes
+an open details panel after a minute):
+
+    https://server.ops.markcheli.com/?view=3d&kiosk=1
+
+A corner line shows the pod count, failing / not ready and how fresh the
+data is (or "offline" with the age of the last good map while the API
+doesn't answer; the map keeps the last data and recovers on the next
+12 s poll). The page reloads itself once a day, only after `/healthz`
+answers, so it never lands on an error page. Viewing needs no sign-in. On a
+Linux box (Chromium), wait for the page before starting the browser so a
+cold boot doesn't stop on an error page:
+
+    until curl -fsS -o /dev/null https://server.ops.markcheli.com/healthz; do sleep 5; done
+    chromium --kiosk --noerrdialogs --disable-session-crashed-bubble --incognito \
+      "https://server.ops.markcheli.com/?view=3d&kiosk=1"
 
 ![3D view](docs/screenshots/map-3d.png)
 

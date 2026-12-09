@@ -15,7 +15,7 @@ import {
   type Metric,
   type Scale,
 } from '~/utils/honeycomb'
-import { VIEW_KEY, initialView, isPhone, viewQuery, type MapView } from '~/utils/mapView'
+import { KIOSK_IDLE_MS, KIOSK_RELOAD_MS, VIEW_KEY, initialView, isKiosk, isPhone, viewQuery, type MapView } from '~/utils/mapView'
 
 const REFRESH_MS = 12_000
 
@@ -31,6 +31,7 @@ const METRICS: { key: Metric; label: string; what: string }[] = [
 const data = ref<any>(null)
 const fetchError = ref<string | null>(null)
 const lastUpdated = ref<number | null>(null)
+const lastGood = ref<number | null>(null)
 const now = ref(Date.now())
 const metric = ref<Metric>('memory')
 const selectedUid = ref<string | null>(null)
@@ -46,6 +47,21 @@ const phone = ref(false)
 // 3D is offered on phones too; it draws fewer pixels there (see ClusterMap3D's `lite`).
 const PHONE_3D = true
 const canPick3d = computed(() => webgl.value && (PHONE_3D || !phone.value))
+// Bare map: the 3D view alone on the screen, either as the kiosk page (/?view=3d&kiosk=1, the layout
+// drops its chrome too) or after the 3D view's Full screen button (the Fullscreen API on .map-tab).
+const kiosk = computed(() => isKiosk(route.query.kiosk))
+const mapTab = ref<HTMLElement | null>(null)
+const canFullscreen = ref(false)
+const fullscreen = ref(false)
+const bare = computed(() => kiosk.value || fullscreen.value)
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {})
+  else mapTab.value?.requestFullscreen?.().catch(() => {})
+}
+// Esc (the browser's own) or the button: either way this follows.
+function onFullscreenChange() {
+  fullscreen.value = !!mapTab.value && document.fullscreenElement === mapTab.value
+}
 
 async function refresh() {
   try {
@@ -53,6 +69,7 @@ async function refresh() {
     if (!r.ok) throw new Error(`/api/map: HTTP ${r.status}`)
     data.value = await r.json()
     fetchError.value = null
+    lastGood.value = Date.now()
   } catch (e: any) {
     fetchError.value = `Could not load the map (${e?.message ?? e})`
   }
@@ -67,13 +84,32 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') close()
 }
 
+// Kiosk: reload once a day to pick up a new version (and start from a clean page), but only when
+// the server answers, so a reload never lands on the browser's error page while it is down.
+async function kioskReload() {
+  try {
+    const r = await fetch('/healthz', { cache: 'no-store' })
+    if (r.ok) return window.location.reload()
+  } catch {}
+  reloadTimer = setTimeout(kioskReload, 5 * 60_000)
+}
+// Kiosk: a details panel someone opened by tapping closes again after a minute.
+let closeTimer: ReturnType<typeof setTimeout> | undefined
+watch(selectedUid, (uid) => {
+  clearTimeout(closeTimer)
+  if (uid && kiosk.value) closeTimer = setTimeout(close, KIOSK_IDLE_MS)
+})
+
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
+let reloadTimer: ReturnType<typeof setTimeout> | undefined
 onMounted(() => {
-  try {
-    const saved = localStorage.getItem('map-metric') as Metric | null
-    if (saved && METRICS.some((m) => m.key === saved)) metric.value = saved
-  } catch {}
+  if (kiosk.value) metric.value = 'health'
+  else
+    try {
+      const saved = localStorage.getItem('map-metric') as Metric | null
+      if (saved && METRICS.some((m) => m.key === saved)) metric.value = saved
+    } catch {}
   const params = new URLSearchParams(window.location.search)
   const m = params.get('metric') as Metric | null
   if (m && METRICS.some((x) => x.key === m)) metric.value = m
@@ -84,17 +120,23 @@ onMounted(() => {
   try {
     saved = localStorage.getItem(VIEW_KEY)
   } catch {}
-  view.value = initialView({ query: params.get('view'), saved, webgl: webgl.value, allowed: canPick3d.value })
+  view.value = initialView({ query: kiosk.value ? '3d' : params.get('view'), saved, webgl: webgl.value, allowed: canPick3d.value })
+  canFullscreen.value = !!document.fullscreenEnabled && typeof mapTab.value?.requestFullscreen === 'function'
+  document.addEventListener('fullscreenchange', onFullscreenChange)
   onResize()
   window.addEventListener('resize', onResize)
   window.addEventListener('keydown', onKey)
   refresh()
   refreshTimer = setInterval(refresh, REFRESH_MS)
   clockTimer = setInterval(() => (now.value = Date.now()), 5_000)
+  if (kiosk.value) reloadTimer = setTimeout(kioskReload, KIOSK_RELOAD_MS)
 })
 onBeforeUnmount(() => {
   clearInterval(refreshTimer)
   clearInterval(clockTimer)
+  clearTimeout(reloadTimer)
+  clearTimeout(closeTimer)
+  document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKey)
 })
@@ -451,7 +493,7 @@ function grafana(p: any): string {
 </script>
 
 <template>
-  <div class="map-tab" :class="{ split: selected && !narrow }">
+  <div ref="mapTab" class="map-tab" :class="{ split: selected && !narrow && !bare, bare, kiosk }">
     <!-- Glow filter shared by every tile SVG on the page. -->
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
@@ -530,11 +572,21 @@ function grafana(p: any): string {
           :glow-of="glows"
           :selected-uid="selectedUid"
           :lite="phone"
+          :kiosk="kiosk"
+          :can-fullscreen="canFullscreen && !kiosk"
+          :fullscreen="fullscreen"
           @select="select"
           @deselect="close"
           @hover="onHover3d"
           @unsupported="no3d"
+          @fullscreen="toggleFullscreen"
         />
+        <!-- Bare map: how fresh the picture is and what needs attention, since nothing else on screen says it. -->
+        <div v-if="bare && view === '3d' && data" class="bare-status" :class="{ off: fetchError }">
+          <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
+          <template v-if="fetchError">offline · showing the map from {{ ago(new Date(lastGood ?? lastUpdated ?? now).toISOString(), now) }}</template>
+          <template v-else>{{ data.totals.pods }} pods · <b :class="{ bad: counts.bad }">{{ counts.bad }} failing</b> · <b :class="{ warn: counts.warn }">{{ counts.warn }} not ready</b> · updated {{ ago(new Date(lastUpdated ?? now).toISOString(), now) }}</template>
+        </div>
         <div v-else class="honeycomb" @click="onMapClick">
           <figure v-for="c in clusters" :key="c.name" class="cluster">
             <svg
@@ -660,7 +712,7 @@ function grafana(p: any): string {
           <dt>Owner</dt><dd>{{ selected.owner ?? '—' }}<span v-if="selected.revision" class="dim small"> · revision {{ selected.revision }}</span></dd>
           <dt>Age</dt><dd>{{ duration(selected.age_seconds) }} <span class="dim small">(started {{ when(selected.created) }})</span></dd>
           <dt>Deployed</dt><dd>{{ duration(selected.deploy_age_seconds) }} ago <span class="dim small">({{ when(selected.deployed_at) }}{{ selected.deploy_source === 'replicaset' ? '' : ', pod start' }})</span></dd>
-          <dt>Restarts</dt><dd>{{ selected.restarts }}<span v-if="selected.last_restart" class="dim small"> · last {{ ago(selected.last_restart, now) }}</span></dd>
+          <dt>Restarts</dt><dd>{{ selected.restarts }}<span v-if="selected.last_restart" class="dim small"> · last {{ ago(selected.last_restart, now) }}{{ selected.boot_restart ? ', when the node booted' : '' }}</span></dd>
         </dl>
 
         <div class="d-sub">Containers</div>
@@ -669,7 +721,8 @@ function grafana(p: any): string {
           <div class="mono dim small img">{{ c.image }}</div>
         </div>
 
-        <div v-if="actions.available.value.length || actions.can('resume_autosync')" class="d-actions">
+        <!-- The confirm dialog lives in the page layout, which a bare map doesn't show. -->
+        <div v-if="!bare && (actions.available.value.length || actions.can('resume_autosync'))" class="d-actions">
           <button v-if="actions.can('sync')" class="btn" @click="actions.request('sync')">Sync</button>
           <button v-if="actions.can('restart')" class="btn" @click="actions.request('restart')">Restart</button>
           <button v-if="actions.can('rollback')" class="btn" @click="actions.request('rollback')">Roll back</button>
@@ -682,7 +735,7 @@ function grafana(p: any): string {
           <a v-if="selected.argocd_url" :href="selected.argocd_url" target="_blank" rel="noopener">Open in Argo CD ↗</a>
           <a :href="grafana(selected)" target="_blank" rel="noopener">Grafana dashboards ↗</a>
         </div>
-        <div v-if="!actions.signedIn.value" class="dim small" style="margin-top: 10px">Read-only view. Sign in to sync, restart or roll back this app.</div>
+        <div v-if="!bare && !actions.signedIn.value" class="dim small" style="margin-top: 10px">Read-only view. Sign in to sync, restart or roll back this app.</div>
       </aside>
     </Transition>
     <div v-if="selected && overlay" class="scrim" @click="close" />
@@ -1291,6 +1344,79 @@ function grafana(p: any): string {
     border-left: 0;
     --d-pl: max(18px, env(safe-area-inset-left));
   }
+}
+
+/* Bare map (kiosk page or Full screen): the 3D view fills the screen, the details panel floats
+   over it, and the title, view/metric buttons, legend and side list are hidden. */
+.map-tab.bare {
+  position: relative;
+  height: 100%;
+  background: #020507;
+}
+.map-tab.bare:fullscreen {
+  width: 100vw;
+  height: 100vh;
+}
+.map-tab.bare .map-stage {
+  height: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: #020507;
+}
+.map-tab.bare .map-head,
+.map-tab.bare .metric-bar,
+.map-tab.bare .legend-row,
+.map-tab.bare .ranked {
+  display: none;
+}
+.map-tab.bare .map-banner {
+  position: absolute;
+  z-index: 3;
+  left: 12px;
+  right: 12px;
+  top: 36px;
+  margin: 0;
+}
+.map-tab.bare .map-body {
+  display: block;
+  height: 100%;
+  margin: 0;
+}
+.map-tab.bare .map-body :deep(.m3-root) {
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+}
+.bare-status {
+  position: absolute;
+  right: 14px;
+  bottom: 12px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: #a9eefc;
+  background: rgb(2 12 16 / 72%);
+  border: 1px solid rgb(90 220 255 / 30%);
+  border-radius: 6px;
+  padding: 6px 10px;
+}
+.bare-status b {
+  font-weight: 600;
+}
+.bare-status b.bad,
+.bare-status.off {
+  color: #ff6b5a;
+}
+.bare-status b.warn {
+  color: #ffc24a;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -33,6 +33,20 @@ export function initialView({ query, saved, webgl, allowed = true }: ViewInputs)
   return '2d'
 }
 
+/**
+ * ?kiosk=1 on the home page: the 3D map alone on the whole screen (no sidebar, header or map
+ * controls), touring by itself, for a screen left running (`chromium --kiosk "<url>/?view=3d&kiosk=1"`).
+ */
+export function isKiosk(query: unknown): boolean {
+  const v = Array.isArray(query) ? query[0] : query
+  return v === '1' || v === 'true'
+}
+
+/** Kiosk: idle time after a tap or drag before the auto tour picks up again, and before an open details panel closes. */
+export const KIOSK_IDLE_MS = 60_000
+/** Kiosk: the page reloads itself once a day (when the server answers), to pick up new versions. */
+export const KIOSK_RELOAD_MS = 24 * 3600_000
+
 /** The page's query with ?view= set for 3D and dropped for 2D (the default needs no parameter). */
 export function viewQuery<Q extends Record<string, unknown>>(query: Q, view: MapView): Record<string, unknown> {
   const out: Record<string, unknown> = { ...query }

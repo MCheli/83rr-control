@@ -111,6 +111,13 @@ class Dashboard:
     def _map_usage_raw(self) -> Result:
         return self.map_cache.get("map.usage", self._query_map_usage)
 
+    def _boot_raw(self) -> Result:
+        return self.cache.get("prometheus.boot", self._query_boot)
+
+    def _boot_at(self) -> datetime | None:
+        """When the node last booted, or None without Prometheus (restarts then count as before)."""
+        return self._boot_raw().data
+
     # ------------------------------------------------------------ Prometheus
 
     def _query_host(self) -> dict:
@@ -193,6 +200,13 @@ class Dashboard:
         )
         return out
 
+    def _query_boot(self) -> datetime | None:
+        # The node's Ready condition doesn't change on a quick reboot (the Dec 9 one kept its
+        # Dec 7 lastTransitionTime), so the kernel's boot time from node-exporter is used. One
+        # node: the latest boot of any node-exporter series.
+        ts = self.prom.scalar("max(node_boot_time_seconds)")
+        return datetime.fromtimestamp(ts, tz=UTC) if ts else None
+
     def _query_pod_usage(self) -> dict[str, dict]:
         """Per-pod CPU (cores) and working-set memory by pod UID, from cAdvisor."""
         cpu = self.prom.query(f"rate(container_cpu_usage_seconds_total{{{POD_SLICE}}}[5m])")
@@ -241,7 +255,8 @@ class Dashboard:
         if raw.data is None:
             return None, raw
         now = self.now()
-        pods = [views.pod_view(p, now) for p in raw.data]
+        boot_at = self._boot_at()
+        pods = [views.pod_view(p, now, boot_at) for p in raw.data]
         usage = self._pod_usage_raw()
         if usage.data:
             for pod in pods:
@@ -331,6 +346,7 @@ class Dashboard:
         apps_raw = self._apps_raw()
         usage_raw = self._map_usage_raw()
         now = self.now()
+        boot_at = self._boot_at()
         index = views.AppIndex(apps_raw.data or [])
         rs = views.replicaset_index(rs_raw.data or [])
         usage = usage_raw.data or {}
@@ -338,7 +354,7 @@ class Dashboard:
 
         namespaces: dict[str, list[dict]] = {}
         for pod in pods_raw.data or []:
-            tile = views.map_pod_view(pod, now, index, rs, by_uid, network)
+            tile = views.map_pod_view(pod, now, index, rs, by_uid, network, boot_at)
             namespaces.setdefault(tile["namespace"], []).append(tile)
 
         def total(key: str) -> float:
@@ -354,6 +370,8 @@ class Dashboard:
             },
             "metrics_available": bool(by_uid),
             "network_available": bool(network),
+            "node_boot_at": views.iso(boot_at),
+            "boot_settle_seconds": views.BOOT_SETTLE_SECONDS,
             "argocd_base": views.ARGOCD_APP_URL.format(""),
             "grafana_url": "https://dashboard.ops.markcheli.com",
             "totals": {
@@ -412,6 +430,9 @@ class Dashboard:
                 "not_ready": sum(1 for p in live_pods if not p["is_ready"]),
                 "restarting": sum(1 for p in live_pods if p["restarting"]),
                 "restarts_total": sum(p["restarts"] for p in live_pods),
+                # Pods whose last restart was the node booting (not counted as restarting).
+                "boot_restarted": sum(1 for p in live_pods if p["boot_restart"]),
+                "node_boot_at": views.iso(self._boot_at()),
             },
             "host": {
                 "available": host["source"]["available"],

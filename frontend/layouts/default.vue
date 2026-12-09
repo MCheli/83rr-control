@@ -10,6 +10,9 @@ const palette = usePalette()
 const now = useNow()
 useSamples()
 
+// /?kiosk=1: the map alone, no chrome (utils/mapView.ts).
+const kiosk = computed(() => route.path === '/' && isKiosk(route.query.kiosk))
+
 const drawer = ref(false)
 const refreshing = ref(false)
 const avatarMenu = ref(false)
@@ -36,6 +39,7 @@ async function doSignOut() {
 watch(() => route.fullPath, () => (drawer.value = false))
 
 function onKey(e: KeyboardEvent) {
+  if (kiosk.value) return
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault()
     palette.value = !palette.value
@@ -51,7 +55,10 @@ const statusTone = computed(() => level.value)
 </script>
 
 <template>
-  <div class="relative min-h-dvh bg-bg">
+  <div v-if="kiosk" class="kiosk-page">
+    <slot />
+  </div>
+  <div v-else class="relative min-h-dvh bg-bg">
     <!-- Paints the sidebar column down the whole page behind the fixed sidebar (long pages, full-page captures). -->
     <div class="pointer-events-none absolute inset-y-0 left-0 hidden w-60 border-r border-line bg-bg-2 lg:block" />
     <!-- Sidebar -->
@@ -177,3 +184,12 @@ const statusTone = computed(() => level.value)
     <Toasts />
   </div>
 </template>
+
+<style scoped>
+.kiosk-page {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  background: #020507;
+}
+</style>

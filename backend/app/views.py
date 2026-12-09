@@ -18,6 +18,11 @@ BAD_WAITING = {
     "InvalidImageName",
 }
 RECENT_RESTART_SECONDS = 3600
+# A node reboot restarts every container once, and pods whose dependencies come up later back
+# off a few times. Restarts up to this long after boot are the boot, not a problem, as long as
+# the pod is ready again (after the Dec 9 2026 kernel-update reboot every pod showed red).
+BOOT_SETTLE_SECONDS = 15 * 60
+BOOT_SHUTDOWN_SECONDS = 30 * 60
 WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Pod", "Job", "CronJob", "Cluster"}
 
 
@@ -68,7 +73,16 @@ def _owner(meta: dict) -> str | None:
     return f"{kind}/{name}"
 
 
-def pod_view(pod: dict, now: datetime) -> dict:
+def boot_restart(last_restart: datetime | None, boot_at: datetime | None) -> bool:
+    """True when the pod's last restart was the node booting (within the settle window)."""
+    if not last_restart or not boot_at:
+        return False
+    # Containers stopped by the shutdown can carry a finish time a little before the boot.
+    return -BOOT_SHUTDOWN_SECONDS <= (last_restart - boot_at).total_seconds() <= BOOT_SETTLE_SECONDS
+
+
+def pod_view(pod: dict, now: datetime, boot_at: datetime | None = None) -> dict:
+    """boot_at: when the node last booted (None if unknown: every recent restart then counts)."""
     meta = pod.get("metadata", {})
     spec = pod.get("spec", {})
     status = pod.get("status", {})
@@ -108,6 +122,11 @@ def pod_view(pod: dict, now: datetime) -> dict:
     recent_restart = bool(
         last_restart and (now - last_restart).total_seconds() < RECENT_RESTART_SECONDS
     )
+    is_ready = phase == "Succeeded" or (bool(containers) and ready == len(containers))
+    after_boot = boot_restart(last_restart, boot_at)
+    # Restarting = stuck in a back-off now, or restarted in the last hour, unless that restart
+    # was the node booting and the pod has come back ready. The raw count stays in "restarts".
+    restarting = waiting in BAD_WAITING or (recent_restart and not (after_boot and is_ready))
     return {
         "name": meta.get("name"),
         "namespace": meta.get("namespace"),
@@ -115,10 +134,11 @@ def pod_view(pod: dict, now: datetime) -> dict:
         "phase": phase,
         "status": display,
         "ready": f"{ready}/{len(containers)}",
-        "is_ready": phase == "Succeeded" or (bool(containers) and ready == len(containers)),
+        "is_ready": is_ready,
         "restarts": restarts,
         "last_restart": iso(last_restart),
-        "restarting": waiting in BAD_WAITING or recent_restart,
+        "boot_restart": after_boot,
+        "restarting": restarting,
         "age_seconds": int((now - created).total_seconds()) if created else None,
         "created": iso(created),
         "images": [c.get("image", "") for c in containers],
@@ -409,9 +429,10 @@ def map_pod_view(
     rs_created: "RsIndex",
     usage: dict[str, dict],
     network: dict[tuple[str, str], dict],
+    boot_at: datetime | None = None,
 ) -> dict:
     """One map tile: identity, health, deploy age and live usage of a pod."""
-    view = pod_view(pod, now)
+    view = pod_view(pod, now, boot_at)
     meta = pod.get("metadata", {})
     spec = pod.get("spec", {})
     status = pod.get("status", {})
@@ -455,6 +476,7 @@ def map_pod_view(
         "health": _health(view),
         "restarts": view["restarts"],
         "last_restart": view["last_restart"],
+        "boot_restart": view["boot_restart"],
         "restarting": view["restarting"],
         "created": view["created"],
         "age_seconds": view["age_seconds"],

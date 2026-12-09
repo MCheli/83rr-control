@@ -114,6 +114,15 @@ export function worldLayout<N extends { name: string; pods: any[] }>(namespaces:
   }
 }
 
+/**
+ * Whether a pod gets the pulsing restart ring. After a node boot every pod has restarted once, so the
+ * rings follow the API's `restarting` (which leaves out boot restarts once the pod is ready again);
+ * the Restarts colour view is about the raw counts and rings every pod that has ever restarted.
+ */
+export function ringed(pod: { restarts?: number | null; restarting?: boolean | null }, metric: string): boolean {
+  return metric === 'restarts' ? (pod.restarts ?? 0) > 0 : !!pod.restarting
+}
+
 /** Tour stops in order of interest: failing first, then not ready, then alerts, then biggest by memory. */
 export function cameraStops<N extends { name: string; pods: any[] }>(clusters: Cluster3D<N>[], alerts: Record<string, number> = {}): Cluster3D<N>[] {
   const score = (c: Cluster3D<N>) => {
