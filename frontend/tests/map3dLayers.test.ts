@@ -1,0 +1,195 @@
+// Unit tests for the 3D map's host and network layers (utils/map3dHost.ts, utils/map3dNetwork.ts; node --test).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { SLAB_MARGIN, bayLights, diskTone, edacErrors, hostLines, logLevel, memorySplit, rimPoints, slabLayout, upsState } from '../utils/map3dHost.ts'
+import { PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
+
+const slab = slabLayout(40, 30)
+
+test('the slab wraps the honeycomb with a margin and the drums stand behind its back-left corner', () => {
+  assert.equal(slab.w, 40 + 2 * SLAB_MARGIN)
+  assert.equal(slab.d, 30 + 2 * SLAB_MARGIN)
+  assert.equal(slab.drums.length, 3)
+  for (const [x, z] of slab.drums) {
+    assert.ok(z < slab.z0, 'behind the back edge')
+    assert.ok(x < 0, 'on the left half')
+  }
+  assert.ok(slab.extentD > slab.d, 'the overview frames the drums too')
+})
+
+test('one rim segment per core, all on the rim, evenly spread', () => {
+  const pts = rimPoints(slab, 56)
+  assert.equal(pts.length, 56)
+  for (const p of pts) {
+    const onX = Math.abs(Math.abs(p.x) - (slab.w / 2 - 0.85)) < 1e-9
+    const onZ = Math.abs(Math.abs(p.z) - (slab.d / 2 - 0.85)) < 1e-9
+    assert.ok(onX || onZ, `point ${p.x},${p.z} on the rim`)
+  }
+  assert.equal(new Set(pts.map((p) => `${p.x.toFixed(3)},${p.z.toFixed(3)}`)).size, 56)
+  assert.deepEqual(rimPoints(slab, 0), [])
+})
+
+test('memory split adds up and survives missing data', () => {
+  const m = memorySplit({ total_bytes: 1000, apps_bytes: 250, cache_bytes: 150, free_bytes: 600 })!
+  assert.deepEqual(m, { apps: 0.25, cache: 0.15, free: 0.6 })
+  assert.equal(memorySplit(null), null)
+  assert.equal(memorySplit({ total_bytes: 0 }), null)
+  const over = memorySplit({ total_bytes: 100, apps_bytes: 90, cache_bytes: 50 })!
+  assert.ok(Math.abs(over.apps + over.cache + over.free - 1) < 1e-9)
+})
+
+test('disk tones: amber from 85 %, red from 90 %; /storage at 83 % stays calm', () => {
+  assert.equal(diskTone(83), 'ok')
+  assert.equal(diskTone(85), 'warn')
+  assert.equal(diskTone(89.9), 'warn')
+  assert.equal(diskTone(90), 'bad')
+  assert.equal(diskTone(null), 'ok')
+})
+
+test('log levels', () => {
+  assert.equal(logLevel(0, 1, 100), 0)
+  assert.equal(logLevel(null, 1, 100), 0)
+  assert.equal(logLevel(10, 1, 100), 0.5)
+  assert.equal(logLevel(1e9, 1, 100), 1)
+})
+
+test('RAID bay lights, UPS state, ECC errors', () => {
+  assert.deepEqual(bayLights({ disks_required: 6, disks_active: 6, disks_failed: 0 }), ['ok', 'ok', 'ok', 'ok', 'ok', 'ok'])
+  assert.deepEqual(bayLights({ disks_required: 6, disks_active: 4, disks_failed: 1 }), ['ok', 'ok', 'ok', 'ok', 'bad', 'off'])
+  assert.deepEqual(bayLights(null), [])
+  assert.equal(upsState({ up: true, on_battery: false }), 'mains')
+  assert.equal(upsState({ up: true, on_battery: true }), 'battery')
+  assert.equal(upsState({ up: true, on_battery: true, low_battery: true }), 'low')
+  assert.equal(upsState({ up: false }), null)
+  assert.equal(upsState(null), null)
+  assert.equal(edacErrors({ correctable: 2, uncorrectable: 1 }), 3)
+  assert.equal(edacErrors(null), 0)
+})
+
+const HOST = {
+  cpu: { cores: [0.1, 0.6, 0.05, 0.02], busy: 0.19, temp_c: 58.4 },
+  memory: { total_bytes: 128 * 2 ** 30, apps_bytes: 31 * 2 ** 30, cache_bytes: 19 * 2 ** 30, free_bytes: 78 * 2 ** 30 },
+  disks: [
+    { mount: '/', used_percent: 25.4 },
+    { mount: '/data', used_percent: 23.1 },
+    { mount: '/storage', used_percent: 86 },
+  ],
+  raid: { device: 'md0', disks_required: 6, disks_active: 6, disks_failed: 0, state: 'active' },
+  ups: { up: true, on_battery: false, charge_percent: 100 },
+  edac: { correctable: 0, uncorrectable: 0 },
+  nic: { rx_bytes_per_s: 170_000, tx_bytes_per_s: 50_000 },
+}
+
+test('host lines for the info panel', () => {
+  const lines = Object.fromEntries(hostLines(HOST).map((l) => [l.k, l]))
+  assert.equal(lines.CPU.v, '19 % of 4 cores · 1 busy · 58 °C')
+  assert.match(lines.Memory.v, /^31\.0 GiB apps · 19\.0 GiB cache · 78\.0 GiB free$/)
+  assert.equal(lines.Disks.v, '/ 25 % · /data 23 % · /storage 86 %')
+  assert.equal(lines.Disks.tone, 'warn')
+  assert.equal(lines.Hardware.v, 'RAID 6/6 · UPS 100 % · ECC clean')
+  assert.equal(lines.Hardware.tone, undefined)
+  assert.match(lines['LAN port'].v, /^↓ 166 KiB\/s · ↑ 48\.8 KiB\/s$/)
+  const bad = Object.fromEntries(
+    hostLines({ ...HOST, ups: { up: true, on_battery: true, charge_percent: 60 }, edac: { correctable: 1 } }).map((l) => [l.k, l]),
+  )
+  assert.equal(bad.Hardware.v, 'RAID 6/6 · UPS 60 % on battery · 1 ECC error')
+  assert.equal(bad.Hardware.tone, 'bad')
+  assert.deepEqual(hostLines(null), [])
+})
+
+test('the ring: nearest point and the way back', () => {
+  const p = onRing(slab, 0, slab.z0 - 50)
+  assert.equal(p.z, slab.z0 - 1.6)
+  assert.equal(p.x, 0)
+  const q = ringAt(slab, p.t)
+  assert.ok(Math.abs(q.x - p.x) < 1e-9 && Math.abs(q.z - p.z) < 1e-9)
+  const r = onRing(slab, slab.x1 + 10, 3)
+  assert.equal(r.x, slab.x1 + 1.6)
+  const back = ringAt(slab, r.t)
+  assert.ok(Math.abs(back.z - 3) < 1e-9)
+})
+
+const cluster = (name: string, x: number, z: number, uids: string[], tx = 0) => ({
+  ns: { name },
+  x,
+  z,
+  radius: 2,
+  cells: uids.map((uid, i) => ({ pod: { uid, net_tx_bytes_per_s: tx }, x: x + i, z })),
+})
+const CLUSTERS = [
+  cluster('edge', 10, 5, ['e1']),
+  cluster('tasks', -8, 0, ['t1', 't2'], 50_000),
+  cluster('prometheus', 0, -6, ['p1']),
+  cluster('imessage-mcp', 4, 8, ['i1'], 3000),
+]
+const NET = {
+  edge_namespace: 'edge',
+  routes_measured: true,
+  routes: [
+    { host: 'tasks.markcheli.com', namespace: 'tasks', lan: null, requests_per_min: 13.3 },
+    { host: 'tasks-demo.markcheli.com', namespace: 'tasks', lan: null, requests_per_min: 0.7 },
+    { host: 'prometheus.ops.markcheli.com', namespace: 'prometheus', lan: null, requests_per_min: 0 },
+    { host: 'home.markcheli.com', namespace: null, lan: 'home-assistant', requests_per_min: 4 },
+    { host: 'gone.markcheli.com', namespace: 'not-on-the-map', lan: null, requests_per_min: 9 },
+  ],
+  links: [
+    { kind: 'app', from: { namespace: 'tasks', uids: ['t1'] }, to: { namespace: 'tasks', uids: ['t2'], whole: false } },
+    { kind: 'ns', from: { namespace: 'tasks', uids: ['t1'] }, to: { namespace: 'prometheus', uids: ['p1'], whole: true } },
+    { kind: 'lan', from: { namespace: 'imessage-mcp', uids: ['i1'] }, to: { lan: 'mac-mini' } },
+  ],
+  lan: [
+    { id: 'mac-mini', name: 'Mac mini' },
+    { id: 'home-assistant', name: 'Home Assistant' },
+    { id: 'printer', name: 'Thermal printer' },
+  ],
+}
+
+test('the network scene: uplink, one arc per routed namespace, allowed links dashed', () => {
+  const s = netScene(NET, HOST, CLUSTERS, slab, () => 2)
+  const kinds = s.arcs.map((a) => a.kind)
+  assert.deepEqual(kinds.filter((k) => k === 'rx' || k === 'tx'), ['rx', 'tx'])
+  const routes = s.arcs.filter((a) => a.kind === 'route')
+  // tasks (both vhosts summed), prometheus (idle), Home Assistant; the namespace that isn't on the map is left out.
+  assert.equal(routes.length, 3)
+  const tasks = routes.find((a) => a.label.endsWith('tasks'))!
+  const prom = routes.find((a) => a.label.endsWith('prometheus'))!
+  assert.ok(tasks.level > 0 && prom.level === 0)
+  assert.ok(routes.every((a) => !a.dashed))
+  const allowed = s.arcs.filter((a) => a.kind === 'allowed')
+  assert.equal(allowed.length, 3)
+  assert.ok(allowed.every((a) => a.dashed))
+  // The flow hint on an allowed link is the source's own transmit bytes.
+  assert.ok(allowed[0].level > 0)
+  // LAN markers only for devices something reaches; the printer is listed but nothing on the map reaches it.
+  assert.deepEqual(s.lan.map((l) => l.id).sort(), ['home-assistant', 'mac-mini'])
+  assert.ok(s.mast && s.mast.head[1] > s.mast.foot[1])
+  // Routes rise higher than the allowed links between the same places.
+  assert.ok(tasks.p1[1] > allowed[1].p1[1])
+})
+
+test('without the edge namespace there is no uplink and no routes', () => {
+  const s = netScene(NET, HOST, CLUSTERS.filter((c) => c.ns.name !== 'edge'), slab, () => 2)
+  assert.equal(s.mast, null)
+  assert.ok(s.arcs.every((a) => a.kind === 'allowed'))
+})
+
+test('particles: none on idle arcs, a third on phones, never over the cap', () => {
+  const s = netScene(NET, HOST, CLUSTERS, slab, () => 2)
+  const full = particleCounts(s.arcs)
+  const lite = particleCounts(s.arcs, true)
+  s.arcs.forEach((a, i) => {
+    if (a.level === 0) assert.equal(full[i], 0)
+    else assert.ok(full[i] >= 1 && lite[i] >= 1 && lite[i] <= full[i])
+  })
+  const many = Array.from({ length: 400 }, () => ({ ...s.arcs[0], level: 1 }))
+  assert.ok(particleCounts(many).reduce((a, b) => a + b, 0) <= Math.max(PARTICLE_CAP, many.length))
+  assert.ok(particleCounts(many, true).reduce((a, b) => a + b, 0) <= Math.max(PARTICLE_CAP_LITE, many.length))
+})
+
+test('busiest routes for the info panel', () => {
+  assert.deepEqual(busiestRoutes(NET, 2), [
+    { host: 'tasks', rpm: 13.3 },
+    { host: 'gone', rpm: 9 },
+  ])
+  assert.deepEqual(busiestRoutes(null), [])
+})

@@ -1,0 +1,720 @@
+// The host and network layers inside the 3D map's one scene (components/ClusterMap3D.vue): the chassis slab
+// under the honeycomb with the R630's own numbers (utils/map3dHost.ts) and the links between apps
+// (utils/map3dNetwork.ts). Data: /api/host3d every 10 s, /api/net3d every 60 s, fetched only while the view runs.
+//
+// Everything here is made once, when the view opens: a new layout or new data only rewrites the contents of
+// fixed-size buffers (setDrawRange / instanceCount), so a kiosk running for days allocates no new GPU objects
+// and nothing per frame. dispose() frees it all.
+import {
+  DRUM_H,
+  DRUM_R,
+  SLAB_T,
+  bayLights,
+  diskTone,
+  edacErrors,
+  logLevel,
+  memorySplit,
+  rimPoints,
+  slabLayout,
+  upsState,
+  type Slab,
+} from './map3dHost.ts'
+import { bytes, rate } from './format.ts'
+import { RIPPLE_REACH } from './ripple.ts'
+import { netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene } from './map3dNetwork.ts'
+
+const SLAB_VS = `
+varying vec3 vW; varying vec3 vN;
+void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vN = normal; gl_Position = projectionMatrix * viewMatrix * w; }`
+const SLAB_FS = `
+uniform float uCpu; uniform float uTime; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange; uniform float uTop;
+uniform vec3 uRipple; uniform vec3 uSelCol;
+varying vec3 vW; varying vec3 vN;
+float grid(vec2 p) { vec2 g = abs(fract(p - 0.5) - 0.5) / fwidth(p); return 1.0 - min(min(g.x, g.y), 1.0); }
+void main() {
+  vec3 c;
+  if (vN.y > 0.5) {
+    // The chassis top: dark, with a fine grid that brightens and breathes (slowly, a little) with total CPU.
+    float breathe = 0.85 + 0.15 * sin(uTime * 0.7);
+    float g = grid(vW.xz / 2.0) * 0.6 + grid(vW.xz / 10.0);
+    c = vec3(0.022, 0.04, 0.05) + vec3(0.05, 0.36, 0.42) * g * (0.16 + 0.5 * uCpu * breathe);
+    // The map's one-shot blue ripple (ClusterMap3D, utils/ripple.ts) runs across the slab, where the pods stand.
+    if (uRipple.z >= 0.0) {
+      float r = uRipple.z;
+      float ring = (1.0 - smoothstep(0.0, 2.2, abs(length(vW.xz - uRipple.xy) - r))) * (1.0 - r / ${RIPPLE_REACH.toFixed(1)});
+      c += uSelCol * ring * (0.32 + 0.4 * g);
+    }
+  } else {
+    // Sides: brushed dark metal, lighter towards the top edge, one faint seam.
+    float h = clamp((vW.y - uTop) / ${SLAB_T.toFixed(2)} + 1.0, 0.0, 1.0);
+    c = vec3(0.07, 0.1, 0.12) * (0.55 + 0.6 * h);
+    c += vec3(0.05, 0.3, 0.36) * (1.0 - smoothstep(0.0, 0.035, abs(h - 0.82))) * 0.35;
+  }
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
+}`
+const RIM_VS = `
+attribute vec4 aRim; attribute float aVal;
+uniform vec3 uCam; uniform vec2 uFogRange; uniform float uTop;
+varying vec3 vCol; varying float vFog;
+void main() {
+  vec3 p = position;
+  p.x *= aRim.w; p.z *= 0.32; p.y *= 0.1 + aVal * 0.7;
+  float c = cos(aRim.z), s = sin(aRim.z);
+  vec3 w = vec3(c * p.x + s * p.z + aRim.x, p.y + uTop, -s * p.x + c * p.z + aRim.y);
+  vec3 dim = vec3(0.07, 0.3, 0.36), hot = vec3(0.5, 1.0, 1.0);
+  vCol = mix(dim, hot, smoothstep(0.0, 0.9, aVal)) * (0.75 + 0.25 * step(0.5, normal.y));
+  vCol = mix(vCol, vec3(1.0, 0.72, 0.3), smoothstep(0.85, 1.0, aVal));
+  vFog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - w));
+  gl_Position = projectionMatrix * viewMatrix * vec4(w, 1.0);
+}`
+const TINT_FS = `
+uniform vec3 uFog; varying vec3 vCol; varying float vFog;
+void main() { gl_FragColor = vec4(mix(vCol, uFog, vFog), 1.0); }`
+const MEM_VS = `
+varying vec2 vUv; varying vec3 vW;
+void main() { vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`
+const MEM_FS = `
+uniform float uApps; uniform float uCache; uniform float uCells; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
+varying vec2 vUv; varying vec3 vW;
+void main() {
+  float x = vUv.x;
+  vec3 c = x < uApps ? vec3(1.0, 0.58, 0.24) : x < uApps + uCache ? vec3(0.28, 0.48, 0.95) : vec3(0.06, 0.14, 0.17);
+  float cell = fract(x * uCells);
+  c *= step(cell, 0.84) * 0.9 + 0.06;
+  float frame = step(vUv.y, 0.06) + step(0.94, vUv.y);
+  c = mix(c, vec3(0.08, 0.35, 0.42), clamp(frame, 0.0, 1.0));
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
+}`
+const BAY_VS = `
+attribute vec3 aPos; attribute vec3 aCol;
+uniform vec3 uCam; uniform vec2 uFogRange;
+varying vec3 vCol; varying float vFog;
+void main() {
+  vec3 w = position * vec3(0.42, 0.24, 0.08) + aPos;
+  vCol = aCol; vFog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - w));
+  gl_Position = projectionMatrix * viewMatrix * vec4(w, 1.0);
+}`
+const LINE_VS = `
+attribute float aS; attribute vec3 aCol; attribute float aA; attribute float aDash;
+uniform vec3 uCam; uniform vec2 uFogRange;
+varying vec3 vCol; varying float vS; varying float vDash;
+void main() {
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - position));
+  vCol = aCol * aA * (1.0 - fog); vS = aS; vDash = aDash;
+  gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
+}`
+const LINE_FS = `
+varying vec3 vCol; varying float vS; varying float vDash;
+void main() { if (vDash > 0.5 && fract(vS * 1.1) > 0.55) discard; gl_FragColor = vec4(vCol, 1.0); }`
+const FLOW_VS = `
+attribute vec3 aP1; attribute vec3 aP2; attribute vec3 aCol; attribute vec3 aRun;
+uniform float uTime; uniform float uPx; uniform vec3 uCam; uniform vec2 uFogRange;
+varying vec3 vCol; varying float vA;
+void main() {
+  float k = fract(uTime * aRun.y + aRun.x), u = 1.0 - k;
+  vec3 p = u * u * position + 2.0 * u * k * aP1 + k * k * aP2;
+  vec4 mv = viewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+  gl_PointSize = aRun.z * uPx / max(1.0, -mv.z);
+  vA = (1.0 - smoothstep(uFogRange.x, uFogRange.y, length(uCam - p))) * smoothstep(0.0, 0.06, k) * smoothstep(1.0, 0.94, k);
+  vCol = aCol;
+}`
+const TICK_VS = `
+attribute vec3 aTick;
+uniform float uTime; uniform float uPx; uniform vec3 uCam; uniform vec2 uFogRange;
+varying vec3 vCol; varying float vA;
+void main() {
+  float seed = aTick.x;
+  float k = fract(uTime * (0.3 + 0.25 * fract(seed * 5.3)) + seed * 13.7);
+  float ang = seed * 41.0, r = ${(DRUM_R * 0.7).toFixed(2)} * fract(seed * 7.1);
+  vec3 p = position + vec3(cos(ang) * r, k * 2.4, sin(ang) * r);
+  vec4 mv = viewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float on = step(fract(seed * 3.7), aTick.z);
+  gl_PointSize = on * 0.3 * uPx / max(1.0, -mv.z);
+  vA = on * (1.0 - k) * (1.0 - smoothstep(uFogRange.x, uFogRange.y, length(uCam - p)));
+  vCol = aTick.y > 0.5 ? vec3(0.82, 0.74, 1.0) : vec3(0.4, 0.9, 1.0);
+}`
+const DOT_FS = `
+varying vec3 vCol; varying float vA;
+void main() { vec2 c = gl_PointCoord - 0.5; float d = dot(c, c); if (d > 0.25) discard; float a = 1.0 - d * 4.0; gl_FragColor = vec4(vCol * a * a * vA, 1.0); }`
+const PAD_VS = `
+attribute vec2 aPos; uniform float uY; uniform vec3 uCam; uniform vec2 uFogRange;
+varying vec3 vCol; varying float vFog;
+void main() {
+  vec3 w = vec3(position.x + aPos.x, uY, position.z + aPos.y);
+  vCol = vec3(0.32, 0.28, 0.6); vFog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - w));
+  gl_Position = projectionMatrix * viewMatrix * vec4(w, 1.0);
+}`
+
+const COL = {
+  rx: [0.37, 0.83, 1.0],
+  tx: [1.0, 0.71, 0.33],
+  route: [0.45, 0.95, 1.0],
+  allowed: [0.62, 0.55, 1.0],
+} as const
+const DISK_COL = { ok: [0.18, 0.7, 0.86], warn: [1.0, 0.7, 0.16], bad: [1.0, 0.3, 0.22] } as const
+const ARC_SEG = 20
+const MAX_ARCS = 160
+const MAX_CORES = 128
+const MAX_BAYS = 12
+const MAX_LAN = 16
+const TICKS_PER = 16
+
+export interface LayerData {
+  host: any | null
+  net: any | null
+}
+
+export interface LayerOptions {
+  lite: boolean
+  /** The view is drawing (not hidden, tab visible): fetch only then. */
+  active: () => boolean
+  onData?: (d: LayerData) => void
+  /** The floor's ripple uniform (origin x, z and radius), so the ripple shows on the slab too. */
+  ripple?: { value: any }
+}
+
+const ease = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
+
+export class SceneLayers {
+  readonly host: any
+  readonly net: any
+  data: LayerData = { host: null, net: null }
+  private T: any
+  private scene: any
+  private common: any
+  private opts: LayerOptions
+  private geos: any[] = []
+  private mats: any[] = []
+  private world: any = null
+  private slab: Slab | null = null
+  private ns: NetScene | null = null
+  private timers: ReturnType<typeof setInterval>[] = []
+  private disposed = false
+  private top: { value: number }
+  private cpu = { value: 0 }
+  private cpuTarget = 0
+  private memU: { apps: { value: number }; cache: { value: number } }
+  private memTarget = { apps: 0, cache: 0 }
+  private px = { value: 400 }
+
+  // parts
+  private slabMesh: any
+  private slabEdges: any
+  private rim: any
+  private rimAttr: any
+  private valAttr: any
+  private coreVal = new Float32Array(MAX_CORES)
+  private coreTarget = new Float32Array(MAX_CORES)
+  private memBand: any
+  private memTop: any
+  private drums: { shell: any; fill: any; mat: any; fillH: number; fillTarget: number }[] = []
+  private ticks: any
+  private tickAttr: any
+  private bays: any
+  private bayAttr: { pos: any; col: any }
+  private upsShell: any
+  private upsBar: any
+  private upsMat: any
+  private upsCharge = 0
+  private upsMode: string | null = null
+  private spark: any
+  private arcs: any
+  private arcAttr: Record<string, any> = {}
+  private flow: any
+  private flowAttr: Record<string, any> = {}
+  private ring: any
+  private ringAttr: any
+  private lanPads: any
+  private lanAttr: any
+  private mast: any
+  private mastAttr: any
+  private mastHead: any
+
+  // labels (HTML, desktop only)
+  private labelBox: HTMLElement | null = null
+  private labels: { div: HTMLElement; x: number; y: number; z: number; group: 'host' | 'net'; on: boolean; op: number }[] = []
+  private v: any
+
+  constructor(T: any, scene: any, common: any, root: HTMLElement, opts: LayerOptions) {
+    this.T = T
+    this.scene = scene
+    this.common = common
+    this.opts = opts
+    this.v = new T.Vector3()
+    this.top = { value: -0.005 }
+    this.memU = { apps: { value: 0 }, cache: { value: 0 } }
+    this.host = new T.Group()
+    this.net = new T.Group()
+    scene.add(this.host, this.net)
+    const g = <X>(x: X) => (this.geos.push(x), x)
+    const m = <X>(x: X) => (this.mats.push(x), x)
+    const fogU = { uCam: common.uCam, uFog: common.uFog, uFogRange: common.uFogRange }
+    const additive = { transparent: true, blending: T.AdditiveBlending, depthWrite: false }
+    const add = (grp: any, o: any) => ((o.frustumCulled = false), grp.add(o), o)
+
+    // ------------------------------------------------ host
+    const box = g(new T.BoxGeometry(1, 1, 1))
+    this.slabMesh = add(this.host, new T.Mesh(box, m(new T.ShaderMaterial({
+      vertexShader: SLAB_VS,
+      fragmentShader: SLAB_FS,
+      uniforms: {
+        ...fogU,
+        uTime: common.uTime,
+        uCpu: this.cpu,
+        uTop: this.top,
+        uRipple: opts.ripple ?? { value: new T.Vector3(0, 0, -1) },
+        uSelCol: common.uSelCol ?? { value: new T.Vector3(0.3, 0.72, 1) },
+      },
+    }))))
+    this.slabEdges = add(this.host, new T.LineSegments(g(new T.EdgesGeometry(box)), m(new T.LineBasicMaterial({ color: 0x2a9fb8, transparent: true, opacity: 0.8 }))))
+
+    const rimBase = g(new T.BoxGeometry(1, 1, 1).translate(0, 0.5, 0))
+    const rimGeo = g(new T.InstancedBufferGeometry().copy(rimBase))
+    this.rimAttr = new T.InstancedBufferAttribute(new Float32Array(MAX_CORES * 4), 4)
+    this.valAttr = new T.InstancedBufferAttribute(this.coreVal, 1)
+    rimGeo.setAttribute('aRim', this.rimAttr)
+    rimGeo.setAttribute('aVal', this.valAttr)
+    rimGeo.instanceCount = 0
+    this.rim = add(this.host, new T.Mesh(rimGeo, m(new T.ShaderMaterial({ vertexShader: RIM_VS, fragmentShader: TINT_FS, uniforms: { ...fogU, uTop: this.top } }))))
+
+    this.memBand = add(this.host, new T.Mesh(g(new T.PlaneGeometry(1, 1)), m(new T.ShaderMaterial({
+      vertexShader: MEM_VS,
+      fragmentShader: MEM_FS,
+      uniforms: { ...fogU, uApps: this.memU.apps, uCache: this.memU.cache, uCells: { value: 40 } },
+    }))))
+    // The same band again, flat on the top along the front edge: the face is seen edge-on from the tour's height.
+    this.memTop = add(this.host, new T.Mesh(this.memBand.geometry, this.memBand.material))
+    this.memTop.rotation.x = -Math.PI / 2
+
+    const shellGeo = g(new T.CylinderGeometry(DRUM_R, DRUM_R, DRUM_H, 40, 1, true).translate(0, DRUM_H / 2, 0))
+    const solid = new T.CylinderGeometry(DRUM_R, DRUM_R, DRUM_H, 40, 1).translate(0, DRUM_H / 2, 0)
+    const capGeo = g(new T.EdgesGeometry(solid, 40))
+    solid.dispose()
+    const fillGeo = g(new T.CylinderGeometry(DRUM_R * 0.84, DRUM_R * 0.84, 1, 40, 1).translate(0, 0.5, 0))
+    const shellMat = m(new T.MeshBasicMaterial({ color: 0x0b3a46, ...additive, side: T.DoubleSide, opacity: 0.5 }))
+    const capMat = m(new T.LineBasicMaterial({ color: 0x2aa9c4, transparent: true, opacity: 0.6 }))
+    for (let i = 0; i < 3; i++) {
+      const mat = m(new T.MeshBasicMaterial({ color: 0x2db3db }))
+      const fill = add(this.host, new T.Mesh(fillGeo, mat))
+      const shell = add(this.host, new T.Mesh(shellGeo, shellMat))
+      shell.add(new T.LineSegments(capGeo, capMat))
+      fill.scale.y = 0.001
+      this.drums.push({ shell, fill, mat, fillH: 0, fillTarget: 0 })
+    }
+    const tickGeo = g(new T.BufferGeometry())
+    const nT = 3 * 2 * TICKS_PER
+    const tp = new Float32Array(nT * 3)
+    const tk = new Float32Array(nT * 3)
+    for (let i = 0; i < nT; i++) {
+      tk[i * 3] = ((i * 0.6180339) % 1) + 0.001
+      tk[i * 3 + 1] = Math.floor(i / TICKS_PER) % 2
+    }
+    tickGeo.setAttribute('position', new T.BufferAttribute(tp, 3))
+    this.tickAttr = new T.BufferAttribute(tk, 3)
+    tickGeo.setAttribute('aTick', this.tickAttr)
+    this.ticks = add(this.host, new T.Points(tickGeo, m(new T.ShaderMaterial({ vertexShader: TICK_VS, fragmentShader: DOT_FS, uniforms: { ...fogU, uTime: common.uTime, uPx: this.px }, ...additive }))))
+
+    const bayGeo = g(new T.InstancedBufferGeometry().copy(box))
+    this.bayAttr = {
+      pos: new T.InstancedBufferAttribute(new Float32Array(MAX_BAYS * 3), 3),
+      col: new T.InstancedBufferAttribute(new Float32Array(MAX_BAYS * 3), 3),
+    }
+    bayGeo.setAttribute('aPos', this.bayAttr.pos)
+    bayGeo.setAttribute('aCol', this.bayAttr.col)
+    bayGeo.instanceCount = 0
+    this.bays = add(this.host, new T.Mesh(bayGeo, m(new T.ShaderMaterial({ vertexShader: BAY_VS, fragmentShader: TINT_FS, uniforms: fogU }))))
+
+    this.upsShell = add(this.host, new T.Mesh(box, m(new T.MeshBasicMaterial({ color: 0x0c1a20 }))))
+    this.upsShell.add(new T.LineSegments(this.slabEdges.geometry, m(new T.LineBasicMaterial({ color: 0x2aa9c4, transparent: true, opacity: 0.6 }))))
+    this.upsMat = m(new T.MeshBasicMaterial({ color: 0x3ad07a }))
+    this.upsBar = add(this.host, new T.Mesh(g(new T.BoxGeometry(1, 1, 1).translate(0, 0.5, 0)), this.upsMat))
+    this.spark = add(this.host, new T.Mesh(g(new T.OctahedronGeometry(0.45)), m(new T.MeshBasicMaterial({ color: 0xff3b2e, ...additive }))))
+    this.spark.visible = false
+
+    // ------------------------------------------------ network
+    const nV = MAX_ARCS * ARC_SEG * 2
+    const arcGeo = g(new T.BufferGeometry())
+    for (const [k, n] of [['position', 3], ['aS', 1], ['aCol', 3], ['aA', 1], ['aDash', 1]] as const) {
+      this.arcAttr[k] = new T.BufferAttribute(new Float32Array(nV * n), n)
+      arcGeo.setAttribute(k, this.arcAttr[k])
+    }
+    arcGeo.setDrawRange(0, 0)
+    this.arcs = add(this.net, new T.LineSegments(arcGeo, m(new T.ShaderMaterial({ vertexShader: LINE_VS, fragmentShader: LINE_FS, uniforms: fogU, ...additive }))))
+
+    const cap = opts.lite ? PARTICLE_CAP_LITE : PARTICLE_CAP
+    const flowGeo = g(new T.BufferGeometry())
+    for (const [k, n] of [['position', 3], ['aP1', 3], ['aP2', 3], ['aCol', 3], ['aRun', 3]] as const) {
+      this.flowAttr[k] = new T.BufferAttribute(new Float32Array(cap * n), n)
+      flowGeo.setAttribute(k, this.flowAttr[k])
+    }
+    flowGeo.setDrawRange(0, 0)
+    this.flow = add(this.net, new T.Points(flowGeo, m(new T.ShaderMaterial({ vertexShader: FLOW_VS, fragmentShader: DOT_FS, uniforms: { ...fogU, uTime: common.uTime, uPx: this.px }, ...additive }))))
+
+    const ringGeo = g(new T.BufferGeometry())
+    this.ringAttr = new T.BufferAttribute(new Float32Array(8 * 3), 3)
+    ringGeo.setAttribute('position', this.ringAttr)
+    this.ring = add(this.net, new T.LineSegments(ringGeo, m(new T.LineBasicMaterial({ color: 0x5a4fb0, transparent: true, opacity: 0.55 }))))
+    const padBase = g(new T.CircleGeometry(0.75, 6, Math.PI / 2).rotateX(-Math.PI / 2))
+    const padGeo = g(new T.InstancedBufferGeometry().copy(padBase))
+    this.lanAttr = new T.InstancedBufferAttribute(new Float32Array(MAX_LAN * 2), 2)
+    padGeo.setAttribute('aPos', this.lanAttr)
+    padGeo.instanceCount = 0
+    this.lanPads = add(this.net, new T.Mesh(padGeo, m(new T.ShaderMaterial({ vertexShader: PAD_VS, fragmentShader: TINT_FS, uniforms: { ...fogU, uY: { value: -SLAB_T + 0.03 } }, ...additive }))))
+    const mastGeo = g(new T.BufferGeometry())
+    this.mastAttr = new T.BufferAttribute(new Float32Array(6), 3)
+    mastGeo.setAttribute('position', this.mastAttr)
+    this.mast = add(this.net, new T.LineSegments(mastGeo, m(new T.LineBasicMaterial({ color: 0x3fb6d8, transparent: true, opacity: 0.6 }))))
+    this.mastHead = add(this.net, new T.Mesh(g(new T.OctahedronGeometry(0.5)), m(new T.MeshBasicMaterial({ color: 0x6fe7ff, wireframe: true }))))
+    this.mast.visible = this.mastHead.visible = false
+
+    if (!opts.lite) {
+      this.labelBox = document.createElement('div')
+      this.labelBox.className = 'm3-host-labels'
+      this.labelBox.style.cssText = 'position:absolute;inset:0;pointer-events:none;overflow:hidden'
+      root.appendChild(this.labelBox)
+    }
+    this.load()
+    this.timers.push(setInterval(() => this.load('host'), 10_000), setInterval(() => this.load('net'), 60_000))
+  }
+
+  // ------------------------------------------------------------------ data
+  private async load(which: 'host' | 'net' | 'both' = 'both') {
+    if (this.disposed || (which !== 'both' && !this.opts.active())) return
+    const get = async (url: string) => {
+      try {
+        const r = await fetch(url, { cache: 'no-store' })
+        return r.ok ? await r.json() : null
+      } catch {
+        return null
+      }
+    }
+    const [h, n] = await Promise.all([which === 'net' ? null : get('/api/host3d'), which === 'host' ? null : get('/api/net3d')])
+    if (this.disposed) return
+    if (h) this.data = { ...this.data, host: h }
+    if (n) this.data = { ...this.data, net: n }
+    if (h) this.applyHost()
+    if (n || (h && this.data.net)) this.applyNet()
+    if (h || n) this.opts.onData?.(this.data)
+  }
+
+  /** The honeycomb was laid out again (ClusterMap3D's build()): move the slab and the links with it. */
+  setWorld(world: any) {
+    if (world === this.world) return
+    this.world = world
+    this.setVisible(this.show.host, this.show.net)
+    if (!world) return
+    this.slab = slabLayout(world.width, world.height)
+    this.layoutHost()
+    this.applyHost()
+    this.applyNet()
+  }
+
+  /**
+   * The tour's host stop: the slab's back-left corner seen from behind, so the drums, the bay lights and the UPS
+   * stand in front of the honeycomb. `az` is the camera's current turn (the nearest equivalent angle is used, so
+   * the camera doesn't spin round); with the info panel the camera sits a little further out.
+   */
+  hostView(az: number, panel: boolean): { x: number; z: number; dist: number; el: number; az: number } | null {
+    const s = this.slab
+    if (!s) return null
+    const base = Math.PI + 0.45
+    const turn = base + 2 * Math.PI * Math.round((az - base) / (2 * Math.PI))
+    return { x: s.drums[1][0] + 2, z: s.drums[1][1] + 1, dist: panel ? 27 : 31, el: 0.38, az: turn }
+  }
+
+  /** What the overview stop frames: the slab and the drums (width, depth), or null before the first layout. */
+  extent(): { w: number; d: number } | null {
+    return this.slab ? { w: this.slab.extentW, d: this.slab.extentD } : null
+  }
+
+  private layoutHost() {
+    const s = this.slab!
+    this.slabMesh.scale.set(s.w, SLAB_T, s.d)
+    this.slabMesh.position.set(0, -SLAB_T / 2 + this.top.value, 0)
+    this.slabEdges.scale.copy(this.slabMesh.scale)
+    this.slabEdges.position.copy(this.slabMesh.position)
+    this.memBand.scale.set(s.w - 3, SLAB_T * 0.5, 1)
+    this.memBand.position.set(0, -SLAB_T * 0.45, s.z1 + 0.02)
+    this.memTop.scale.set(s.w - 6, 0.75, 1)
+    this.memTop.position.set(0, this.top.value + 0.012, s.z1 - 1.8)
+    s.drums.forEach(([x, z], i) => {
+      this.drums[i].shell.position.set(x, -SLAB_T, z)
+      this.drums[i].fill.position.set(x, -SLAB_T + 0.02, z)
+    })
+    const tp = this.ticks.geometry.attributes.position.array as Float32Array
+    for (let i = 0; i < tp.length / 3; i++) {
+      const d = s.drums[Math.floor(i / (2 * TICKS_PER))]
+      tp.set([d[0], -SLAB_T + DRUM_H, d[1]], i * 3)
+    }
+    this.ticks.geometry.attributes.position.needsUpdate = true
+    const [ux, uz] = s.ups
+    this.upsShell.scale.set(1.1, 1.9, 1.4)
+    this.upsShell.position.set(ux, -SLAB_T + 0.95, uz)
+    this.spark.position.set(s.x1 - 1.2, 0.6, s.z1 - 1.2)
+    // Floor ring for the home network.
+    const o = 1.6
+    const y = -SLAB_T + 0.04
+    const c = [
+      [s.x0 - o, s.z0 - o],
+      [s.x1 + o, s.z0 - o],
+      [s.x1 + o, s.z1 + o],
+      [s.x0 - o, s.z1 + o],
+    ]
+    const r = this.ringAttr.array as Float32Array
+    for (let i = 0; i < 4; i++) {
+      const a = c[i]
+      const b = c[(i + 1) % 4]
+      r.set([a[0], y, a[1], b[0], y, b[1]], i * 6)
+    }
+    this.ringAttr.needsUpdate = true
+    this.ring.geometry.computeBoundingSphere()
+  }
+
+  private applyHost() {
+    const s = this.slab
+    const h = this.data.host
+    if (!s) return
+    const cores: number[] = h?.cpu?.cores ?? []
+    const n = Math.min(MAX_CORES, cores.length)
+    const pts = rimPoints(s, n)
+    const a = this.rimAttr.array as Float32Array
+    pts.forEach((p, i) => a.set([p.x, p.z, p.rot, p.len], i * 4))
+    for (let i = 0; i < n; i++) this.coreTarget[i] = cores[i]
+    this.rimAttr.needsUpdate = true
+    this.rim.geometry.instanceCount = n
+    this.cpuTarget = h?.cpu?.busy ?? 0
+    const mem = memorySplit(h?.memory)
+    this.memTarget = mem ? { apps: mem.apps, cache: mem.cache } : { apps: 0, cache: 0 }
+    const disks: any[] = h?.disks ?? []
+    this.drums.forEach((d, i) => {
+      const disk = disks[i]
+      d.fillTarget = Math.max(0.02, Math.min(1, (disk?.used_percent ?? 0) / 100))
+      d.mat.color.setRGB(...DISK_COL[diskTone(disk?.used_percent)])
+    })
+    // Ticks: read (cyan) and write (lavender) per drum, density by rate (1 KB/s .. 200 MB/s, log).
+    const tk = this.tickAttr.array as Float32Array
+    for (let i = 0; i < tk.length / 3; i++) {
+      const disk = disks[Math.floor(i / (2 * TICKS_PER))]
+      const write = tk[i * 3 + 1] > 0.5
+      tk[i * 3 + 2] = logLevel(write ? disk?.write_bytes_per_s : disk?.read_bytes_per_s, 1024, 2e8)
+    }
+    this.tickAttr.needsUpdate = true
+    // RAID bay lights along the back face, left of centre.
+    const lights = bayLights(h?.raid)
+    const pos = this.bayAttr.pos.array as Float32Array
+    const col = this.bayAttr.col.array as Float32Array
+    lights.slice(0, MAX_BAYS).forEach((l, i) => {
+      pos.set([s.bays[0] + i * 0.62, -SLAB_T * 0.5, s.bays[1] - 0.05], i * 3)
+      col.set(l === 'ok' ? [0.25, 0.95, 0.55] : l === 'bad' ? [1, 0.25, 0.2] : [0.08, 0.1, 0.12], i * 3)
+    })
+    this.bayAttr.pos.needsUpdate = this.bayAttr.col.needsUpdate = true
+    this.bays.geometry.instanceCount = Math.min(MAX_BAYS, lights.length)
+    this.upsMode = upsState(h?.ups)
+    this.upsCharge = Math.max(0.03, Math.min(1, (h?.ups?.charge_percent ?? 0) / 100))
+    this.upsShell.visible = this.upsBar.visible = !!this.upsMode
+    this.spark.visible = edacErrors(h?.edac) > 0
+    this.updateLabels()
+  }
+
+  private applyNet() {
+    const s = this.slab
+    const w = this.world
+    if (!s || !w || !this.data.net) return
+    const heights = new Map<string, number>(w.cells.map((c: any, i: number) => [c.pod.uid, w.hTarget[i]]))
+    this.ns = netScene(this.data.net, this.data.host, w.clusters, s, (uid) => heights.get(uid) ?? 0.5)
+    const arcs = this.ns.arcs.slice(0, MAX_ARCS)
+    const A = this.arcAttr
+    const P = A.position.array as Float32Array
+    let v = 0
+    const bez = (a: Arc, k: number, out: number[]) => {
+      const u = 1 - k
+      for (let j = 0; j < 3; j++) out[j] = u * u * a.p0[j] + 2 * u * k * a.p1[j] + k * k * a.p2[j]
+    }
+    const p = [0, 0, 0]
+    const q = [0, 0, 0]
+    const measured = this.data.net.routes_measured !== false
+    for (const a of arcs) {
+      const col = COL[a.kind]
+      const alpha = a.kind === 'allowed' ? 0.16 + 0.12 * a.level : a.kind === 'route' ? (measured ? 0.1 + 0.4 * a.level : 0.22) : 0.3
+      let sLen = 0
+      bez(a, 0, p)
+      for (let i = 0; i < ARC_SEG; i++) {
+        bez(a, (i + 1) / ARC_SEG, q)
+        const len = Math.hypot(q[0] - p[0], q[1] - p[1], q[2] - p[2])
+        for (const [pt, sv] of [[p, sLen], [q, sLen + len]] as const) {
+          P.set(pt, v * 3)
+          A.aS.array[v] = sv
+          ;(A.aCol.array as Float32Array).set(col, v * 3)
+          A.aA.array[v] = alpha
+          A.aDash.array[v] = a.dashed ? 1 : 0
+          v++
+        }
+        sLen += len
+        p[0] = q[0]
+        p[1] = q[1]
+        p[2] = q[2]
+      }
+    }
+    for (const k in A) A[k].needsUpdate = true
+    this.arcs.geometry.setDrawRange(0, v)
+    // Particles: each arc's share of the budget, spread evenly along it; speed in world units per second.
+    const counts = particleCounts(arcs, this.opts.lite)
+    const F = this.flowAttr
+    const cap = (F.position.array as Float32Array).length / 3
+    let n = 0
+    arcs.forEach((a, i) => {
+      const len = Math.hypot(a.p2[0] - a.p0[0], a.p2[2] - a.p0[2]) + Math.abs(a.p1[1] - a.p0[1]) * 1.5 + 1
+      const speed = (a.kind === 'allowed' ? 2.2 : 4 + 8 * a.level) / len
+      const size = a.kind === 'allowed' ? 0.28 : a.kind === 'route' ? 0.36 : 0.32
+      for (let j = 0; j < counts[i] && n < cap; j++, n++) {
+        F.position.array.set(a.p0, n * 3)
+        F.aP1.array.set(a.p1, n * 3)
+        F.aP2.array.set(a.p2, n * 3)
+        F.aCol.array.set(COL[a.kind], n * 3)
+        F.aRun.array.set([(j / counts[i] + i * 0.137) % 1, speed, size], n * 3)
+      }
+    })
+    for (const k in F) F[k].needsUpdate = true
+    this.flow.geometry.setDrawRange(0, n)
+    // LAN devices and the uplink mast.
+    const lan = this.ns.lan.slice(0, MAX_LAN)
+    const la = this.lanAttr.array as Float32Array
+    lan.forEach((l, i) => la.set([l.x, l.z], i * 2))
+    this.lanAttr.needsUpdate = true
+    this.lanPads.geometry.instanceCount = lan.length
+    const mast = this.ns.mast
+    this.mast.visible = this.mastHead.visible = !!mast
+    if (mast) {
+      ;(this.mastAttr.array as Float32Array).set([...mast.foot, ...mast.head])
+      this.mastAttr.needsUpdate = true
+      this.mast.geometry.computeBoundingSphere()
+      this.mastHead.position.set(mast.head[0], mast.head[1], mast.head[2])
+    }
+    this.updateLabels()
+  }
+
+  // ------------------------------------------------------------------ labels
+  private label(i: number, group: 'host' | 'net', html: string, x: number, y: number, z: number, tone = '') {
+    if (!this.labelBox) return
+    let l = this.labels[i]
+    if (!l) {
+      const div = document.createElement('div')
+      div.style.cssText =
+        "position:absolute;left:0;top:0;white-space:nowrap;font:600 11px/1.25 'JetBrains Mono Variable','SF Mono',Menlo,monospace;letter-spacing:.06em;color:#8fe3f5;text-shadow:0 0 3px #000,0 0 8px rgb(0 0 0 / 80%);opacity:0;transition:opacity .5s;will-change:transform,opacity"
+      this.labelBox.appendChild(div)
+      l = this.labels[i] = { div, x, y, z, group, on: true, op: 0 }
+    }
+    if (l.div.innerHTML !== html) l.div.innerHTML = html
+    l.div.style.color = tone === 'warn' ? '#ffc24a' : tone === 'bad' ? '#ff6b5a' : tone === 'net' ? '#b7adff' : '#8fe3f5'
+    Object.assign(l, { x, y, z, group, on: true })
+  }
+
+  private updateLabels() {
+    if (!this.labelBox || !this.slab) return
+    const s = this.slab
+    const h = this.data.host
+    for (const l of this.labels) l.on = false
+    let i = 0
+    if (h) {
+      const cores = h.cpu?.cores?.length ?? 0
+      if (cores) this.label(i++, 'host', `CPU · ${cores} CORES · ${Math.round((h.cpu.busy ?? 0) * 100)} %`, s.x0 + 6, 0.3, s.z1 - 0.4)
+      if (h.memory?.total_bytes)
+        this.label(i++, 'host', `MEMORY · ${bytes(h.memory.apps_bytes)} APPS · ${bytes(h.memory.cache_bytes)} CACHE · ${bytes(h.memory.free_bytes)} FREE`, 0, 0.3, s.z1 - 1.8)
+      ;(h.disks ?? []).slice(0, 3).forEach((d: any, k: number) => {
+        const [x, z] = s.drums[k]
+        this.label(i++, 'host', `${d.mount} ${d.used_percent != null ? Math.round(d.used_percent) : '—'} %`, x, -SLAB_T + DRUM_H + 0.5, z, diskTone(d.used_percent))
+      })
+      const lights = bayLights(h.raid)
+      if (lights.length)
+        this.label(i++, 'host', `RAID ${lights.filter((x) => x === 'ok').length}/${lights.length}`, s.bays[0] + 1.5, -SLAB_T * 0.15, s.z0, lights.includes('bad') ? 'bad' : '')
+      if (this.upsMode)
+        this.label(i++, 'host', `UPS ${Math.round(h.ups.charge_percent ?? 0)} %${this.upsMode === 'mains' ? '' : ' · ON BATTERY'}`, s.ups[0], -SLAB_T + 2.4, s.ups[1], this.upsMode === 'mains' ? '' : this.upsMode === 'low' ? 'bad' : 'warn')
+      if (edacErrors(h.edac)) this.label(i++, 'host', `ECC ERRORS ${edacErrors(h.edac)}`, s.x1 - 1.2, 1.4, s.z1 - 1.2, 'bad')
+    }
+    const ns = this.ns
+    if (ns?.mast && h?.nic) this.label(i++, 'net', `LAN ↓ ${rate(h.nic.rx_bytes_per_s)} ↑ ${rate(h.nic.tx_bytes_per_s)}`, ns.mast.head[0], ns.mast.head[1] + 0.9, ns.mast.head[2])
+    for (const l of ns?.lan ?? []) this.label(i++, 'net', l.name.toUpperCase(), l.x, -SLAB_T + 0.6, l.z, 'net')
+    for (const l of this.labels) if (!l.on) l.div.style.opacity = '0'
+  }
+
+  // ------------------------------------------------------------------ per frame
+  private show = { host: true, net: true }
+  setVisible(host: boolean, net: boolean) {
+    this.show = { host, net }
+    this.host.visible = host && !!this.world
+    this.net.visible = net && !!this.world
+  }
+
+  /** Ease the values towards the data and place the labels. No allocations. */
+  update(dt: number, camera: any, w: number, h: number, labelFar: number) {
+    this.px.value = h / (2 * Math.tan((camera.fov * Math.PI) / 360))
+    this.cpu.value = ease(this.cpu.value, this.cpuTarget, 1.5, dt)
+    this.memU.apps.value = ease(this.memU.apps.value, this.memTarget.apps, 1.5, dt)
+    this.memU.cache.value = ease(this.memU.cache.value, this.memTarget.cache, 1.5, dt)
+    const n = this.rim.geometry.instanceCount
+    let moved = false
+    for (let i = 0; i < n; i++) {
+      const next = ease(this.coreVal[i], this.coreTarget[i], 2, dt)
+      if (Math.abs(next - this.coreVal[i]) > 1e-4) moved = true
+      this.coreVal[i] = next
+    }
+    if (moved) this.valAttr.needsUpdate = true
+    for (const d of this.drums) {
+      d.fillH = ease(d.fillH, d.fillTarget, 1.2, dt)
+      d.fill.scale.set(1, Math.max(0.001, d.fillH * (DRUM_H - 0.04)), 1)
+    }
+    const t = this.common.uTime.value
+    if (this.upsBar.visible) {
+      const [ux, uz] = this.slab!.ups
+      this.upsBar.scale.set(0.32, 1.6 * this.upsCharge, 1.44)
+      this.upsBar.position.set(ux + 0.2, -SLAB_T + 0.15, uz)
+      const pulse = this.upsMode === 'mains' ? 1 : 0.55 + 0.45 * Math.sin(t * 4)
+      if (this.upsMode === 'mains') this.upsMat.color.setRGB(0.2, 0.75, 0.45)
+      else if (this.upsMode === 'low') this.upsMat.color.setRGB(pulse, 0.2 * pulse, 0.15 * pulse)
+      else this.upsMat.color.setRGB(pulse, 0.65 * pulse, 0.15 * pulse)
+    }
+    if (this.spark.visible) {
+      const k = 0.8 + 0.4 * Math.abs(Math.sin(t * 5))
+      this.spark.scale.set(k, k, k)
+      this.spark.rotation.y = t * 2
+    }
+    if (this.mastHead.visible) this.mastHead.rotation.y = t * 0.8
+    this.placeLabels(camera, w, h, labelFar)
+  }
+
+  private placeLabels(camera: any, w: number, h: number, labelFar: number) {
+    for (const l of this.labels) {
+      if (!l.on) continue
+      const shown = l.group === 'host' ? this.host.visible : this.net.visible
+      let op = 0
+      if (shown) {
+        this.v.set(l.x, l.y, l.z).project(camera)
+        if (this.v.z <= 1 && Math.abs(this.v.x) <= 1.1 && Math.abs(this.v.y) <= 1.1) {
+          const x = (this.v.x * 0.5 + 0.5) * w
+          const y = (-this.v.y * 0.5 + 0.5) * h
+          l.div.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -100%)`
+          this.v.set(l.x, l.y, l.z)
+          op = Math.max(0, Math.min(0.9, 1.3 - camera.position.distanceTo(this.v) / labelFar))
+        }
+      }
+      if (Math.abs(op - l.op) > 0.02) {
+        l.op = op
+        l.div.style.opacity = op.toFixed(2)
+      }
+    }
+  }
+
+  dispose() {
+    this.disposed = true
+    for (const t of this.timers) clearInterval(t)
+    this.scene.remove(this.host, this.net)
+    for (const g of this.geos) g.dispose()
+    for (const m of this.mats) m.dispose()
+    this.labelBox?.remove()
+    this.labels = []
+  }
+}

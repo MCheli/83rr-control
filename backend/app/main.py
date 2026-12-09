@@ -21,6 +21,7 @@ from .incidents import IncidentBoard
 from .mcp_server import mount as mount_mcp
 from .routes_data import data_router
 from .routes_incidents import incidents_router
+from .scene3d import Scene3D
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -87,6 +88,17 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     @app.get("/api/map")
     def cluster_map() -> dict:
         return board().map()
+
+    # The 3D map's host and network layers (scene3d.py).
+    app.state.scene3d = Scene3D(app.state.dashboard, app.state.data.os)
+
+    @app.get("/api/host3d")
+    def host3d() -> dict:
+        return app.state.scene3d.host3d()
+
+    @app.get("/api/net3d")
+    def net3d() -> dict:
+        return app.state.scene3d.net3d()
 
     # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
     register_auth(app)

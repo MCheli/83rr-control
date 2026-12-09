@@ -29,6 +29,8 @@ import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, 
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
+import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
+import { SLAB_T } from '~/utils/map3dHost'
 
 const props = defineProps<{
   namespaces: any[]
@@ -77,17 +79,32 @@ const alertItems = shallowRef<Record<string, NsAlert[]>>({})
 // Argo CD's deploy history (/api/deploys), for the panel's "last deploy" and what it changed.
 const deploys = shallowRef<any[]>([])
 // The tour stop the info panel is about: a namespace, or null for an overview stop. A new key fades it in again.
-const infoStop = ref<{ ns: string | null; key: number } | null>(null)
+const infoStop = ref<{ ns: string | null; key: number; host?: boolean } | null>(null)
 const infoNow = ref(Date.now())
 const info = computed(() => {
   const s = infoStop.value
   if (!s || props.lite) return null
+  if (s.host) return { kind: 'host' as const }
   if (s.ns == null) return clusterInfo({ ...(props.map ?? {}), namespaces: props.namespaces }, { deploys: deploys.value, alertsByNs: alertsByNs.value })
   const ns = (props.namespaces ?? []).find((x: any) => x.name === s.ns)
   if (!ns) return null
   return namespaceInfo(ns, { deploys: deploys.value, alerts: alertItems.value[s.ns] ?? [], alertCount: alertsByNs.value[s.ns] ?? 0, nowMs: infoNow.value })
 })
 const agoIso = (iso: string | null | undefined) => ago(iso, infoNow.value)
+
+// The host and network layers in this same scene (utils/map3dLayers.ts: the chassis slab under the honeycomb,
+// the uplink and the links between apps). The page can switch each off (remembered); the kiosk shows both.
+let layers: SceneLayers | null = null
+const layerData = shallowRef<LayerData>({ host: null, net: null })
+const LAYERS_KEY = 'map3d.layers'
+const layerShow = ref({ host: true, net: true })
+function toggleLayer(k: 'host' | 'net') {
+  layerShow.value = { ...layerShow.value, [k]: !layerShow.value[k] }
+  layers?.setVisible(layerShow.value.host, layerShow.value.net)
+  try {
+    localStorage.setItem(LAYERS_KEY, JSON.stringify(layerShow.value))
+  } catch {}
+}
 
 // ------------------------------------------------------------------ shaders (as on the ambient slide)
 // aNs: the namespace's index; uSel the shown namespace's (-1 none), uSelAmt how far the others are dimmed (0..1).
@@ -472,6 +489,7 @@ function build() {
     anchors,
   }
   recolour(true)
+  layers?.setWorld(built)
   frameField()
 }
 
@@ -509,9 +527,13 @@ function rippleTo(ns: string | null, x: number, z: number) {
 function frameField() {
   if (!built || !camera) return
   const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2))
-  overviewDist = (Math.max(built.width / camera.aspect, built.height) / (2 * tanHalf)) * 1.05 + 8
+  // The overview frames the host layer's slab and drums too.
+  const ext = layers?.extent()
+  const fw = Math.max(built.width, ext?.w ?? 0)
+  const fh = Math.max(built.height, ext?.d ?? 0)
+  overviewDist = (Math.max(fw / camera.aspect, fh) / (2 * tanHalf)) * 1.05 + 8
   const freeAspect = camera.aspect * (1 - panelFrac())
-  overviewDistPanel = (Math.max(built.width / freeAspect, built.height) / (2 * tanHalf)) * 1.05 + 8
+  overviewDistPanel = (Math.max(fw / freeAspect, fh) / (2 * tanHalf)) * 1.05 + 8
   common.uFogRange.value.set(overviewDist * 0.9, overviewDist * 2.4)
   floorMat.uniforms.uFar.value = overviewDist * 1.6
   if (stopIdx < 0) {
@@ -559,9 +581,9 @@ function applyShift() {
 }
 
 let panelKey = 0
-function setInfoStop(ns: string | null) {
+function setInfoStop(ns: string | null, host = false) {
   infoNow.value = Date.now()
-  infoStop.value = { ns, key: ++panelKey }
+  infoStop.value = { ns, key: ++panelKey, host }
 }
 function toggleTour() {
   if (touring.value) return stopTour()
@@ -611,9 +633,12 @@ function advance(dt: number) {
     if (k !== stopIdx) {
       stopIdx = k
       const c = tourStop(k)
-      trackName.value = c ? c.ns.name : null
-      setInfoStop(c ? c.ns.name : null)
+      // Every other overview stop is the host layer's: the slab's back corner with the drums, bay lights and UPS.
+      const host = !c && k % 10 === 5 && layerShow.value.host ? layers?.hostView(goal.az, !props.lite) : null
+      trackName.value = c ? c.ns.name : host ? 'THE R630' : null
+      setInfoStop(c ? c.ns.name : null, !!host)
       if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
+      else if (host) Object.assign(goal, host)
       else Object.assign(goal, { x: 0, z: 0, dist: props.lite ? overviewDist : overviewDistPanel, el: 0.88 })
       rippleTo(c ? c.ns.name : null, c ? c.x : 0, c ? c.z : 0)
     }
@@ -905,6 +930,10 @@ function frame(now: number) {
   place()
   placeOutline(selEdges, props.selectedUid)
   placeOutline(hoverEdges, hoverUid !== props.selectedUid ? hoverUid : null)
+  if (layers) {
+    layers.setWorld(built)
+    layers.update(dt, camera, viewW, viewH, overviewDist * 1.5)
+  }
   renderer.render(scene, camera)
   placeLabels()
   frames++
@@ -995,7 +1024,22 @@ onMounted(() => {
   const floor = new THREE.Mesh(floorGeo, floorMat)
   floor.rotation.x = -Math.PI / 2
   floor.scale.set(1200, 1200, 1)
+  // The honeycomb stands on the host layer's slab, so the floor grid runs at the slab's foot.
+  floor.position.y = -SLAB_T
   scene.add(floor)
+  if (!props.kiosk) {
+    try {
+      const saved = JSON.parse(localStorage.getItem(LAYERS_KEY) || 'null')
+      if (saved && typeof saved === 'object') layerShow.value = { host: saved.host !== false, net: saved.net !== false }
+    } catch {}
+  }
+  layers = new SceneLayers(THREE, scene, common, el, {
+    lite: !!props.lite,
+    active: () => running,
+    onData: (d) => (layerData.value = d),
+    ripple: floorMat.uniforms.uRipple,
+  })
+  layers.setVisible(layerShow.value.host, layerShow.value.net)
 
   // A kiosk is there to be watched, so it tours whatever the motion setting of its browser.
   calm = !props.kiosk && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
@@ -1044,6 +1088,8 @@ onBeforeUnmount(() => {
   io?.disconnect()
   if (!renderer) return
   clearBuilt()
+  layers?.dispose()
+  layers = null
   for (const g of [prism, prismEdges, padBase, ringBase, beamBaseGeo, markerGeo, floorGeo]) g?.dispose()
   for (const m of Object.values(mats)) m.dispose()
   floorMat?.dispose()
@@ -1117,6 +1163,14 @@ defineExpose({ resetView, toggleTour })
         {{ fullscreen ? 'Exit full screen' : 'Full screen' }}
       </button>
     </div>
+    <Map3DLayerKey
+      v-if="!lite"
+      :show-host="layerShow.host"
+      :show-net="layerShow.net"
+      :kiosk="kiosk"
+      :measured="layerData.net ? layerData.net.routes_measured : null"
+      @toggle="toggleLayer"
+    />
     <!-- The auto tour's info panel: what this stop is and how it is doing, readable from across the room. -->
     <Transition name="m3-info" mode="out-in">
       <aside v-if="info && infoStop" :key="infoStop.key" class="m3-info" :class="{ low: !kiosk && !fullscreen, bare: kiosk || fullscreen, sel: info.kind === 'ns' }" aria-live="polite">
@@ -1160,6 +1214,7 @@ defineExpose({ resetView, toggleTour })
             </template>
           </div>
         </template>
+        <Map3DHostInfo v-else-if="info.kind === 'host'" :host="layerData.host" :net="layerData.net" />
         <template v-else>
           <div class="cap">THE WHOLE SERVER · AUTO TOUR</div>
           <div class="title">{{ info.title }}</div>
