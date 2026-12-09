@@ -1,0 +1,209 @@
+// Layout and helpers for the cluster map's 3D view (components/ClusterMap3D.vue). Pure functions, so they
+// can be unit tested. Ported from the ambient display's Cluster 3D slide (MCheli/ambient-display,
+// web/hexmap.js), with this page's /api/map field names.
+
+import { cellCenter, spiral } from './honeycomb.ts'
+
+/** Tallest and shortest column, in world units (a hexagon has radius 1). */
+export const HEIGHT_MAX = 6
+export const HEIGHT_MIN = 0.22
+
+/** Column height for memory position t (0..1 on the log memory scale); null = no data. */
+export function columnHeight(t: number | null): number {
+  return t == null ? HEIGHT_MIN : HEIGHT_MIN + 0.3 + t * (HEIGHT_MAX - HEIGHT_MIN - 0.3)
+}
+
+/** Biggest namespaces first, then by name: the same order as the 2D map, so both views read alike. */
+export function sortNamespaces<T extends { name: string; pods: unknown[] }>(namespaces: T[]): T[] {
+  return [...namespaces].sort((a, b) => b.pods.length - a.pods.length || a.name.localeCompare(b.name))
+}
+
+export interface PackOptions {
+  gapX?: number
+  gapY?: number
+  captionH?: number
+  textWidth?: (name: string) => number
+}
+
+export interface Packed<N> {
+  width: number
+  height: number
+  clusters: { ns: N; cells: { pod: any; cx: number; cy: number }[] }[]
+}
+
+/** One hex spiral per namespace, packed into rows of the given width that share a baseline. */
+export function pack<N extends { name: string; pods: any[] }>(namespaces: N[], size: number, width: number, opts: PackOptions = {}): Packed<N> {
+  const { gapX = size * 0.9, gapY = size * 0.4, captionH = 0, textWidth = () => 0 } = opts
+  const pad = size * 1.12
+  const items = namespaces.map((ns) => {
+    const centers = spiral(ns.pods.length).map(([q, r]) => cellCenter(q, r, size))
+    const xs = centers.map((c) => c[0])
+    const ys = centers.map((c) => c[1])
+    const minX = Math.min(...xs) - pad
+    const minY = Math.min(...ys) - pad
+    const hexW = Math.max(...xs) - Math.min(...xs) + 2 * pad
+    const hexH = Math.max(...ys) - Math.min(...ys) + 2 * pad
+    const w = Math.max(hexW, textWidth(ns.name) + size * 0.4)
+    return { ns, centers, minX, minY, hexW, hexH, w, h: hexH + captionH }
+  })
+  const rows: { items: typeof items; w: number }[] = []
+  for (const it of items) {
+    const row = rows[rows.length - 1]
+    if (row && row.w + gapX + it.w <= width) {
+      row.items.push(it)
+      row.w += gapX + it.w
+    } else rows.push({ items: [it], w: it.w })
+  }
+  const clusters: Packed<N>['clusters'] = []
+  let y = 0
+  for (const row of rows) {
+    const rowH = Math.max(...row.items.map((it) => it.h))
+    let x = (width - row.w) / 2
+    for (const it of row.items) {
+      const top = y + rowH - it.h
+      const ox = x + (it.w - it.hexW) / 2 - it.minX
+      const oy = top - it.minY
+      clusters.push({ ns: it.ns, cells: it.ns.pods.map((pod, i) => ({ pod, cx: it.centers[i][0] + ox, cy: it.centers[i][1] + oy })) })
+      x += it.w + gapX
+    }
+    y += rowH + gapY
+  }
+  return { clusters, width, height: Math.max(0, y - gapY) }
+}
+
+export interface Cell {
+  pod: any
+  x: number
+  z: number
+}
+export interface Cluster3D<N> {
+  ns: N
+  cells: Cell[]
+  x: number
+  z: number
+  radius: number
+}
+export interface World<N> {
+  width: number
+  height: number
+  clusters: Cluster3D<N>[]
+}
+
+/** The honeycomb packed with hexagon radius 1 into roughly a 4:3 field, centred on the origin (x, z). */
+export function worldLayout<N extends { name: string; pods: any[] }>(namespaces: N[]): World<N> {
+  const opts: PackOptions = { gapX: 1.6, gapY: 1.6, captionH: 0.6, textWidth: (name) => Math.min(6, name.length * 0.32) }
+  const list = namespaces.filter((ns) => ns.pods.length)
+  let best: (Packed<N> & { score: number }) | null = null
+  for (let w = 16; w <= 140; w += 2) {
+    const p = pack(list, 1, w, opts)
+    const score = Math.abs(Math.log((p.height || 1) / w / 0.75))
+    if (!best || score < best.score) best = { ...p, score }
+  }
+  const ox = best!.width / 2
+  const oz = best!.height / 2
+  return {
+    width: best!.width,
+    height: best!.height,
+    clusters: best!.clusters.map((c) => {
+      const cells = c.cells.map((cell) => ({ pod: cell.pod, x: cell.cx - ox, z: cell.cy - oz }))
+      const x = cells.reduce((s, q) => s + q.x, 0) / cells.length
+      const z = cells.reduce((s, q) => s + q.z, 0) / cells.length
+      const radius = Math.max(1.2, ...cells.map((q) => Math.hypot(q.x - x, q.z - z) + 1))
+      return { ns: c.ns, cells, x, z, radius }
+    }),
+  }
+}
+
+/** Tour stops in order of interest: failing first, then not ready, then alerts, then biggest by memory. */
+export function cameraStops<N extends { name: string; pods: any[] }>(clusters: Cluster3D<N>[], alerts: Record<string, number> = {}): Cluster3D<N>[] {
+  const score = (c: Cluster3D<N>) => {
+    const bad = c.ns.pods.filter((p) => p.health === 'bad').length
+    const warn = c.ns.pods.filter((p) => p.health === 'warn').length
+    const mem = c.ns.pods.reduce((s, p) => s + (p.memory_bytes || 0), 0)
+    return bad * 1e15 + warn * 1e14 + (alerts[c.ns.name] || 0) * 1e13 + mem
+  }
+  return [...clusters].sort((a, b) => score(b) - score(a))
+}
+
+export interface AlertLike {
+  epoch?: number | null
+  title?: string | null
+  message?: string | null
+  tags?: string[] | null
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** The words an alert may use for a namespace: its name, its apps and its workloads. */
+export function namespaceWords(ns: { name: string; apps?: string[] | null; pods?: any[] }): string[] {
+  const workloads = (ns.pods ?? []).map((p) => p.owner?.split('/').slice(1).join('/') || p.name).filter(Boolean)
+  return [...new Set([ns.name, ...(ns.apps ?? []), ...workloads])]
+}
+
+/**
+ * Namespace -> how many alerts since `since` (epoch seconds) mention it (its name, an app or a workload in it,
+ * as a whole word, three letters or more). ntfy alerts aren't tagged with a namespace, so a mention is the best
+ * link there is. Same rule as the ambient display's slide.
+ */
+export function alertCounts(alerts: AlertLike[], namespaces: { name: string; apps?: string[] | null; pods?: any[] }[], since: number): Record<string, number> {
+  const texts = alerts
+    .filter((a) => (a.epoch ?? 0) >= since)
+    .map((a) => [a.title ?? '', a.message ?? '', (a.tags ?? []).join(' ')].join(' ').toLowerCase())
+  const out: Record<string, number> = {}
+  for (const ns of namespaces) {
+    const pats = namespaceWords(ns)
+      .filter((w) => w.length >= 3)
+      .map((w) => new RegExp(`(?<![\\w-])${escapeRe(w.toLowerCase())}(?![\\w-])`))
+    const n = texts.filter((t) => pats.some((p) => p.test(t))).length
+    if (n) out[ns.name] = n
+  }
+  return out
+}
+
+/** A CSS colour from the map ('#rrggbb' or 'rgb(r, g, b)') as 0..1 floats. */
+export function cssRgb(c: string): [number, number, number] {
+  const m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(c)
+  if (m) return [Number(m[1]) / 255, Number(m[2]) / 255, Number(m[3]) / 255]
+  const h = c.replace('#', '')
+  const full = h.length === 3 ? h.split('').map((x) => x + x).join('') : h
+  const n = parseInt(full.slice(0, 6), 16)
+  if (Number.isNaN(n)) return [0.14, 0.15, 0.18]
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+}
+
+/**
+ * Where a ray first hits a pod column (a vertical cylinder of radius r standing on y = 0 with height h), or null.
+ * Columns are hexagonal prisms; a cylinder just inside them is close enough for picking.
+ */
+export function rayColumn(
+  o: [number, number, number],
+  d: [number, number, number],
+  cx: number,
+  cz: number,
+  r: number,
+  h: number,
+): number | null {
+  let best: number | null = null
+  const ox = o[0] - cx
+  const oz = o[2] - cz
+  const a = d[0] * d[0] + d[2] * d[2]
+  if (a > 1e-12) {
+    const b = 2 * (ox * d[0] + oz * d[2])
+    const c = ox * ox + oz * oz - r * r
+    const disc = b * b - 4 * a * c
+    if (disc >= 0) {
+      const t = (-b - Math.sqrt(disc)) / (2 * a)
+      const y = o[1] + t * d[1]
+      if (t > 0 && y >= 0 && y <= h) best = t
+    }
+  }
+  if (Math.abs(d[1]) > 1e-12) {
+    const t = (h - o[1]) / d[1]
+    if (t > 0) {
+      const x = ox + t * d[0]
+      const z = oz + t * d[2]
+      if (x * x + z * z <= r * r && (best == null || t < best)) best = t
+    }
+  }
+  return best
+}
