@@ -93,6 +93,13 @@ test('alerts count for a namespace when they name it, an app or a workload in it
   assert.deepEqual(alertCounts(alerts, list, now - 86_400), { media: 2, monitoring: 1 })
 })
 
+test('alertCounts: a namespace label decides where a Grafana alert counts', () => {
+  const now = 1_700_000_000
+  const list = [{ name: 'media', apps: ['plex'], pods: [] }, { name: 'monitoring', apps: ['grafana'], pods: [] }]
+  const alerts = [{ epoch: now - 60, title: 'k3s pod restarting', message: 'Labels:\n - namespace = media', tags: ['grafana'] }]
+  assert.deepEqual(alertCounts(alerts, list, now - 86_400), { media: 1 })
+})
+
 test('column heights run from the shortest stub to the tallest column', () => {
   assert.equal(columnHeight(null), HEIGHT_MIN)
   assert.ok(Math.abs(columnHeight(1) - HEIGHT_MAX) < 1e-9)
