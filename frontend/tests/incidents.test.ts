@@ -55,6 +55,16 @@ test('phone list: still firing first, then by priority and age; low priority and
   assert.equal(out.more, 0)
 })
 
+test('phone reviewed list: newest incident first, capped, with the total', () => {
+  // Reviewed in one batch (same review time), so the incident's own age decides the order.
+  const list = Array.from({ length: 10 }, (_, n) => inc(`r${n}`, 10 - n, { status: 'ignored' }))
+  for (const i of list) i.triage!.set_at = '2026-12-09T12:00:00Z'
+  const out = phoneTriage(list, NOW, 8)
+  assert.deepEqual(out.reviewed.slice(0, 2).map((i) => i.id), ['r9', 'r8'])
+  assert.equal(out.reviewed.length, 8)
+  assert.equal(out.reviewedTotal, 10)
+})
+
 test('phone list is capped and says how many more', () => {
   const list = Array.from({ length: 12 }, (_, n) => inc(`i${n}`, n / 10))
   const out = phoneTriage(list, NOW, 8)
