@@ -9,7 +9,7 @@ export interface Issue {
 export function useHealth() {
   const summary = useApi<any>('/api/summary', { interval: 15_000 })
   const host = useApi<any>('/api/host')
-  const alerts = useApi<any>('/api/alerts')
+  const incidents = useIncidents(1)
   const now = useNow()
 
   const issues = computed<Issue[]>(() => {
@@ -38,10 +38,8 @@ export function useHealth() {
     if (hd?.ups && (!hd.ups.up || hd.ups.on_battery)) out.push({ tone: 'bad', text: hd.ups.up ? 'UPS on battery' : 'UPS not reporting', to: '/infrastructure' })
     for (const r of hd?.raid ?? []) if (r.disks_failed) out.push({ tone: 'bad', text: `RAID ${r.device}: ${r.disks_failed} disk failed`, to: '/infrastructure' })
     if (hd?.edac?.uncorrectable) out.push({ tone: 'bad', text: 'Uncorrectable ECC memory errors', to: '/infrastructure' })
-    // Incidents (failure + later recovery grouped) still open whose last message is under an hour old.
-    const recentHigh = groupAlerts(alerts.data.value?.alerts ?? []).filter(
-      (g) => !g.resolved && g.maxPriority >= 4 && now.value / 1000 - g.latest.epoch < 3600,
-    )
+    // Incidents (failure + later recovery grouped) still firing, not reviewed, last message under an hour old.
+    const recentHigh = recentHighIncidents(incidents.list.value, now.value)
     if (recentHigh.length) out.push({ tone: 'warn', text: `${recentHigh.length} high-priority alert${recentHigh.length > 1 ? 's' : ''} in the last hour`, to: '/alerts' })
     return out.sort((x, y) => (x.tone === y.tone ? 0 : x.tone === 'bad' ? -1 : 1))
   })

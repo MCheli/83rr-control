@@ -37,10 +37,11 @@ from sqlalchemy import create_engine
 
 from . import signing
 from .actions_api import ACTIONS, NAME, ActionsClient
-from .alerts import ALERTS_DESCRIPTION, AlertsError, NtfyReader, alerts_recent
+from .alerts import ALERTS_DESCRIPTION, AlertsError, NtfyReader, alerts_recent, ntfy_since
 from .auth import AuthSettings
 from .dashboard import Dashboard
 from .data import METRICS, RANGES, BadRequest, DataBoard
+from .incidents import STATUS_HELP, STATUSES, IncidentBoard, TriageError
 from .vendor.mcp_oauth import OAuthConfig, OAuthStore, current_email, current_token, mount_mcp
 
 log = logging.getLogger(__name__)
@@ -60,7 +61,9 @@ alerts_recent reads the alerts that reach Mark's phone (ntfy, last 72 hours). Th
 tools (control_sync, control_restart, control_rollback, control_resume_autosync) go through \
 the control-actions service with the caller's email: only allowlisted apps, every request \
 audited (control_audit). Actions start and return at once with status "pending"; \
-control_audit_entry(audit_id) shows how they finished.\
+control_audit_entry(audit_id) shows how they finished. alerts_triage_list shows alert \
+incidents (90 days) with their review status and note; alerts_triage_set records what an \
+incident was and how it was checked (audited like the other writes).\
 """
 
 AUDITED = (
@@ -70,6 +73,7 @@ AUDITED = (
     "{audit_id, status, detail}; status is \"pending\" while the health gate runs, so check "
     "control_audit_entry(audit_id) for the outcome."
 )
+MAX_TRIAGE_BYTES = 60_000
 
 
 def _env(name: str, default: str = "") -> str:
@@ -99,7 +103,8 @@ def _via() -> str:
 
 
 def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
-                 ntfy: NtfyReader | None, tz: ZoneInfo) -> MCPServer:
+                 ntfy: NtfyReader | None, tz: ZoneInfo,
+                 incidents: IncidentBoard | None = None) -> MCPServer:
     server = MCPServer(name="83rr-control", instructions=INSTRUCTIONS)
 
     async def read(fn, *args) -> dict:
@@ -230,6 +235,90 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
         server.add_tool(alerts_recent_tool, name="alerts_recent",
                         description=ALERTS_DESCRIPTION.strip(), annotations=READ)
 
+    # ---- alert triage ---------------------------------------------------------
+
+    if incidents is not None:
+        max_days = data.settings.history_days
+
+        def since_epoch(value: str | None) -> float:
+            raw = (value or "7d").strip()
+            try:
+                out = ntfy_since(raw, tz)
+            except AlertsError as exc:
+                raise ToolError("since must be a duration like 12h, 3d or 30d, a unix time, or "
+                                "an ISO date/time like 2026-12-05T06:00") from exc
+            if not out.isdigit():
+                raise ToolError("since must be a duration, a unix time or an ISO date/time")
+            return max(float(out), incidents.clock() - max_days * 86400)
+
+        def statuses(value: str | list[str] | None) -> list[str] | None:
+            if value is None or value == "":
+                return None
+            items = value if isinstance(value, list) else str(value).split(",")
+            items = [s.strip().lower() for s in items if s and s.strip()]
+            bad = [s for s in items if s not in STATUSES]
+            if bad:
+                raise ToolError(f"status must be among {', '.join(STATUSES)} (got {bad[0]})")
+            return items or None
+
+        async def alerts_triage_list(since: str = "7d", status: str | list[str] | None = None,
+                                     include_reviewed: bool = False, source: str | None = None,
+                                     limit: int = 50) -> dict[str, Any]:
+            start = since_epoch(since)
+            lim = max(1, min(int(limit or 50), 200))
+            out = await anyio.to_thread.run_sync(lambda: incidents.listing(
+                start, status=statuses(status), include_reviewed=include_reviewed,
+                source=source or None, limit=lim, max_alerts=10))
+            while (len(json.dumps(out, ensure_ascii=False, default=str).encode())
+                   > MAX_TRIAGE_BYTES and len(out["incidents"]) > 1):
+                out["incidents"] = out["incidents"][: len(out["incidents"]) * 3 // 4]
+                out["cut_to_fit"] = (f"answer capped at about {MAX_TRIAGE_BYTES // 1000} KB; "
+                                     "narrow since/status/source or lower limit")
+            out["returned"] = len(out["incidents"])
+            return out
+
+        async def alerts_triage_set(incident_id: str, status: str, note: str | None = None
+                                    ) -> dict[str, Any]:
+            email = current_email()
+            via = _via()
+            try:
+                return await anyio.to_thread.run_sync(
+                    lambda: incidents.set(email, incident_id, status, note, via, max_days))
+            except TriageError as exc:
+                raise ToolError(f"{exc.detail} (HTTP {exc.http})") from exc
+
+        server.add_tool(alerts_triage_list, annotations=READ, description=(
+            "Alert incidents with their triage state, from the control page's own 90-day alert "
+            "store (every ntfy push to topic homelab, so older than ntfy's 72 hours). An "
+            "incident groups an alert, its repeats and the recovery that answers it (cron "
+            "failed/recovered, Uptime Kuma Down/Up, Grafana FIRING/RESOLVED with the same rule "
+            "and labels, UPS lost/connected); its id is the ntfy id of its first alert. "
+            + STATUS_HELP + " Each incident has status, triage (note, set_by, via, set_at, "
+            "audit_id and the history of changes, or null if never triaged), recovered "
+            "(a recovery push arrived), recovery_id, needs_review (recovered but still open), "
+            "reviewed (resolved or ignored), refired_after_review, review_label, state "
+            "(firing, recovered, or quiet = no recovery and nothing for 24 h), max_priority, "
+            "source, first_at/last_at (UTC) and its newest alerts (up to 10). "
+            "since: a duration (12h, 3d, 30d; default 7d), a unix time or an ISO date/time "
+            "(US Eastern unless it has an offset), at most 90 days back. status: one status or "
+            "a list/comma list to return only those. include_reviewed: false (default) leaves "
+            "out resolved and ignored incidents unless status asks for them. source: opensearch, "
+            "uptime-kuma, grafana, cron, dependency-track, watchtower, ups, contact-form or "
+            "other. limit 1-200 (default 50). Needing attention first. Read-only."))
+        server.add_tool(alerts_triage_set, annotations=WRITE, description=(
+            "Set the triage status and note of one alert incident, so Mark can see what "
+            "happened. incident_id: the incident's id or the ntfy id of any alert in it "
+            "(from alerts_triage_list or alerts_recent). status: open, investigating, "
+            "resolved or ignored. " + STATUS_HELP + " note (up to 1,000 characters; required "
+            "for resolved and ignored): say what happened, the cause or why it no longer "
+            "matters, and how you checked it (e.g. 'kuma-push-ark failed while the ARK pod "
+            "restarted for the image bump at 02:20; recovered on the next run, checked the "
+            "cron log and the pod's restart time'). Never mark an incident resolved without "
+            "checking. Runs through the control-actions service as the signed-in user and is "
+            "written to its audit log (control_audit, action alert-triage) with the reason "
+            "prefixed by how you are connected. Returns the stored record with its history "
+            "and audit_id."))
+
     # ---- action service -----------------------------------------------------
 
     async def call(method: str, path: str, body: dict | None = None,
@@ -323,7 +412,7 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
 def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings,
           actions: ActionsClient, *, engine=None, identity_fetcher=None,
           ntfy: NtfyReader | None = None, agent_key_sha256: str | None = None,
-          agent_email: str | None = None):
+          agent_email: str | None = None, incidents: IncidentBoard | None = None):
     """Mount /mcp and its authorization server on `app`; None when sign-in isn't configured."""
     if not cfg.configured or _env("CONTROL_MCP_ENABLED", "true").lower() == "false":
         log.info("MCP connector off (Google sign-in not configured)")
@@ -354,5 +443,5 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         db = _env("CONTROL_MCP_DB", "/var/lib/control/mcp_oauth.db")
         engine = create_engine(f"sqlite:///{db}")
     store = OAuthStore(engine, table_prefix="mcp_oauth_")
-    server = build_server(dashboard, data, actions, ntfy, tz)
+    server = build_server(dashboard, data, actions, ntfy, tz, incidents)
     return mount_mcp(app, server, config, store)

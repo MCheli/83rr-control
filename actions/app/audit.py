@@ -2,6 +2,9 @@
 
 Rows are inserted once per request and later updated only to record the
 outcome of the health gate (result/detail/finished_at); nothing is deleted.
+Alert triage (status + note per incident, set from the control page or its
+MCP connector) is kept here too: each change writes its audit row ("alert-triage"),
+the current record and a history row in one transaction.
 The nonce table remembers every signed request's nonce so a captured request
 cannot be replayed, even across a restart.
 """
@@ -30,7 +33,33 @@ CREATE TABLE IF NOT EXISTS nonces (
     nonce TEXT PRIMARY KEY,
     ts    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS triage (
+    incident_id TEXT PRIMARY KEY,
+    status      TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    set_by      TEXT NOT NULL,
+    via         TEXT NOT NULL DEFAULT '',
+    set_at      TEXT NOT NULL,
+    audit_id    INTEGER NOT NULL,
+    title       TEXT NOT NULL DEFAULT '',
+    source      TEXT NOT NULL DEFAULT '',
+    alert_ids   TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS triage_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    from_status TEXT NOT NULL,
+    note        TEXT NOT NULL DEFAULT '',
+    set_by      TEXT NOT NULL,
+    via         TEXT NOT NULL DEFAULT '',
+    set_at      TEXT NOT NULL,
+    audit_id    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS triage_history_incident ON triage_history (incident_id, id);
 """
+
+TRIAGE_STATUSES = ("open", "investigating", "resolved", "ignored")
 
 
 def _iso(ts: float | None = None) -> str:
@@ -97,6 +126,105 @@ class AuditLog:
                 "SELECT * FROM audit ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
         return [_row(r) for r in rows]
+
+    # ---- alert triage --------------------------------------------------
+    # One transaction writes the audit row, the current record and its history row,
+    # so no triage change exists without its audit entry.
+
+    def triage_set(self, user: str, incident_id: str, status: str, note: str, via: str,
+                   reason: str, title: str, source: str, alert_ids: list[str]) -> dict:
+        at = _iso()
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._db.execute(
+                    "SELECT status FROM triage WHERE incident_id = ?", (incident_id,)
+                ).fetchone()
+                before = row["status"] if row else "open"
+                params = {"incident_id": incident_id, "status": status, "from_status": before,
+                          "title": title[:120], "source": source}
+                detail = f"{before} → {status}: {title}"
+                cur = self._db.execute(
+                    "INSERT INTO audit (at, user, app, action, params, reason, result, detail,"
+                    " finished_at) VALUES (?, ?, 'alerts', 'alert-triage', ?, ?, 'ok', ?, ?)",
+                    (at, user[:200], json.dumps(params, sort_keys=True)[:2000], reason[:500],
+                     detail[:2000], at),
+                )
+                aid = int(cur.lastrowid)
+                self._db.execute(
+                    "INSERT INTO triage (incident_id, status, note, set_by, via, set_at, audit_id,"
+                    " title, source, alert_ids) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    " ON CONFLICT (incident_id) DO UPDATE SET status = excluded.status,"
+                    " note = excluded.note, set_by = excluded.set_by, via = excluded.via,"
+                    " set_at = excluded.set_at, audit_id = excluded.audit_id,"
+                    " title = excluded.title, source = excluded.source,"
+                    " alert_ids = excluded.alert_ids",
+                    (incident_id, status, note, user[:200], via[:80], at, aid, title[:200],
+                     source[:40], json.dumps(alert_ids[:200])),
+                )
+                self._db.execute(
+                    "INSERT INTO triage_history (incident_id, status, from_status, note, set_by,"
+                    " via, set_at, audit_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (incident_id, status, before, note, user[:200], via[:80], at, aid),
+                )
+                self._db.execute("COMMIT")
+            except Exception:
+                self._db.execute("ROLLBACK")
+                raise
+        return self.triage_get(incident_id) or {}
+
+    def triage_get(self, incident_id: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM triage WHERE incident_id = ?", (incident_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            hist = self._db.execute(
+                "SELECT * FROM triage_history WHERE incident_id = ? ORDER BY id DESC",
+                (incident_id,),
+            ).fetchall()
+        return _triage(row, hist)
+
+    def triage_list(self, since: str | None = None, limit: int = 2000) -> list[dict]:
+        limit = max(1, min(int(limit), 5000))
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM triage WHERE set_at >= ? ORDER BY set_at DESC LIMIT ?",
+                (since or "", limit),
+            ).fetchall()
+            ids = [r["incident_id"] for r in rows]
+            hist: dict[str, list] = {i: [] for i in ids}
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                for h in self._db.execute(
+                    f"SELECT * FROM triage_history WHERE incident_id IN"
+                    f" ({','.join('?' * len(chunk))}) ORDER BY id DESC",
+                    chunk,
+                ).fetchall():
+                    hist[h["incident_id"]].append(h)
+        return [_triage(r, hist[r["incident_id"]]) for r in rows]
+
+
+def _triage(row: sqlite3.Row, hist: list[sqlite3.Row]) -> dict:
+    return {
+        "incident_id": row["incident_id"],
+        "status": row["status"],
+        "note": row["note"],
+        "set_by": row["set_by"],
+        "via": row["via"],
+        "set_at": row["set_at"],
+        "audit_id": row["audit_id"],
+        "title": row["title"],
+        "source": row["source"],
+        "alert_ids": json.loads(row["alert_ids"] or "[]"),
+        "history": [
+            {"status": h["status"], "from_status": h["from_status"], "note": h["note"],
+             "set_by": h["set_by"], "via": h["via"], "set_at": h["set_at"],
+             "audit_id": h["audit_id"]}
+            for h in hist
+        ],
+    }
 
 
 def _row(row: sqlite3.Row) -> dict:

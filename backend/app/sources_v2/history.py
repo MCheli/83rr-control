@@ -21,10 +21,14 @@ from pathlib import Path
 from typing import Any
 
 from .. import views
+from ..incidents import alert_record
 
 log = logging.getLogger(__name__)
 
 KINDS = ("alert", "deploy", "restart")
+# Kinds whose stored copy is refreshed while the source still has the row (ntfy's
+# 72 h), so rows stored before a field was added (alert source, full message) fill in.
+REFRESH_KINDS = ("alert",)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -57,17 +61,32 @@ class EventStore:
         return cls(path)
 
     def add(self, kind: str, rows: list[tuple[str, float, str | None, dict]]) -> int:
-        """Insert (key, ts, app, data) rows; existing keys are left alone."""
+        """Insert (key, ts, app, data) rows and return how many are new; existing keys are
+        left alone, except REFRESH_KINDS, whose data is brought up to date."""
         if not rows:
             return 0
+        values = [(kind, k, ts, app, json.dumps(d, default=str)) for k, ts, app, d in rows]
         with self._lock:
-            before = self._conn.total_changes
-            self._conn.executemany(
-                "INSERT OR IGNORE INTO events (kind, key, ts, app, data) VALUES (?, ?, ?, ?, ?)",
-                [(kind, k, ts, app, json.dumps(d, default=str)) for k, ts, app, d in rows],
-            )
+            before = self.count_all(kind)
+            if kind in REFRESH_KINDS:
+                self._conn.executemany(
+                    "INSERT INTO events (kind, key, ts, app, data) VALUES (?, ?, ?, ?, ?) "
+                    "ON CONFLICT (kind, key) DO UPDATE SET data = excluded.data "
+                    "WHERE events.data != excluded.data",
+                    values,
+                )
+            else:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO events (kind, key, ts, app, data) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    values,
+                )
             self._conn.commit()
-            return self._conn.total_changes - before
+            return self.count_all(kind) - before
+
+    def count_all(self, kind: str) -> int:
+        cur = self._conn.execute("SELECT count(*) FROM events WHERE kind = ?", (kind,))
+        return int(cur.fetchone()[0])
 
     def query(self, kind: str, since: float, limit: int = 2000) -> list[dict]:
         with self._lock:
@@ -108,7 +127,7 @@ def _epoch(value: str | None) -> float | None:
 def alert_rows(messages: list[dict]) -> list[tuple]:
     rows = []
     for msg in messages:
-        a = views.alert_view(msg)
+        a = alert_record(msg)
         if a["id"] and a["epoch"]:
             rows.append((a["id"], float(a["epoch"]), None, a))
     return rows

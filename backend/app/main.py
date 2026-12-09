@@ -17,8 +17,10 @@ from .auth import register as register_auth
 from .config import settings
 from .dashboard import Dashboard
 from .data import DataBoard
+from .incidents import IncidentBoard
 from .mcp_server import mount as mount_mcp
 from .routes_data import data_router
+from .routes_incidents import incidents_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -77,10 +79,14 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
     register_auth(app)
 
+    # Alert incidents + triage (stored by the action service, so every change is audited).
+    app.state.incidents = IncidentBoard(app.state.data, lambda: app.state.actions_client)
+    app.include_router(incidents_router(app.state.incidents, app.state.data.settings.history_days))
+
     # The MCP connector (control.markcheli.com/mcp); off until sign-in is configured.
     if mcp:
         mount_mcp(app, app.state.dashboard, app.state.data, app.state.auth_settings,
-                  app.state.actions_client)
+                  app.state.actions_client, incidents=app.state.incidents)
 
     @app.get("/api/{rest:path}", include_in_schema=False)
     def api_not_found(rest: str) -> JSONResponse:
