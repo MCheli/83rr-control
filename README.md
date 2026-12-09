@@ -147,6 +147,9 @@ descriptions live in `frontend/utils/namespaceDescriptions.ts` (every
 namespace on the server; a new one gets a generic line until it is added
 there) and also show in the pod details panel.
 
+![Kiosk info panel at a namespace with alerts](docs/screenshots/kiosk/kiosk-info-alerts-1920x1080.png)
+![Kiosk info panel at an overview stop](docs/screenshots/kiosk/kiosk-info-cluster-1920x1080.png)
+
 **Mode cycle.** Alongside the camera tour the kiosk steps through the colour
 modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
 Health, Network, Health, Restarts, Health, Since deploy), in 3D: about 4
