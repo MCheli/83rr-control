@@ -124,7 +124,9 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
     async def control_summary() -> dict[str, Any]:
         """Overall homelab health at a glance: Argo CD app counts by sync and health, pods
         (not ready, restarting, total restarts), host CPU/memory and fullest disk, and alert
-        counts for the last 24 hours. Start here. Read-only."""
+        counts for the last 24 hours. Restarts within 15 minutes of the node booting don't
+        count as restarting once the pod is ready again (boot_restarted counts those pods).
+        Start here. Read-only."""
         return await read(dashboard.summary)
 
     @server.tool(annotations=READ)

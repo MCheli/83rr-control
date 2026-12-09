@@ -4,7 +4,8 @@
 // web/slides/server3d.js), with the camera under the user's control and an optional auto tour.
 //   height        memory in use (log scale)
 //   colour        whatever the page's metric buttons pick (the 2D map's colours)
-//   pulsing ring  restarts at the column's foot: faster pulse = more restarts
+//   pulsing ring  a pod restarting now (the API's `restarting`, which leaves out the restarts a node
+//                 boot causes); in the Restarts colour view every pod that ever restarted; faster = more
 //   beam          a light beam up from a pod that's not ready (amber) or failing (red)
 //   ◆ marker      over a namespace that alerts mentioned in the last 24 h
 // three.js r170 is vendored in vendor/three (MIT). Nuxt loads this component (and three.js with it) only
@@ -13,7 +14,8 @@
 import * as THREE from '../vendor/three/three.module.min.js'
 import { bytes } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
-import { alertCounts, cameraStops, columnHeight, cssRgb, rayColumn, sortNamespaces, worldLayout, type Cell, type Cluster3D } from '~/utils/map3d'
+import { alertCounts, cameraStops, columnHeight, cssRgb, rayColumn, ringed, sortNamespaces, worldLayout, type Cell, type Cluster3D } from '~/utils/map3d'
+import { KIOSK_IDLE_MS } from '~/utils/mapView'
 
 const props = defineProps<{
   namespaces: any[]
@@ -23,6 +25,11 @@ const props = defineProps<{
   selectedUid: string | null
   /** Phone or other small device: fewer pixels drawn, no HUD key. */
   lite?: boolean
+  /** Kiosk page: always tours, and picks the tour up again after a minute without input. */
+  kiosk?: boolean
+  /** Offer the Full screen button (the browser has the Fullscreen API). */
+  canFullscreen?: boolean
+  fullscreen?: boolean
 }>()
 const emit = defineEmits<{
   select: [pod: any]
@@ -30,6 +37,7 @@ const emit = defineEmits<{
   deselect: []
   hover: [pod: any | null, clientX: number, clientY: number]
   unsupported: []
+  fullscreen: []
 }>()
 
 const root = ref<HTMLElement | null>(null)
@@ -201,7 +209,10 @@ function layoutKey(list: any[]) {
 
 function clearBuilt() {
   if (!built) return
+  // Only the pods on screen now: replaced pods' heights would pile up over days on a kiosk.
+  heightsByUid.clear()
   built.cells.forEach((c, i) => heightsByUid.set(c.pod.uid, built!.aH[i]))
+  labelOp.clear()
   for (const a of built.anchors) labelOp.set(a.c.ns.name, a.op)
   for (const o of built.objects) scene.remove(o)
   for (const g of built.geos) g.dispose()
@@ -274,8 +285,9 @@ function build() {
     add(new THREE.Mesh(g, mats.pad))
   }
 
-  // Restart rings: two expanding rings per pod that has restarted; the pulse speeds up with the count.
-  const restarting = cells.filter((c) => c.pod.restarts > 0)
+  // Restart rings: two expanding rings per pod that is restarting (every pod that has restarted in the
+  // Restarts view); the pulse speeds up with the count.
+  const restarting = cells.filter((c) => ringed(c.pod, props.metric))
   if (restarting.length) {
     const m = restarting.length * 2
     const rp = new Float32Array(m * 2)
@@ -454,8 +466,15 @@ function focusPod(uid: string | null) {
   Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(goal.dist, 22), el: Math.max(0.45, Math.min(goal.el, 0.75)) })
 }
 
+// Kiosk: the tour picks up again a minute after the last tap, drag or scroll.
+let lastInput = 0
+function touched() {
+  lastInput = performance.now()
+}
+
 function advance(dt: number) {
   sim += dt
+  if (props.kiosk && !touring.value && !pointers.size && performance.now() - lastInput > KIOSK_IDLE_MS) toggleTour()
   if (touring.value) {
     tourClock += dt
     const k = Math.floor(tourClock / FOCUS_S)
@@ -587,6 +606,7 @@ let hoverUid: string | null = null
 let panMode = false
 
 function onPointerDown(e: PointerEvent) {
+  touched()
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY })
   ;(e.target as HTMLElement).setPointerCapture?.(e.pointerId)
   dragMoved = 0
@@ -646,6 +666,7 @@ function onPointerMove(e: PointerEvent) {
   }
 }
 function onPointerUp(e: PointerEvent) {
+  touched()
   const wasClick = pointers.size === 1 && dragMoved < 4 && e.button === 0
   pointers.delete(e.pointerId)
   if (pointers.size < 2) pinch = null
@@ -657,6 +678,7 @@ function onPointerUp(e: PointerEvent) {
 }
 function onWheel(e: WheelEvent) {
   e.preventDefault()
+  touched()
   if (touring.value) stopTour()
   follow = 3
   zoomBy(Math.exp(e.deltaY * 0.0012))
@@ -797,7 +819,8 @@ onMounted(() => {
   floor.scale.set(1200, 1200, 1)
   scene.add(floor)
 
-  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) touring.value = false
+  // A kiosk is there to be watched, so it tours whatever the motion setting of its browser.
+  if (!props.kiosk && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) touring.value = false
   resize()
   build()
   if (props.selectedUid) focusPod(props.selectedUid)
@@ -856,7 +879,7 @@ watch(
       const byUid = new Map(list.flatMap((ns: any) => ns.pods.map((p: any) => [p.uid, p])))
       const changed = built.cells.some((c) => {
         const p = byUid.get(c.pod.uid)
-        return p.health !== c.pod.health || p.restarts !== c.pod.restarts
+        return p.health !== c.pod.health || p.restarts !== c.pod.restarts || p.restarting !== c.pod.restarting
       })
       if (!changed) {
         const mem = makeScale(list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((x: any) => x != null), 'memory')
@@ -873,7 +896,14 @@ watch(
     countAlerts()
   },
 )
-watch(() => props.metric, () => recolour())
+// Into or out of the Restarts view the rings change (raw counts there, `restarting` elsewhere).
+watch(
+  () => props.metric,
+  (m, prev) => {
+    if (built && built.cells.some((c) => ringed(c.pod, m) !== ringed(c.pod, prev))) build()
+    else recolour()
+  },
+)
 watch(() => props.selectedUid, (uid) => focusPod(uid))
 
 defineExpose({ resetView, toggleTour })
@@ -887,13 +917,16 @@ defineExpose({ resetView, toggleTour })
       <template v-if="touring">AUTO TOUR ▸ {{ trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
       <template v-else>DRAG TO TURN · {{ lite ? 'PINCH' : 'SCROLL' }} TO ZOOM · {{ lite ? 'TAP' : 'CLICK' }} A COLUMN</template>
     </div>
-    <div class="m3-ctrl">
+    <div v-if="!kiosk" class="m3-ctrl">
       <button :class="{ on: touring }" :aria-pressed="touring" @click="toggleTour">{{ touring ? 'Stop tour' : 'Auto tour' }}</button>
       <button @click="resetView">Reset view</button>
+      <button v-if="canFullscreen" :class="{ on: fullscreen }" :aria-pressed="!!fullscreen" :title="fullscreen ? 'Exit full screen (Esc)' : 'Full screen'" @click="emit('fullscreen')">
+        {{ fullscreen ? 'Exit full screen' : 'Full screen' }}
+      </button>
     </div>
     <div v-if="!lite" class="m3-hud m3-key">
       <span><i>▮</i>height = memory (log scale)</span>
-      <span><i style="color: #ff5a3c">◎</i>pulsing ring = restarts</span>
+      <span><i style="color: #ff5a3c">◎</i>{{ metric === 'restarts' ? 'pulsing ring = restarts (all time)' : 'pulsing ring = restarting now' }}</span>
       <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
       <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
     </div>
