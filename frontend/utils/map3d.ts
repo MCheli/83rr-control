@@ -172,6 +172,87 @@ export function alertCounts(alerts: AlertLike[], namespaces: { name: string; app
   return out
 }
 
+/** One alert as the namespace panel lists it (the ambient display's Cluster 3D slide shows the same). */
+export interface NsAlert {
+  title: string
+  state: 'firing' | 'recovered' | 'quiet'
+  first: number
+  last: number
+  back: number | null
+  count: number
+  review: string | null
+  note: string | null
+}
+
+export const NS_ALERTS_MAX = 3
+const STATE_RANK: Record<string, number> = { firing: 0, quiet: 1, recovered: 2 }
+// Grafana titles start with "🚨 [FIRING:2]" or "✅ [RESOLVED]", which would contradict the state shown beside them.
+const GRAFANA_PREFIX = /^\W*\[(firing(:\d+)?|resolved)\]\s*/i
+const clip = (s: unknown, n: number) => {
+  const t = String(s ?? '').split(/\s+/).filter(Boolean).join(' ')
+  return t.length <= n ? t : `${t.slice(0, n - 1).trimEnd()}…`
+}
+
+/**
+ * Namespace -> its alert incidents (from /api/alerts/incidents) active since `since`: still firing first, then
+ * newest, with the triage status and note once someone reviewed it. Matched like alertCounts: a Grafana namespace
+ * label if the alerts carry one, else the namespace's name, apps or workloads as whole words.
+ */
+export function alertLists(
+  incidents: any[],
+  namespaces: { name: string; apps?: string[] | null; pods?: any[] }[],
+  since: number,
+): Record<string, NsAlert[]> {
+  const items = incidents
+    .filter((inc) => (inc.last_epoch ?? 0) >= since)
+    .map((inc) => {
+      const sub: any[] = inc.alerts ?? []
+      const text = [inc.title ?? '', ...sub.map((a) => `${a.title ?? ''} ${a.message ?? ''} ${(a.tags ?? []).join(' ')}`)].join(' ').toLowerCase()
+      const status = inc.status ?? 'open'
+      const item: NsAlert = {
+        title: clip(String(inc.title || 'Alert').replace(GRAFANA_PREFIX, '').replace(' Homelab alerts', ''), 100) || 'Alert',
+        state: inc.state === 'recovered' || inc.state === 'quiet' ? inc.state : 'firing',
+        first: inc.first_epoch ?? inc.last_epoch ?? 0,
+        last: inc.last_epoch ?? 0,
+        back: sub.find((a) => a.recovery)?.epoch ?? null,
+        count: Number(inc.failures || inc.count || 1),
+        review: status === 'open' ? null : status,
+        note: clip(inc.triage?.note, 160) || null,
+      }
+      const own = new Set([...text.matchAll(/\bnamespace\s*[=:]\s*([a-z0-9][a-z0-9-]*)/g)].map((m) => m[1]))
+      return { text, own, item }
+    })
+  const out: Record<string, NsAlert[]> = {}
+  for (const ns of namespaces) {
+    const pats = namespaceWords(ns)
+      .filter((w) => w.length >= 3)
+      .map((w) => new RegExp(`(?<![\\w-])${escapeRe(w.toLowerCase())}(?![\\w-])`))
+    const hits = items.filter((x) => (x.own.size ? x.own.has(ns.name) : pats.some((p) => p.test(x.text)))).map((x) => x.item)
+    if (hits.length) out[ns.name] = hits.sort((a, b) => (STATE_RANK[a.state] ?? 1) - (STATE_RANK[b.state] ?? 1) || b.last - a.last)
+  }
+  return out
+}
+
+const REVIEW_WORD: Record<string, string> = { investigating: 'being looked at', resolved: 'reviewed: resolved', ignored: 'reviewed: ignored' }
+const clockAt = (s: number) => new Date(s * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+const agoS = (s: number, nowS: number) => {
+  const m = Math.max(0, Math.round((nowS - s) / 60))
+  return m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`
+}
+
+/** "FIRING" + "since 9:25 PM (2 h ago) · 6×", "RECOVERED" + "9:25 PM → 9:27 PM"; quiet = no recovery seen. */
+export function alertWhen(a: NsAlert, nowS = Date.now() / 1000): { word: string; when: string } {
+  const n = a.count > 1 ? ` · ${a.count}×` : ''
+  if (a.state === 'recovered')
+    return { word: 'RECOVERED', when: `${a.back && a.back > a.first ? `${clockAt(a.first)} → ${clockAt(a.back)}` : agoS(a.back || a.last, nowS)}${n}` }
+  if (a.state === 'quiet') return { word: 'NOT RECOVERED', when: `last ${clockAt(a.last)} (${agoS(a.last, nowS)})${n}` }
+  return { word: 'FIRING', when: `since ${clockAt(a.first)} (${agoS(a.first, nowS)})${n}` }
+}
+
+export function reviewWord(r: string | null): string | null {
+  return r ? (REVIEW_WORD[r] ?? r) : null
+}
+
 /** A CSS colour from the map ('#rrggbb' or 'rgb(r, g, b)') as 0..1 floats. */
 export function cssRgb(c: string): [number, number, number] {
   const m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(c)

@@ -16,6 +16,7 @@ import {
   type Scale,
 } from '~/utils/honeycomb'
 import { KIOSK_IDLE_MS, KIOSK_RELOAD_MS, VIEW_KEY, initialView, isKiosk, isPhone, viewQuery, type MapView } from '~/utils/mapView'
+import { cycleSchedule, cycles, parseCycle, slotAt, tick, type CycleClock } from '~/utils/kioskCycle'
 
 const REFRESH_MS = 12_000
 
@@ -63,6 +64,63 @@ function onFullscreenChange() {
   fullscreen.value = !!mapTab.value && document.fullscreenElement === mapTab.value
 }
 
+// Mode cycle (utils/kioskCycle.ts): on the kiosk page, and in Full screen while the auto tour is on, the bare map
+// also steps through the colour modes and between 3D and 2D. A tap, drag, scroll or key holds it for a minute, as
+// it does the camera tour, and so does an open details panel. Full screen gives back the user's view and colours
+// when it ends; nothing the cycle shows is remembered on the device.
+const tourOn = ref(false)
+const cycleCfg = computed(() => parseCycle(route.query, webgl.value))
+const schedule = computed(() => cycleSchedule(cycleCfg.value))
+const cycling = computed(() => cycleCfg.value.enabled && cycles(schedule.value) && (kiosk.value || (fullscreen.value && tourOn.value)))
+// The 3D scene stays alive (hidden, not drawing) under the 2D phase instead of being rebuilt every few minutes.
+const keep3d = computed(() => cycling.value && webgl.value && schedule.value.some((x) => x.view === '3d'))
+const show3d = computed(() => !!data.value && (view.value === '3d' || keep3d.value))
+watch(show3d, (on) => {
+  if (!on) tourOn.value = false
+})
+let clock: CycleClock = { step: -1, inSlot: 0 }
+const cycleInSlot = ref(0)
+let cycleTimer: ReturnType<typeof setInterval> | undefined
+let lastInput = 0
+let before: { view: MapView; metric: Metric } | null = null
+function onInput() {
+  lastInput = Date.now()
+}
+function applySlot(step: number) {
+  const x = slotAt(schedule.value, step)
+  if (!x) return
+  metric.value = x.metric
+  if (x.view !== view.value) {
+    view.value = x.view
+    hover.value = null
+  }
+}
+function cycleTick() {
+  const next = tick(clock, 1, Date.now() - lastInput < KIOSK_IDLE_MS || !!selectedUid.value, cycleCfg.value.dwellS)
+  if (next.step !== clock.step) applySlot(next.step)
+  clock = next
+  cycleInSlot.value = next.inSlot
+}
+function onCycling(on: boolean) {
+  clearInterval(cycleTimer)
+  cycleTimer = undefined
+  if (on) {
+    before = { view: view.value, metric: metric.value }
+    // The kiosk starts on the first slot; Full screen first keeps what was picked for one slot.
+    clock = { step: kiosk.value ? 0 : -1, inSlot: 0 }
+    cycleInSlot.value = 0
+    if (kiosk.value) applySlot(0)
+    cycleTimer = setInterval(cycleTick, 1000)
+  } else if (before) {
+    if (!kiosk.value) {
+      metric.value = before.metric
+      view.value = webgl.value ? before.view : '2d'
+    }
+    before = null
+  }
+}
+const slotProgress = computed(() => Math.min(1, cycleInSlot.value / cycleCfg.value.dwellS))
+
 async function refresh() {
   try {
     const r = await fetch('/api/map', { cache: 'no-store' })
@@ -81,6 +139,7 @@ function onResize() {
   overlay.value = window.innerWidth < 901
 }
 function onKey(e: KeyboardEvent) {
+  onInput()
   if (e.key === 'Escape') close()
 }
 
@@ -103,6 +162,7 @@ watch(selectedUid, (uid) => {
 let refreshTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
 let reloadTimer: ReturnType<typeof setTimeout> | undefined
+let stopCycleWatch: (() => void) | undefined
 onMounted(() => {
   if (kiosk.value) metric.value = 'health'
   else
@@ -130,12 +190,16 @@ onMounted(() => {
   refreshTimer = setInterval(refresh, REFRESH_MS)
   clockTimer = setInterval(() => (now.value = Date.now()), 5_000)
   if (kiosk.value) reloadTimer = setTimeout(kioskReload, KIOSK_RELOAD_MS)
+  // After the view and WebGL are known, so the first slot isn't overwritten by them.
+  stopCycleWatch = watch(cycling, onCycling, { immediate: true })
 })
 onBeforeUnmount(() => {
   clearInterval(refreshTimer)
   clearInterval(clockTimer)
   clearTimeout(reloadTimer)
   clearTimeout(closeTimer)
+  clearInterval(cycleTimer)
+  stopCycleWatch?.()
   document.removeEventListener('fullscreenchange', onFullscreenChange)
   window.removeEventListener('resize', onResize)
   window.removeEventListener('keydown', onKey)
@@ -374,7 +438,8 @@ const legendTicks = computed(() => {
 
 // ---------------------------------------------------------------- layout
 
-const size = computed(() => (narrow.value ? 16 : 24))
+// The bare 2D map (kiosk cycle) is looked at from across the room: bigger tiles.
+const size = computed(() => (narrow.value ? 16 : bare.value ? 38 : 24))
 const GAP = 0.9
 
 const clusters = computed(() => {
@@ -493,7 +558,13 @@ function grafana(p: any): string {
 </script>
 
 <template>
-  <div ref="mapTab" class="map-tab" :class="{ split: selected && !narrow && !bare, bare, kiosk }">
+  <div
+    ref="mapTab"
+    class="map-tab"
+    :class="{ split: selected && !narrow && !bare, bare, kiosk }"
+    @pointerdown.capture="onInput"
+    @wheel.capture.passive="onInput"
+  >
     <!-- Glow filter shared by every tile SVG on the page. -->
     <svg width="0" height="0" style="position: absolute" aria-hidden="true">
       <defs>
@@ -540,6 +611,11 @@ function grafana(p: any): string {
       </div>
 
       <div class="legend-row">
+        <!-- Bare map: which colours these are (the metric buttons are hidden), and how long until the next ones. -->
+        <div v-if="bare" class="mode-name">
+          {{ metricInfo.label.toUpperCase() }}<span class="dim"> · {{ view === '3d' ? '3D' : '2D' }}</span>
+          <span v-if="cycling" class="mode-bar" aria-hidden="true"><i :style="{ width: `${(slotProgress * 100).toFixed(1)}%` }" /></span>
+        </div>
         <div class="legend" v-if="metric === 'health'">
           <span class="sw" :style="{ background: STATUS.ok }" /> Healthy {{ counts.ok }}
           <span class="sw" :style="{ background: STATUS.warn }" /> Not ready {{ counts.warn }}
@@ -565,7 +641,8 @@ function grafana(p: any): string {
 
       <div class="map-body">
         <LazyClusterMap3D
-          v-if="view === '3d' && data"
+          v-if="show3d"
+          v-show="view === '3d'"
           :namespaces="data.namespaces"
           :metric="metric"
           :color-of="tileFill"
@@ -575,13 +652,15 @@ function grafana(p: any): string {
           :kiosk="kiosk"
           :can-fullscreen="canFullscreen && !kiosk"
           :fullscreen="fullscreen"
+          :hidden="view !== '3d'"
           @select="select"
           @deselect="close"
           @hover="onHover3d"
           @unsupported="no3d"
           @fullscreen="toggleFullscreen"
+          @touring="tourOn = $event"
         />
-        <div v-else class="honeycomb" @click="onMapClick">
+        <div v-if="view !== '3d' || !data" class="honeycomb" @click="onMapClick">
           <figure v-for="c in clusters" :key="c.name" class="cluster">
             <svg
               :viewBox="c.viewBox"
@@ -620,9 +699,8 @@ function grafana(p: any): string {
           <div v-if="data && !clusters.length" class="dim" style="padding: 24px">No pods to show.</div>
           <div v-if="!data && !fetchError" class="dim" style="padding: 24px">Loading the cluster…</div>
         </div>
-        <!-- Bare map: how fresh the picture is and what needs attention, since nothing else on screen says it.
-             (After the honeycomb: between the 3D view's v-if and the honeycomb's v-else it broke the pair.) -->
-        <div v-if="bare && view === '3d' && data" class="bare-status" :class="{ off: fetchError }">
+        <!-- Bare map: how fresh the picture is and what needs attention, since nothing else on screen says it. -->
+        <div v-if="bare && data" class="bare-status" :class="{ off: fetchError }">
           <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
           <template v-if="fetchError">offline · showing the map from {{ ago(new Date(lastGood ?? lastUpdated ?? now).toISOString(), now) }}</template>
           <template v-else>{{ data.totals.pods }} pods · <b :class="{ bad: counts.bad }">{{ counts.bad }} failing</b> · <b :class="{ warn: counts.warn }">{{ counts.warn }} not ready</b> · updated {{ ago(new Date(lastUpdated ?? now).toISOString(), now) }}</template>
@@ -1368,17 +1446,80 @@ function grafana(p: any): string {
 }
 .map-tab.bare .map-head,
 .map-tab.bare .metric-bar,
-.map-tab.bare .legend-row,
 .map-tab.bare .ranked {
   display: none;
+}
+/* The legend floats at the top in the middle, with the mode's name over it. */
+.map-tab.bare .legend-row {
+  position: absolute;
+  z-index: 3;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(560px, calc(100% - 24px));
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 7px 14px 8px;
+  pointer-events: none;
+  text-align: center;
+  color: #a9eefc;
+  background: rgb(2 12 16 / 72%);
+  border: 1px solid rgb(90 220 255 / 30%);
+  border-radius: 6px;
+}
+.map-tab.bare .legend-what {
+  flex: none;
+  font-size: 11.5px;
+}
+.mode-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #dffbff;
+  text-shadow: 0 0 6px rgb(80 220 255 / 45%);
+}
+.mode-bar {
+  display: inline-block;
+  width: 54px;
+  height: 3px;
+  border-radius: 2px;
+  background: rgb(90 220 255 / 18%);
+  overflow: hidden;
+}
+.mode-bar i {
+  display: block;
+  height: 100%;
+  background: #6fe7ff;
+  transition: width 1s linear;
 }
 .map-tab.bare .map-banner {
   position: absolute;
   z-index: 3;
   left: 12px;
   right: 12px;
-  top: 36px;
+  top: 104px;
   margin: 0;
+}
+/* The bare 2D phase: the honeycomb in the middle of the screen, clear of the legend and the status line. */
+.map-tab.bare .honeycomb {
+  height: 100%;
+  overflow: hidden;
+  box-sizing: border-box;
+  align-content: center;
+  justify-content: center;
+  padding: 96px 32px 52px;
+  gap: 14px 30px;
+}
+.map-tab.bare .cluster figcaption {
+  font-size: 14px;
+  max-width: 220px;
 }
 .map-tab.bare .map-body {
   display: block;
