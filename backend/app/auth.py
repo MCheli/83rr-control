@@ -6,9 +6,20 @@ signature against Google's published keys, issuer, audience (our client id),
 expiry, `email_verified`, the nonce, and the email against the allowlist.
 
 The session is a signed cookie (HMAC-SHA256, CONTROL_SESSION_SECRET):
-HttpOnly, Secure, SameSite=Lax, 12 h. It carries a random CSRF token that
-every POST must send back in X-CSRF-Token. Read-only endpoints don't look at
-the session at all; /api/actions/* and /api/audit (actions_api.py) require it.
+HttpOnly, Secure, SameSite=Lax, Path=/, host-only, persistent (Max-Age) for
+30 days and sliding: /api/me, which the page loads on every open and polls
+every minute, re-issues it with a fresh 30 days once it is a day old, up to 90
+days after the Google sign-in. A persistent cookie is what keeps an iPhone
+(Safari or a home-screen web app, which has its own cookie jar) signed in
+after the app is closed. The allowlist is re-checked on every request. It
+carries a random CSRF token (kept across renewals) that every POST must send
+back in X-CSRF-Token. Read-only endpoints don't look at the session at all;
+/api/actions/* and /api/audit (actions_api.py) require it.
+
+Sign-in is a same-window top-level navigation (<a href="/auth/login">, no
+popup), and state, nonce and the PKCE verifier travel in the signed cp_oauth
+cookie, so the round trip through Google comes back to the window (or iOS
+web app) that started it.
 
 Configuration (Secret control-page-auth): CONTROL_GOOGLE_CLIENT_ID,
 CONTROL_GOOGLE_CLIENT_SECRET, CONTROL_ALLOWED_EMAILS, CONTROL_SESSION_SECRET;
@@ -33,7 +44,7 @@ from urllib.parse import urlencode
 
 import httpx
 import jwt
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -48,6 +59,7 @@ GOOGLE_ISSUERS = ("https://accounts.google.com", "accounts.google.com")
 SESSION_COOKIE = "cp_session"
 OAUTH_COOKIE = "cp_oauth"
 OAUTH_TTL = 600
+DAY = 24 * 3600
 
 
 def _env(name: str, default: str = "") -> str:
@@ -70,7 +82,14 @@ class AuthSettings:
         )
     )
     session_ttl: int = field(
-        default_factory=lambda: int(_env("CONTROL_SESSION_TTL", str(12 * 3600)))
+        default_factory=lambda: int(_env("CONTROL_SESSION_TTL", str(30 * DAY)))
+    )
+    # Renew once the cookie is this old; never past session_max_age after sign-in.
+    session_renew_after: int = field(
+        default_factory=lambda: int(_env("CONTROL_SESSION_RENEW_AFTER", str(DAY)))
+    )
+    session_max_age: int = field(
+        default_factory=lambda: int(_env("CONTROL_SESSION_MAX_AGE", str(90 * DAY)))
     )
     cookie_secure: bool = field(
         default_factory=lambda: _env("CONTROL_COOKIE_SECURE", "true").lower() != "false"
@@ -213,8 +232,27 @@ def require_csrf(request: Request, sess: dict) -> None:
 
 
 def _cookie(resp, cfg: AuthSettings, name: str, value: str, max_age: int, path: str) -> None:
-    resp.set_cookie(name, value, max_age=max_age, path=path, httponly=True,
+    # Max-Age plus Expires, no Domain (host-only).
+    resp.set_cookie(name, value, max_age=max_age, expires=max_age, path=path, httponly=True,
                     secure=cfg.cookie_secure, samesite="lax")
+
+
+def _set_session(resp, cfg: AuthSettings, sess: dict, now: float) -> dict:
+    """Seal `sess` with a fresh expiry (capped at session_max_age after sign-in) into resp."""
+    expires = min(now + cfg.session_ttl, float(sess.get("i", now)) + cfg.session_max_age)
+    sess = {**sess, "r": int(now), "x": expires}
+    _cookie(resp, cfg, SESSION_COOKIE, seal(cfg.session_secret, "session", sess),
+            max(int(expires - now), 0), "/")
+    return sess
+
+
+def renew_session(resp, cfg: AuthSettings, sess: dict, now: float | None = None) -> dict:
+    """Sliding renewal: re-issue the cookie once it is session_renew_after old."""
+    now = time.time() if now is None else now
+    issued = float(sess.get("r", sess.get("i", 0)))
+    if now - issued < cfg.session_renew_after:
+        return sess
+    return _set_session(resp, cfg, sess, now)
 
 
 def _error_page(status: int, text: str) -> HTMLResponse:
@@ -293,12 +331,10 @@ def page_callback(request: Request, code: str, state: str, error: str):
         "p": str(claims.get("picture", ""))[:500],
         "c": secrets.token_urlsafe(32),
         "i": int(now),
-        "x": now + cfg.session_ttl,
     }
     log.info("signed in: %s", email)
     resp = RedirectResponse("/", status_code=302)
-    _cookie(resp, cfg, SESSION_COOKIE, seal(cfg.session_secret, "session", sess),
-            cfg.session_ttl, "/")
+    _set_session(resp, cfg, sess, now)
     resp.delete_cookie(OAUTH_COOKIE, path="/auth")
     return resp
 
@@ -314,12 +350,14 @@ def logout(request: Request):
 
 
 @router.get("/api/me")
-def me(request: Request) -> dict:
+def me(request: Request, response: Response) -> dict:
     cfg: AuthSettings = request.app.state.auth_settings
+    response.headers["Cache-Control"] = "no-store"
     sess = current_session(request)
     if sess is None:
         return {"signed_in": False, "email": None, "name": None, "picture": None,
                 "csrf_token": None, "configured": cfg.configured}
+    sess = renew_session(response, cfg, sess)
     return {"signed_in": True, "email": sess["e"], "name": sess.get("n") or None,
             "picture": sess.get("p") or None, "csrf_token": sess["c"],
             "expires_at": int(sess["x"]), "configured": True}
