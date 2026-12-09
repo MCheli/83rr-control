@@ -7,8 +7,9 @@
 //   top grid   breathes very softly with the total CPU
 //   DIMM banks memory, right of the CPU: the R630's 24 DIMM slots in two banks of 12, upright; the four real
 //              sticks (4 x 32 GiB, EDAC) fill bottom-up, one after another: apps (orange) / cache (blue) / free
-//   drums      /, /data and /storage, big, centred along the back edge, filled to used % (amber from 85 %, red
-//              from 90 %), with small ticks rising by read / write rate
+//   drums      /, /data and /storage, centred along the back edge, each sized by its capacity (cube root, so the
+//              5 TB array dominates and the 105 GB system disk stays visible), filled to used % (amber from 85 %,
+//              red from 90 %), with small ticks rising by read / write rate
 //   bay lights RAID md0's disks (green active, red failed, dark missing); battery block = UPS charge
 //   red spark  any ECC (EDAC) error
 
@@ -20,6 +21,34 @@ export const SLAB_T = 2.0
 export const DRUM_R = 1.75
 export const DRUM_H = 5.2
 export const DRUM_GAP = 1.0
+/** The smallest drum's size as a share of the largest (radius and height), so a small system disk stays visible. */
+export const DRUM_MIN = 0.4
+
+/** One drum's radius and height (world units). */
+export interface DrumDim {
+  r: number
+  h: number
+}
+
+/**
+ * Each drum's size from its volume's capacity (bytes). The real volumes are about 1 : 10 : 50 (/ 105 GB, /data 1 TB,
+ * /storage 4.96 TB), so the drums scale by the cube root of capacity relative to the largest: radius and height both
+ * by k = cbrt(size / largest), which makes the drums' volumes proportional to the capacities until k reaches
+ * DRUM_MIN, where it stops. The largest drum keeps the full size (DRUM_R x DRUM_H); a volume with no size (missing,
+ * zero or not a number) keeps the old fixed full size.
+ */
+export function drumDims(sizes: (number | null | undefined)[]): DrumDim[] {
+  const ok = (v: number | null | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+  const max = sizes.reduce<number>((t, v) => (ok(v) && v > t ? v : t), 0)
+  return sizes.map((v) => {
+    if (!ok(v)) return { r: DRUM_R, h: DRUM_H }
+    const k = Math.max(DRUM_MIN, Math.min(1, Math.cbrt(v / max)))
+    return { r: DRUM_R * k, h: DRUM_H * k }
+  })
+}
+
+const DRUMS = 3
+const fixedDrums = (): DrumDim[] => Array.from({ length: DRUMS }, () => ({ r: DRUM_R, h: DRUM_H }))
 
 /**
  * Memory: the DIMM slots (two banks of 12, one per CPU socket) and which of them hold a stick. The R630 has four
@@ -60,8 +89,11 @@ export interface Slab {
   x1: number
   z0: number
   z1: number
-  /** Where the three drums stand (x, z), on the floor just behind the middle of the back edge. */
+  /** Where the three drums stand (x, z), on the floor just behind the middle of the back edge, and their sizes. */
   drums: [number, number][]
+  drumDims: DrumDim[]
+  /** The middle of the drum row (x = 0), a full-size drum's distance behind the back edge: the host stop looks here. */
+  drumMid: [number, number]
   /** The UPS block (right of the drums) and the RAID bay strip (its right end, on the back face left of them). */
   ups: [number, number]
   bays: [number, number]
@@ -79,8 +111,11 @@ export interface Slab {
   extentD: number
 }
 
-/** The slab for a honeycomb field of width x height (centred on the origin). */
-export function slabLayout(width: number, height: number): Slab {
+/**
+ * The slab for a honeycomb field of width x height (centred on the origin). `dims`: the drums' sizes (drumDims),
+ * all full size when left out.
+ */
+export function slabLayout(width: number, height: number, dims?: DrumDim[]): Slab {
   const w = Math.max(8, width) + 2 * SLAB_MARGIN
   const d = Math.max(8, height) + 2 * SLAB_MARGIN + FRONT_BAY
   const x0 = -w / 2
@@ -89,14 +124,21 @@ export function slabLayout(width: number, height: number): Slab {
   const z1 = z0 + d
   // Back = -z (the camera starts on the +x/+z side, so the front margin and its DIMMs face it). The drums stand
   // side by side in the middle of the back edge, just behind the slab, so the overview sees them over the honeycomb.
+  // Each drum's front stands DRUM_GAP behind the back edge and DRUM_GAP from the next; the row is centred on x = 0.
+  const dd = fixedDrums().map((f, i) => dims?.[i] ?? f)
   const dz = z0 - DRUM_R - DRUM_GAP
-  const step = 2 * DRUM_R + DRUM_GAP
-  const drums: [number, number][] = [-1, 0, 1].map((i) => [i * step, dz])
-  const ups: [number, number] = [step + DRUM_R + 1.6, dz]
-  const bays: [number, number] = [-step - DRUM_R - 1.0, z0]
+  const row = dd.reduce((t, d) => t + 2 * d.r, 0) + DRUM_GAP * (dd.length - 1)
+  let at = -row / 2
+  const drums: [number, number][] = dd.map((d) => {
+    const p: [number, number] = [at + d.r, z0 - d.r - DRUM_GAP]
+    at += 2 * d.r + DRUM_GAP
+    return p
+  })
+  const ups: [number, number] = [row / 2 + 1.6, dz]
+  const bays: [number, number] = [-row / 2 - 1.0, z0]
   // The overview is centred on the origin, so it frames the farther of the front edge and the drums' back.
   const extentW = w
-  const extentD = 2 * Math.max(z1, -(dz - DRUM_R))
+  const extentD = 2 * Math.max(z1, ...dd.map((d) => -(z0 - DRUM_GAP - 2 * d.r)))
   // Front bay: the CPU on the left, the memory on the right, HW_SEP apart (less on a narrow slab), centred.
   const sep = Math.max(2.5, Math.min(HW_SEP, w - 2 * SLAB_MARGIN - CPU_W - MEM_W))
   const left = -(CPU_W + sep + MEM_W) / 2
@@ -107,7 +149,7 @@ export function slabLayout(width: number, height: number): Slab {
     [cpu[0] - CPU_W / 2 - 0.5, cpu[0] + CPU_W / 2 + 0.5],
     [mem[0] - MEM_W / 2 - 0.5, mem[0] + MEM_W / 2 + 0.5],
   ]
-  return { w, d, x0, x1, z0, z1, drums, ups, bays, dimms: dimmSlots(mem[0], hz), cpu, mem, hw, zMid: (z0 + z1) / 2, extentW, extentD }
+  return { w, d, x0, x1, z0, z1, drums, drumDims: dd, drumMid: [0, dz], ups, bays, dimms: dimmSlots(mem[0], hz), cpu, mem, hw, zMid: (z0 + z1) / 2, extentW, extentD }
 }
 
 /**

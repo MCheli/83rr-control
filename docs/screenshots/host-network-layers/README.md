@@ -44,6 +44,42 @@ Fast soak of this build on the mocked data (60 cycles, as below):
 | JS listeners | 91 | 104 | 110 | 110 | 110 |
 | JS heap (MB) | 9.5 | 11.2 | 13.0 | 13.9 | 15.0 |
 
+## Drums sized by capacity (round 4b, mocked data)
+
+Same local setup as above, with the volumes at their real sizes: `/` 105 GB, `/data` 1.00 TB, `/storage` 4.96 TB
+(roughly 1 : 10 : 50). Each drum's radius and height scale by the cube root of its capacity relative to the
+largest volume (so the drums' volumes follow the capacities), with a floor of 40 % of full size so the system
+disk stays visible. A volume without a size keeps the old fixed size, and one volume alone gets the full size.
+
+| Volume | Size | Cube root of share | Radius | Height |
+|---|---|---|---|---|
+| `/storage` | 4.96 TB | 1.00 | 1.75 | 5.20 (as before) |
+| `/data` | 1.00 TB | 0.59 | 1.03 | 3.05 |
+| `/` | 105 GB | 0.28 → 0.40 (floor) | 0.70 | 2.08 |
+
+The drums stand 1.0 apart and 1.0 behind the slab's back edge, the row centred; the UPS stays 1.6 right of the row
+and the RAID lights end 1.0 left of it, and the RAID label now sits over the middle of the lights. Each drum's label
+sits 0.5 above its own top, the I/O ticks start on its own top, and the fill is the used % of its own height.
+
+| File | What |
+|---|---|
+| `drum-capacity-host-stop-1920x1080.png` | Kiosk host stop: `/storage` dominates, `/data` mid-sized, `/` small but clear, each with its label above it; the info panel's storage table |
+| `drum-capacity-drums-crop.png` | The drums, UPS and RAID lights close up from the host stop |
+| `drum-capacity-closeup-1920x1080.png` | A closer view of the three drums (kiosk, camera moved in by `__map3dLook`) |
+
+Fast soak of this build on the mocked data (60 cycles, as below):
+
+| | start | cycle 1 | cycle 10 | cycle 30 | cycle 60 |
+|---|---|---|---|---|---|
+| live geometries | 25 | 25 | 25 | 25 | 25 |
+| shader programs | 19 | 19 | 19 | 19 | 19 |
+| textures | 1 | 1 | 1 | 1 | 1 |
+| canvases | 1 | 1 | 1 | 1 | 1 |
+| slab labels | 11 | 11 | 11 | 11 | 11 |
+| DOM nodes | 937 | 1003 | 1014 | 1014 | 1014 |
+| JS listeners | 91 | 104 | 110 | 110 | 110 |
+| JS heap (MB) | 9.0 | 10.9 | 13.9 | 14.6 | 15.1 |
+
 ## Frame rate
 
 Kiosk at 1920×1080 in headed Chrome on the Mac mini (Apple M6, 100 Hz display):

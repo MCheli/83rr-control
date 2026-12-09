@@ -21,12 +21,14 @@ import {
   bayLights,
   cpuLayout,
   diskTone,
+  drumDims,
   drumLabel,
   edacErrors,
   logLevel,
   memorySplit,
   slabLayout,
   upsState,
+  type DrumDim,
   type Slab,
 } from './map3dHost.ts'
 import { bytes, rate } from './format.ts'
@@ -174,8 +176,7 @@ varying vec3 vCol; varying float vA;
 void main() {
   float seed = aTick.x;
   float k = fract(uTime * (0.3 + 0.25 * fract(seed * 5.3)) + seed * 13.7);
-  float ang = seed * 41.0, r = ${(DRUM_R * 0.7).toFixed(2)} * fract(seed * 7.1);
-  vec3 p = position + vec3(cos(ang) * r, k * 2.4, sin(ang) * r);
+  vec3 p = position + vec3(0.0, k * 2.4, 0.0);
   vec4 mv = viewMatrix * vec4(p, 1.0);
   gl_Position = projectionMatrix * mv;
   float on = step(fract(seed * 3.7), aTick.z);
@@ -315,7 +316,10 @@ export class SceneLayers {
   private coreTarget = new Float32Array(MAX_CORES)
   private dimms: any
   private dimmAttr: any
-  private drums: { shell: any; fill: any; mat: any; fillH: number; fillTarget: number }[] = []
+  private drums: { shell: any; fill: any; mat: any; fillH: number; fillTarget: number; r: number; h: number }[] = []
+  /** The drums' sizes from the volumes' capacities (drumDims), and a key that changes when they do. */
+  private dims: DrumDim[] | undefined
+  private dimsKey = ''
   private ticks: any
   private tickAttr: any
   private bays: any
@@ -411,11 +415,12 @@ export class SceneLayers {
       uniforms: { ...fogU, uTop: this.top, uTime: common.uTime, uApps: this.memU.apps, uCache: this.memU.cache },
     }))))
 
-    const shellGeo = g(new T.CylinderGeometry(DRUM_R, DRUM_R, DRUM_H, 40, 1, true).translate(0, DRUM_H / 2, 0))
-    const solid = new T.CylinderGeometry(DRUM_R, DRUM_R, DRUM_H, 40, 1).translate(0, DRUM_H / 2, 0)
+    // Unit drums (radius 1, height 1) shared by all three, scaled to each volume's size in layoutHost.
+    const shellGeo = g(new T.CylinderGeometry(1, 1, 1, 40, 1, true).translate(0, 0.5, 0))
+    const solid = new T.CylinderGeometry(1, 1, 1, 40, 1).translate(0, 0.5, 0)
     const capGeo = g(new T.EdgesGeometry(solid, 40))
     solid.dispose()
-    const fillGeo = g(new T.CylinderGeometry(DRUM_R * 0.84, DRUM_R * 0.84, 1, 40, 1).translate(0, 0.5, 0))
+    const fillGeo = g(new T.CylinderGeometry(0.84, 0.84, 1, 40, 1).translate(0, 0.5, 0))
     const shellMat = m(new T.MeshBasicMaterial({ color: 0x0b3a46, ...additive, side: T.DoubleSide, opacity: 0.5 }))
     const capMat = m(new T.LineBasicMaterial({ color: 0x2aa9c4, transparent: true, opacity: 0.6 }))
     for (let i = 0; i < 3; i++) {
@@ -424,7 +429,7 @@ export class SceneLayers {
       const shell = add(this.host, new T.Mesh(shellGeo, shellMat))
       shell.add(new T.LineSegments(capGeo, capMat))
       fill.scale.y = 0.001
-      this.drums.push({ shell, fill, mat, fillH: 0, fillTarget: 0 })
+      this.drums.push({ shell, fill, mat, fillH: 0, fillTarget: 0, r: DRUM_R, h: DRUM_H })
     }
     const tickGeo = g(new T.BufferGeometry())
     const nT = 3 * 2 * TICKS_PER
@@ -578,7 +583,7 @@ export class SceneLayers {
     this.world = world
     this.setVisible(this.show.host, this.show.net)
     if (!world) return
-    this.slab = slabLayout(world.width, world.height)
+    this.slab = slabLayout(world.width, world.height, this.dims)
     this.layoutHost()
     this.applyHost()
     this.applyNet()
@@ -594,7 +599,7 @@ export class SceneLayers {
     if (!s) return null
     const base = Math.PI + 0.35
     const turn = base + 2 * Math.PI * Math.round((az - base) / (2 * Math.PI))
-    return { x: s.drums[1][0] + 2, z: s.drums[1][1] + 1.5, dist: panel ? 30 : 34, el: 0.36, az: turn }
+    return { x: s.drumMid[0] + 2, z: s.drumMid[1] + 1.5, dist: panel ? 30 : 34, el: 0.36, az: turn }
   }
 
   /** What the overview stop frames: the slab and the drums (width, depth), or null before the first layout. */
@@ -614,13 +619,24 @@ export class SceneLayers {
     this.dimmAttr.needsUpdate = true
     this.dimms.geometry.instanceCount = s.dimms.length
     s.drums.forEach(([x, z], i) => {
-      this.drums[i].shell.position.set(x, -SLAB_T, z)
-      this.drums[i].fill.position.set(x, -SLAB_T + 0.02, z)
+      const d = this.drums[i]
+      d.r = s.drumDims[i].r
+      d.h = s.drumDims[i].h
+      d.shell.position.set(x, -SLAB_T, z)
+      d.shell.scale.set(d.r, d.h, d.r)
+      d.fill.position.set(x, -SLAB_T + 0.02, z)
+      d.fill.scale.set(d.r, Math.max(0.001, d.fillH * (d.h - 0.04)), d.r)
     })
+    // Ticks start on their drum's top, scattered over 70 % of its radius (each by its seed).
     const tp = this.ticks.geometry.attributes.position.array as Float32Array
+    const tk = this.tickAttr.array as Float32Array
     for (let i = 0; i < tp.length / 3; i++) {
-      const d = s.drums[Math.floor(i / (2 * TICKS_PER))]
-      tp.set([d[0], -SLAB_T + DRUM_H, d[1]], i * 3)
+      const k = Math.floor(i / (2 * TICKS_PER))
+      const [x, z] = s.drums[k]
+      const seed = tk[i * 3]
+      const ang = seed * 41
+      const r = s.drumDims[k].r * 0.7 * ((seed * 7.1) % 1)
+      tp.set([x + Math.cos(ang) * r, -SLAB_T + s.drumDims[k].h, z + Math.sin(ang) * r], i * 3)
     }
     this.ticks.geometry.attributes.position.needsUpdate = true
     const [ux, uz] = s.ups
@@ -673,6 +689,17 @@ export class SceneLayers {
     const mem = memorySplit(h?.memory)
     this.memTarget = mem ? { apps: mem.apps, cache: mem.cache } : { apps: 0, cache: 0 }
     const disks: any[] = h?.disks ?? []
+    // Each drum sized by its volume's capacity; the drums move (and the slab's extent with them) only when that changes.
+    const dims = drumDims(this.drums.map((_, i) => disks[i]?.size_bytes))
+    const key = dims.map((d) => d.r.toFixed(3)).join()
+    if (key !== this.dimsKey && this.world) {
+      this.dims = dims
+      this.dimsKey = key
+      this.slab = slabLayout(this.world.width, this.world.height, dims)
+      this.layoutHost()
+      this.applyHost()
+      return
+    }
     this.drums.forEach((d, i) => {
       const disk = disks[i]
       d.fillTarget = Math.max(0.02, Math.min(1, (disk?.used_percent ?? 0) / 100))
@@ -892,11 +919,12 @@ export class SceneLayers {
         const [x, z] = s.drums[k]
         const t = drumLabel(d)
         const html = `<div style="background:rgb(2 12 18 / 62%);padding:2px 6px;border-radius:3px"><b style="font-size:13px">${t.head}</b>${sub(t.sub)}</div>`
-        this.label(i++, 'host', html, x, -SLAB_T + DRUM_H + 0.5, z, t.tone === 'ok' ? '' : t.tone, true)
+        this.label(i++, 'host', html, x, -SLAB_T + s.drumDims[k].h + 0.5, z,t.tone === 'ok' ? '' : t.tone, true)
       })
       const lights = bayLights(h.raid)
       if (lights.length)
-        this.label(i++, 'host', `RAID ${lights.filter((x) => x === 'ok').length}/${lights.length}`, s.bays[0] + 1.5, -SLAB_T * 0.15, s.z0, lights.includes('bad') ? 'bad' : '', true)
+        // Over the middle of the lights (they run left from bays[0], 0.62 apart), clear of the smaller drums.
+        this.label(i++, 'host', `RAID ${lights.filter((x) => x === 'ok').length}/${lights.length}`, s.bays[0] - ((Math.min(lights.length, MAX_BAYS) - 1) * 0.62) / 2, -SLAB_T * 0.15, s.z0, lights.includes('bad') ? 'bad' : '', true)
       if (this.upsMode)
         this.label(i++, 'host', `UPS ${Math.round(h.ups.charge_percent ?? 0)} %${this.upsMode === 'mains' ? '' : ' · ON BATTERY'}`, s.ups[0], -SLAB_T + 2.4, s.ups[1], this.upsMode === 'mains' ? '' : this.upsMode === 'low' ? 'bad' : 'warn', true)
       if (edacErrors(h.edac)) this.label(i++, 'host', `ECC ERRORS ${edacErrors(h.edac)}`, s.x1 - 1.2, 1.4, s.z1 - 1.2, 'bad')
@@ -931,7 +959,7 @@ export class SceneLayers {
     if (moved) this.valAttr.needsUpdate = true
     for (const d of this.drums) {
       d.fillH = ease(d.fillH, d.fillTarget, 1.2, dt)
-      d.fill.scale.set(1, Math.max(0.001, d.fillH * (DRUM_H - 0.04)), 1)
+      d.fill.scale.set(d.r, Math.max(0.001, d.fillH * (d.h - 0.04)), d.r)
     }
     const t = this.common.uTime.value
     if (this.upsBar.visible) {
