@@ -156,6 +156,9 @@ changes, headless Chrome at 1920×1080) ended with the same live geometries
 listeners (59) as it started, and the JS heap after a forced GC at 6.8 MB
 (6.4 MB after the first cycle).
 
+![Kiosk cycle: CPU in 3D with an alert panel](docs/screenshots/kiosk/kiosk-cycle-cpu-3d-1920x1080.png)
+![Kiosk cycle: the 2D phase](docs/screenshots/kiosk/kiosk-cycle-health-2d-1920x1080.png)
+
 A corner line shows the pod count, failing / not ready and how fresh the
 data is (or "offline" with the age of the last good map while the API
 doesn't answer; the map keeps the last data and recovers on the next
