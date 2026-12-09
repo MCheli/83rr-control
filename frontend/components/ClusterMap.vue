@@ -18,6 +18,7 @@ import {
 import { KIOSK_IDLE_MS, KIOSK_RELOAD_MS, VIEW_KEY, initialView, isKiosk, isPhone, viewQuery, type MapView } from '~/utils/mapView'
 import { cycleSchedule, cycles, parseCycle, slotAt, tick, type CycleClock } from '~/utils/kioskCycle'
 import { describeNamespace } from '~/utils/namespaceDescriptions'
+import { countedRestarts } from '~/utils/map3d'
 
 const REFRESH_MS = 12_000
 
@@ -26,7 +27,7 @@ const METRICS: { key: Metric; label: string; what: string }[] = [
   { key: 'cpu', label: 'CPU', what: 'CPU used over the last 2 minutes, in cores. Brighter = busier.' },
   { key: 'network', label: 'Network', what: 'Traffic in + out over the last 2 minutes. Brighter = more traffic.' },
   { key: 'health', label: 'Health', what: 'Green = running and ready, amber = starting or not ready, red = crashing or failed.' },
-  { key: 'restarts', label: 'Restarts', what: 'How many times the pod’s containers have restarted. Brighter = more restarts.' },
+  { key: 'restarts', label: 'Restarts', what: 'How many times the pod’s containers have restarted, not counting the restart a node reboot caused. Brighter = more restarts.' },
   { key: 'deploy', label: 'Since deploy', what: 'Time since the running version was rolled out. Brighter = deployed more recently.' },
 ]
 
@@ -365,7 +366,7 @@ function valueOf(p: any, m: Metric): number | null {
     case 'network':
       return net(p)
     case 'restarts':
-      return p.restarts
+      return countedRestarts(p)
     case 'deploy':
       return p.deploy_age_seconds
     default:
