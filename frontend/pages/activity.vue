@@ -25,14 +25,16 @@ function params(p: any): string {
     .map(([k, v]) => `${k}=${typeof v === 'object' ? JSON.stringify(v) : v}`)
     .join(' · ')
 }
-const actionLabel = (a: string) => ACTION_LABELS[a as keyof typeof ACTION_LABELS] ?? a
+const actionLabel = (a: string) => (a === 'alert-triage' ? 'Alert review' : (ACTION_LABELS[a as keyof typeof ACTION_LABELS] ?? a))
+// Alert reviews point at the incident on the Alerts tab, app actions at the app page.
+const target = (r: any) => (r.action === 'alert-triage' && r.params?.incident_id ? `/alerts?incident=${encodeURIComponent(r.params.incident_id)}&reviewed=1` : `/apps/${r.app}`)
 </script>
 
 <template>
   <div class="flex flex-col gap-4">
     <div>
       <h1 class="text-[22px] font-semibold tracking-tight">Activity</h1>
-      <p class="text-[13px] text-muted">Every sync, restart and rollback started from this console, who started it and what happened.</p>
+      <p class="text-[13px] text-muted">Every sync, restart, rollback and alert review started from this console or its connector, who started it and what happened.</p>
     </div>
 
     <!-- Sign-in state -->
@@ -81,7 +83,7 @@ const actionLabel = (a: string) => ACTION_LABELS[a as keyof typeof ACTION_LABELS
             <tr v-for="r in filtered" :key="r.id">
               <td class="whitespace-nowrap"><div>{{ when(r.at) }}</div><div class="text-[11px] text-muted">{{ ago(r.at, now) }}</div></td>
               <td class="max-w-[180px] truncate text-fg-2">{{ r.user }}</td>
-              <td><NuxtLink :to="`/apps/${r.app}`" class="font-medium hover:text-accent">{{ r.app }}</NuxtLink></td>
+              <td><NuxtLink :to="target(r)" class="font-medium hover:text-accent">{{ r.app }}</NuxtLink></td>
               <td>{{ actionLabel(r.action) }}<div v-if="params(r.params)" class="font-mono text-[11px] text-muted">{{ params(r.params) }}</div></td>
               <td><Badge :status="String(r.result ?? '').toLowerCase()" :label="r.result" dot /></td>
               <td class="hidden max-w-[360px] text-[12px] break-words text-muted md:table-cell">{{ r.detail }}</td>

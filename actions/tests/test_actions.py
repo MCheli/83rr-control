@@ -386,3 +386,80 @@ def test_http_catalog_and_audit_need_signature(env):
 
 def test_http_healthz_open(env):
     assert env[4].get("/healthz").json() == {"status": "ok"}
+
+
+# ---- alert triage --------------------------------------------------------
+
+def post_triage(client, incident_id, body, user=USER):
+    raw = json.dumps(body).encode()
+    path = f"/v1/triage/{incident_id}"
+    return client.post(path, content=raw, headers=signed("POST", path, raw, user=user))
+
+
+def get_signed(client, path, user=USER):
+    return client.get(path, headers=signed("GET", path, user=user))
+
+
+def test_triage_set_writes_record_history_and_audit(env):
+    _, kube, audit, _, client = env
+    r = post_triage(client, "abcDEF123456", {
+        "status": "investigating", "note": "looking", "via": "web", "reason": "looking",
+        "title": "cron job failed: backup", "source": "cron",
+        "alert_ids": ["abcDEF123456", "zzz111"]})
+    assert r.status_code == 200, r.text
+    out = r.json()
+    assert out["status"] == "ok" and out["detail"] == "open → investigating"
+    rec = out["record"]
+    assert rec["status"] == "investigating" and rec["set_by"] == USER and rec["via"] == "web"
+    assert rec["alert_ids"] == ["abcDEF123456", "zzz111"]
+    r = post_triage(client, "abcDEF123456", {
+        "status": "resolved", "note": "disk filled; cleaned, re-ran OK",
+        "via": "MCP agent key", "reason": "[MCP agent key] disk filled; cleaned, re-ran OK",
+        "title": "cron job failed: backup"})
+    rec = r.json()["record"]
+    assert [h["status"] for h in rec["history"]] == ["resolved", "investigating"]
+    assert rec["history"][0]["from_status"] == "investigating"
+    row = audit.get(rec["audit_id"])
+    assert row["action"] == "alert-triage" and row["app"] == "alerts"
+    assert row["result"] == "ok" and row["user"] == USER
+    assert row["params"]["reason"].startswith("[MCP agent key]")
+    assert row["params"]["from_status"] == "investigating"
+    assert row["detail"] == "investigating → resolved: cron job failed: backup"
+    # Audit-only: the cluster is never touched.
+    assert kube.patches == [] and kube.workload_patches == []
+
+
+def test_triage_refusals_are_audited(env):
+    _, _, audit, _, client = env
+    r = post_triage(client, "abc123", {"status": "done"})
+    assert r.status_code == 400 and "status must be one of" in r.json()["detail"]
+    r = post_triage(client, "abc123", {"status": "resolved", "note": ""})
+    assert r.status_code == 400 and "needs a note" in r.json()["detail"]
+    r = post_triage(client, "abc123", {"status": "open", "note": "x" * 1001})
+    assert r.status_code == 400
+    rows = audit.recent(10)
+    assert [x["result"] for x in rows[:3]] == ["refused"] * 3
+    assert all(x["action"] == "alert-triage" for x in rows[:3])
+    assert audit.triage_get("abc123") is None
+
+
+def test_triage_needs_allowed_signed_user(env):
+    _, _, audit, _, client = env
+    r = post_triage(client, "abc123", {"status": "open"}, user="control-page")
+    assert r.status_code == 401
+    r = client.post("/v1/triage/abc123", content=b'{"status":"open"}')
+    assert r.status_code == 401
+    assert audit.triage_get("abc123") is None
+
+
+def test_triage_read_allowed_to_page_reader(env):
+    _, _, _, _, client = env
+    post_triage(client, "abc123", {"status": "ignored", "note": "test alert"})
+    r = get_signed(client, "/v1/triage", user="control-page")
+    assert r.status_code == 200
+    assert [x["incident_id"] for x in r.json()["records"]] == ["abc123"]
+    assert get_signed(client, "/v1/triage/abc123", user="control-page").json()["note"] == "test alert"
+    assert get_signed(client, "/v1/triage/nope", user=USER).status_code == 404
+    assert get_signed(client, "/v1/triage", user="someone@example.com").status_code == 401
+    # The page reader can't read the audit log or act.
+    assert get_signed(client, "/v1/audit", user="control-page").status_code == 401

@@ -158,6 +158,25 @@ detail, finished_at. Every action request and every refused request is
 written; successful catalog/audit reads are not. The backend shows it at
 `GET /api/audit` (session required). Rows are never deleted.
 
+## Alert triage (audit-only)
+
+Tables `triage` (one current record per alert incident: status, note,
+set_by, via, set_at, audit_id, title, source, alert_ids) and `triage_history`
+(every change) in the same `/data/audit.db`. The control page groups ntfy
+alerts into incidents and sends changes here, so every review is audited like
+an action; nothing in the cluster is touched and the ServiceAccount is
+unchanged.
+
+| Endpoint | |
+|---|---|
+| `POST /v1/triage/{incident_id}` | body `{status, note, via, reason, title, source, alert_ids}`; status `open`/`investigating`/`resolved`/`ignored`, note ≤ 1,000 characters and required for resolved/ignored. One transaction writes the audit row (app `alerts`, action `alert-triage`, params `{incident_id, status, from_status, title, source}`, result `ok`, detail `from → to: title`), the record and its history row → `{audit_id, status, detail, record}`. Refusals: 400 + a `refused` audit row |
+| `GET /v1/triage?since=` | `{records: [... with history, newest change first]}` |
+| `GET /v1/triage/{incident_id}` | one record, 404 if never triaged |
+
+Writes need an allowed email like every action. The two GETs also accept the
+page's own signature as user `control-page`, so the page can show triage on its
+sign-in-free read view; that identity can't write, read the audit log or act.
+
 ## Sign-in (backend)
 
 `backend/app/auth.py`, `backend/app/actions_api.py`; registered in `main.py`.

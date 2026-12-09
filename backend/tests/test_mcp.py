@@ -32,13 +32,16 @@ READ_TOOLS = {
     "control_alerts", "control_links", "control_map", "control_uptime", "control_certs",
     "control_backups", "control_security", "control_logs", "control_metrics", "control_history",
     "control_actions_catalog", "control_audit", "control_audit_entry", "alerts_recent",
+    "alerts_triage_list",
 }
-WRITE_TOOLS = {"control_sync", "control_restart", "control_rollback", "control_resume_autosync"}
+WRITE_TOOLS = {"control_sync", "control_restart", "control_rollback", "control_resume_autosync",
+               "alerts_triage_set"}
 
 
 class FakeActions:
     def __init__(self):
         self.calls = []
+        self.triage = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         user, _ = signing.verify(SIGNING, request.method, request.url.path, request.headers,
@@ -52,6 +55,16 @@ class FakeActions:
             return httpx.Response(200, json=[{"id": 1, "user": user}])
         if request.url.path == "/v1/audit/7":
             return httpx.Response(200, json={"id": 7, "result": "ok"})
+        if request.url.path == "/v1/triage":
+            return httpx.Response(200, json={"records": self.triage})
+        if request.url.path.startswith("/v1/triage/"):
+            iid = request.url.path.rsplit("/", 1)[1]
+            rec = {"incident_id": iid, "status": body["status"], "note": body["note"],
+                   "set_by": user, "via": body["via"], "set_at": "2099-01-01T00:00:00Z",
+                   "audit_id": 9, "alert_ids": body["alert_ids"], "history": []}
+            self.triage = [rec]
+            return httpx.Response(200, json={"audit_id": 9, "status": "ok",
+                                             "detail": f"open → {body['status']}", "record": rec})
         if request.url.path.startswith("/v1/actions/edge/"):
             return httpx.Response(403, json={"audit_id": 8, "status": "error",
                                              "detail": "edge is protected"})
@@ -81,6 +94,7 @@ def env():
         app, app.state.dashboard, app.state.data, cfg, app.state.actions_client,
         engine=engine, identity_fetcher=fake_google, ntfy=ntfy,
         agent_key_sha256=hashlib.sha256(AGENT_KEY.encode()).hexdigest(), agent_email=EMAIL,
+        incidents=app.state.incidents,
     )
     assert mount is not None
     with TestClient(app, base_url=BASE, follow_redirects=False) as client:
@@ -171,6 +185,50 @@ def test_alerts_recent(env):
     assert out["alerts"][0]["title"] == "Disk"
     out = payload(call(client, "alerts_recent", since="24h", min_priority=4))
     assert [a["id"] for a in out["alerts"]] == ["a1"]
+
+
+def test_alerts_recent_unchanged_shape(env):
+    client, _ = env
+    out = payload(call(client, "alerts_recent", since="72h"))
+    assert set(out) == {"summary", "alerts"}
+    assert set(out["alerts"][0]) == {"time", "priority", "title", "message", "tags", "source", "id"}
+
+
+def test_alerts_triage_list(env):
+    client, actions = env
+    out = payload(call(client, "alerts_triage_list", since="72h"))
+    assert [i["id"] for i in out["incidents"]] == ["a1", "a2"]
+    first = out["incidents"][0]
+    assert first["status"] == "open" and first["triage"] is None
+    assert first["review_label"] == "not reviewed" and first["alerts"][0]["id"] == "a1"
+    assert out["counts"]["attention"] == 2 and out["returned"] == 2
+    assert ("GET", "/v1/triage", "control-page", {}) in actions.calls
+    assert call(client, "alerts_triage_list", status="done")["isError"] is True
+    assert call(client, "alerts_triage_list", since="soon")["isError"] is True
+
+
+def test_alerts_triage_set_is_audited_as_caller(env):
+    client, actions = env
+    out = payload(call(client, "alerts_triage_set", incident_id="a1", status="ignored",
+                       note="test alert from the suite; nothing to fix"))
+    assert out["record"]["status"] == "ignored" and out["audit_id"] == 9
+    method, path, user, body = [c for c in actions.calls if c[0] == "POST"][-1]
+    assert (method, path, user) == ("POST", "/v1/triage/a1", EMAIL)
+    assert body["reason"] == "[MCP agent key] test alert from the suite; nothing to fix"
+    assert body["via"] == "MCP agent key" and body["alert_ids"] == ["a1"]
+    # The listing now shows it reviewed, and leaves it out by default.
+    out = payload(call(client, "alerts_triage_list", since="72h"))
+    assert [i["id"] for i in out["incidents"]] == ["a2"]
+    out = payload(call(client, "alerts_triage_list", since="72h", include_reviewed=True))
+    assert out["incidents"][-1]["triage"]["note"].startswith("test alert")
+
+
+def test_alerts_triage_set_refuses_bad_input(env):
+    client, actions = env
+    assert call(client, "alerts_triage_set", incident_id="a1", status="resolved")["isError"]
+    assert call(client, "alerts_triage_set", incident_id="nope", status="open")["isError"]
+    assert call(client, "alerts_triage_set", incident_id="../x", status="open")["isError"]
+    assert not [c for c in actions.calls if c[0] == "POST"]
 
 
 def test_sync_goes_through_action_service_as_caller(env):

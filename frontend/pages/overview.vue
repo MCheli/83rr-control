@@ -29,11 +29,12 @@ const cpuSpark = computed(() => (cpu.spark.value.length ? cpu.spark.value : samp
 const memSpark = computed(() => (mem.spark.value.length ? mem.spark.value : samplePoints(samples.value, 'mem')))
 const sampledOnly = computed(() => cpu.status.value === 'notConnected')
 
+// Still firing, priority ≥ 3, and not reviewed (resolved/ignored incidents never count here).
+const incidents = useIncidents(1)
 const activeAlerts = computed(() =>
-  groupAlerts(alertList.value)
-    .filter((g) => groupState(g, now.value) === 'open' && g.maxPriority >= 3)
-    .slice(0, 6),
+  incidents.list.value.filter((i) => i.attention && i.state === 'firing' && i.max_priority >= 3).slice(0, 6),
 )
+const toReview = computed(() => incidents.list.value.filter((i) => i.attention && i.max_priority >= 3))
 const recentDeploys = computed(() => (deploys.data.value?.deploys ?? []).slice(0, 7))
 const monitors = computed<any[]>(() => uptime.data.value?.monitors ?? (Array.isArray(uptime.data.value) ? uptime.data.value : []))
 const monitorsUp = computed(() => monitors.value.filter((m) => m.status === 'up').length)
@@ -108,8 +109,8 @@ const heroTone = computed(() => healthLevel.value)
         to="/alerts"
         :loading="!s"
         :value="s?.alerts?.available ? s.alerts.last_24h : null"
-        :sub="s?.alerts?.available ? `${s.alerts.high_24h} high priority` : 'not connected'"
-        :tone="!s?.alerts?.available ? 'muted' : s.alerts.high_24h ? 'warn' : 'ok'"
+        :sub="s?.alerts?.available ? `${toReview.length} incident${toReview.length === 1 ? '' : 's'} to review` : 'not connected'"
+        :tone="!s?.alerts?.available ? 'muted' : toReview.some((i) => i.max_priority >= 4) ? 'warn' : 'ok'"
         :points="hourly"
         :min="0"
       />
@@ -185,22 +186,24 @@ const heroTone = computed(() => healthLevel.value)
         <EmptyState v-if="!recentDeploys.length" compact detail="No deploy history." />
       </Panel>
 
-      <Panel title="Active alerts" :icon="BellRing" :status="alerts.status.value" :src="alerts.data.value?.source" sub="unresolved, priority ≥ 3">
+      <Panel title="Active alerts" :icon="BellRing" :status="incidents.status.value" :src="incidents.data.value?.source" sub="firing, not reviewed, priority ≥ 3">
         <template #actions><NuxtLink to="/alerts" class="tap-area text-[12px] font-normal text-muted hover:text-fg">All alerts →</NuxtLink></template>
         <ul class="divide-y divide-line/60">
-          <li v-for="g in activeAlerts" :key="g.key" class="flex items-start gap-3 px-4 py-2.5">
-            <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" :class="`tone-${priorityTone(g.maxPriority)}`" style="background: var(--tone)" />
-            <div class="min-w-0 flex-1">
-              <div class="truncate text-[13px] font-medium">{{ g.title }}</div>
-              <div class="line-clamp-1 text-[12px] text-muted">{{ g.latest.message }}</div>
-            </div>
-            <div class="flex shrink-0 flex-col items-end gap-1">
-              <span class="text-[12px] text-muted">{{ ago(g.latest.time, now) }}</span>
-              <Badge v-if="g.count > 1" tone="muted" :label="`×${g.count}`" />
-            </div>
+          <li v-for="i in activeAlerts" :key="i.id">
+            <NuxtLink :to="`/alerts?incident=${i.id}`" class="flex items-start gap-3 px-4 py-2.5 hover:bg-surface-2">
+              <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" :class="`tone-${priorityTone(i.max_priority)}`" style="background: var(--tone)" />
+              <div class="min-w-0 flex-1">
+                <div class="truncate text-[13px] font-medium">{{ i.title }}</div>
+                <div class="line-clamp-1 text-[12px] text-muted">{{ i.status === 'investigating' ? `investigating: ${i.triage?.note || i.triage?.set_by}` : failureMessage(i) }}</div>
+              </div>
+              <div class="flex shrink-0 flex-col items-end gap-1">
+                <span class="text-[12px] text-muted">{{ ago(i.last_at, now) }}</span>
+                <Badge v-if="i.count > 1" tone="muted" :label="`×${i.count}`" />
+              </div>
+            </NuxtLink>
           </li>
         </ul>
-        <EmptyState v-if="!activeAlerts.length" compact title="All quiet" detail="No unresolved alerts in the last 24 h." />
+        <EmptyState v-if="!activeAlerts.length" compact title="All quiet" detail="Nothing firing that hasn't been reviewed in the last 24 h." />
       </Panel>
     </section>
 

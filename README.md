@@ -26,14 +26,14 @@ and works down to phone width. Full-page screenshots of every tab are in
 | **Apps** | `/apps` | Every Argo CD application as a grid or table: search, health/sync filter chips, sort by name, last deploy or restarts; problems float to the top |
 | App detail | `/apps/<name>` | Status header with Sync / Restart / Roll back (signed in only), the "pinned: auto-sync paused" banner with Resume, pods table, per-app CPU and memory charts (1h–7d), deploy history with image and revision, log error/warning counts, alerts that mention the app, links to Argo CD, Grafana, logs and manifests |
 | **Deploys** | `/deploys` | Timeline across apps grouped by day, deploys-per-day chart, filter by app, window up to 90 days (Argo CD's last 10 per app plus the stored history) |
-| **Alerts** | `/alerts` | ntfy alerts grouped into incidents (a failure and its recovery are one row; open, resolved or "no recovery seen" after 24 h), alerts per day by priority, filters by priority and source, search, expandable message history, up to 90 days |
+| **Alerts** | `/alerts` | ntfy alerts grouped into incidents (a failure and its recovery are one row; firing, auto-recovered or "no recovery seen" after 24 h), each with a review: status (open, investigating, resolved, ignored) and a note on what happened, set signed in and kept in the audit log. Incidents needing attention on top ("recovered, not reviewed" when one fixed itself but nobody said why), reviewed ones collapsed below with their note; alerts per day, filters, search, up to 90 days. See "Alert triage" below |
 | **Infrastructure** | `/infrastructure` | CPU, memory, load, network and disk I/O charts with a 1h/6h/24h/7d picker, filesystems with fill bars, RAID, ECC, UPS (charge, load, runtime), node conditions, top pods by memory, Warning events, pods needing attention |
 | **Uptime** | `/uptime` | Uptime Kuma monitors: status, latency sparkline, 24 h and 30 d uptime bars |
 | **Security** | `/security` | Certificate days-left for every public and `*.ops` host, fail2ban bans per jail and current bans, Postgres auth failures by source, Dependency-Track findings per image |
 | **Backups** | `/backups` | Every backup job (NAS, restic to R2, database dumps, AI Context): result, last run, age, size, runs, restore test |
 | **Logs & metrics** | `/logs` | Error and warning counts per container over 1 h / 24 h with Discover deep links, plus Grafana, OpenSearch Dashboards and Prometheus |
 | **Activity** | `/activity` | Sign-in state and the audit log of every action (who, app, action, parameters, result) |
-| Phone summary | `/mobile` | For phones (linked from the drawer; the Home Screen app opens here): active alerts (firing first, with priority and age, then the ones resolved in the last 24 h), the last 10 deploys, error-log spikes, the health tiles and links to every tab |
+| Phone summary | `/mobile` | For phones (linked from the drawer; the Home Screen app opens here): alerts to review from the last 3 days (firing first, with priority and age; tap one for its alerts and to set status + note), a collapsed "Reviewed" list with the notes, the last 10 deploys, error-log spikes, the health tiles and links to every tab |
 
 ### On a phone / iPhone Home Screen
 
@@ -211,6 +211,8 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `/api/logs/summary` | per app `{error_1h, warn_1h, error_24h, warn_24h, lines_24h, errors_link, warnings_link}` and totals |
 | `/api/logs/spikes` | apps erroring well above their own baseline: `{app, error_1h, error_24h, baseline_per_hour, ratio (null = no errors in the 23 h before), errors_link}` plus the `rule` |
 | `/api/history/alerts?days=1..90` | stored alerts, newest first, plus `per_day` counts (default 7 days) |
+| `/api/alerts/incidents?days=1..90[&status=open,investigating,...][&include_reviewed=false][&source=][&limit=]` | alert incidents with their triage, needing attention first: `{incidents: [{id, title, source, state firing\|recovered\|quiet, recovered, recovery_id, status, triage {status, note, set_by, via, set_at, audit_id, history}, needs_review, reviewed, refired_after_review, review_label, max_priority, count, first_at, last_at, alerts}], counts, source, triage_source}` |
+| `POST /api/alerts/incidents/{id}/triage` | session + `X-CSRF-Token`; body `{status, note}`; `id` may be any alert id in the incident → `{audit_id, status, detail, record}` |
 | `/api/history/deploys?days=1..90` | stored deploys (`result` Succeeded, or Failed/Error for failed syncs) |
 | `/api/history/restarts?days=1..90` | stored container restarts (pod, container, reason, exit code) |
 
@@ -281,7 +283,8 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
   `tests/test_data.py` fails on any other request), Kuma only its public
   status-page JSON and badges, Dependency-Track a key whose team holds only
   `VIEW_PORTFOLIO` (it gets 403 on `/api/v1/team`), certificates a TLS
-  handshake. The only thing the app writes is its SQLite history file.
+  handshake. The only thing the app writes is its SQLite history file
+  (alert triage is stored by the action service, below).
 - Secrets (created out of band, never in git): `control-page-env`
   (`CONTROL_NTFY_TOKEN`) and `control-page-data` (`CONTROL_DEPTRACK_API_KEY`;
   1Password, vault Agents, "Dependency-Track read-only API key (83rr
@@ -296,6 +299,39 @@ to a separate action service (`actions/`, image
 `ghcr.io/mcheli/83rr-control-actions`) with its own narrowly scoped
 ServiceAccount, admission policies, an allowlist and an audit log. Design,
 endpoints, scope proof and tests: [actions/README.md](actions/README.md).
+
+## Alert triage
+
+So Mark can see what each alert actually was. `backend/app/incidents.py`.
+
+- **Store**: every ntfy push (topic homelab) is copied once a minute into the
+  history store (90 days; ntfy keeps 72 h): id, time, priority, title, message
+  (up to 4,000 characters), tags, click, source. Each poll asks ntfy for its
+  whole 72 h, so a new pod backfills them at once; rows still in that window
+  are refreshed, so older rows gain the source and full message.
+- **Incidents**: alerts grouped on the server. A recovery is linked to its
+  failure: cron (`cron job failed/recovered: <job>`), Uptime Kuma
+  (`<monitor> Down/Up [Uptime-Kuma]`), Grafana (`[FIRING:n]`/`[RESOLVED]`,
+  same rule, labels equal or one a subset of the other), the UPS (`connection
+  lost`/`unreachable` → `connected`, `on battery` → `back on mains`), otherwise
+  the title without counts and failed/recovered words. Repeats join until a
+  recovery or 24 h of quiet; a recovery links to its failure up to 7 days
+  later. The incident id is its first alert's ntfy id; any alert id in it is
+  accepted wherever an incident id is.
+- **Triage**: status `open` (default), `investigating`, `resolved`, `ignored`,
+  a note (up to 1,000 characters; required for resolved and ignored), set_by,
+  via (web, `MCP agent key`, `MCP (<client>)`), set_at and the history of
+  changes. "Auto-recovered" is shown as a fact beside it; an untriaged
+  incident whose recovery arrived is "recovered, not reviewed". A resolved
+  incident that fires again counts as needing attention. The status pill,
+  Overview and phone counts include only open/investigating incidents.
+- **Writes are audited**: records live in the action service's SQLite next to
+  its audit log (`/v1/triage`, an audit-only action `alert-triage` that never
+  touches Kubernetes, no RBAC change); one transaction writes the record, its
+  history row and the audit row (Activity tab: who, from → to status, the
+  note as reason, result). The page signs triage reads as `control-page` (read
+  only) so its read view needs no sign-in; changes need the Google session and
+  CSRF token, or an MCP token.
 
 ## MCP connector (claude.ai)
 
@@ -322,9 +358,12 @@ the page itself stays LAN-only on server.ops.
   `control_history`, `control_actions_catalog`, `control_audit`,
   `control_audit_entry`, and `alerts_recent` (moved from homelab-mcp: same
   name, parameters and behaviour; reads ntfy as claude-reader with
-  `CONTROL_NTFY_TOKEN`).
+  `CONTROL_NTFY_TOKEN`), and `alerts_triage_list(since="7d", status,
+  include_reviewed=false, source, limit=50)`: incidents with their alerts,
+  recovery link, triage state and note (see "Alert triage").
 - **Write tools**: `control_sync`, `control_restart`, `control_rollback`,
-  `control_resume_autosync`. Each signs its request with the caller's email
+  `control_resume_autosync`, `alerts_triage_set(incident_id, status, note)`.
+  Each signs its request with the caller's email
   and goes through the action service exactly like the page's buttons, so its
   allowlist, protected list, admission policies and audit log all apply; the
   audit reason starts with `[MCP (<client>)]` or `[MCP agent key]`.

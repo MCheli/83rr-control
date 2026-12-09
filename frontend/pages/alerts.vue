@@ -1,62 +1,53 @@
 <script setup lang="ts">
-import { BellRing, ChevronRight, Search } from '@lucide/vue'
-import type { Alert } from '~/utils/alerts'
+import { BellRing, ChevronRight, ClipboardCheck, Search } from '@lucide/vue'
+import type { Incident } from '~/utils/incidents'
 
 const route = useRoute()
 const router = useRouter()
 const now = useNow()
+const { signedIn } = useAuth()
 const days = ref(Number(route.query.days ?? 7))
 const prio = ref<number>(Number(route.query.min ?? 0))
 const src = ref(String(route.query.source ?? ''))
-const showResolved = ref(route.query.resolved !== '0')
 const q = ref('')
-const open = ref<Set<string>>(new Set())
+const open = ref<Set<string>>(new Set(route.query.incident ? [String(route.query.incident)] : []))
+const showReviewed = ref(route.query.reviewed === '1')
 
-const live = useApi<any>('/api/alerts')
-const hist = useApi<any>(() => `/api/history/alerts?days=${days.value}`, { interval: 120_000 })
+const inc = useIncidents(days, { interval: 60_000 })
 
-watch([days, prio, src, showResolved], () => {
+watch([days, prio, src, showReviewed], () => {
   const query: Record<string, string> = {}
   if (days.value !== 7) query.days = String(days.value)
   if (prio.value) query.min = String(prio.value)
   if (src.value) query.source = src.value
-  if (!showResolved.value) query.resolved = '0'
+  if (showReviewed.value) query.reviewed = '1'
   router.replace({ query })
 })
 
-const all = computed<Alert[]>(() => {
-  const h = hist.data.value
-  const list: Alert[] = [...(live.data.value?.alerts ?? []), ...(h?.alerts ?? (Array.isArray(h) ? h : []))]
-  const seen = new Set<string>()
-  const cutoff = Date.now() / 1000 - days.value * 86400
-  return list
-    .map((a) => ({ ...a, epoch: a.epoch ?? Date.parse(a.time) / 1000 }))
-    .filter((a) => {
-      if (seen.has(a.id) || a.epoch < cutoff) return false
-      seen.add(a.id)
-      return true
-    })
-})
+const all = computed<Incident[]>(() => inc.list.value)
 const sources = computed(() => {
   const m: Record<string, number> = {}
-  for (const a of all.value) m[alertSource(a)] = (m[alertSource(a)] ?? 0) + 1
+  for (const i of all.value) m[i.source] = (m[i.source] ?? 0) + i.count
   return Object.entries(m).sort((a, b) => b[1] - a[1])
 })
 const filtered = computed(() => {
   const n = q.value.toLowerCase()
   return all.value.filter(
-    (a) => (!src.value || alertSource(a) === src.value) && (!n || `${a.title} ${a.message}`.toLowerCase().includes(n)),
+    (i) =>
+      (!src.value || i.source === src.value) &&
+      (!prio.value || i.max_priority >= prio.value) &&
+      (!n || `${i.title} ${i.triage?.note ?? ''} ${i.alerts.map((a) => a.message).join(' ')}`.toLowerCase().includes(n)),
   )
 })
-const groups = computed(() =>
-  groupAlerts(filtered.value).filter((g) => (showResolved.value || !g.resolved) && (prio.value ? g.maxPriority >= prio.value : true)),
-)
-const openCount = computed(() => groups.value.filter((g) => groupState(g, now.value) === 'open').length)
-const stateTone = { resolved: 'ok', open: 'warn', quiet: 'muted' } as const
+const split = computed(() => splitIncidents(filtered.value))
+const alertsIn = computed(() => filtered.value.flatMap((i) => i.alerts))
+const firing = computed(() => split.value.attention.filter((i) => i.state === 'firing').length)
+const needsReview = computed(() => split.value.attention.filter((i) => i.needs_review).length)
+const highCount = computed(() => alertsIn.value.filter((a) => a.priority >= 4 && !a.recovery).length)
 const bars = computed(() =>
-  dayBuckets(filtered.value.filter((a) => !isRecovery(a)), Math.min(days.value, 30), (a) => a.time, (a) => (a.priority >= 4 ? 'bad' : a.priority === 3 ? 'warn' : 'info'), ['bad', 'warn', 'info']),
+  dayBuckets(alertsIn.value.filter((a) => !a.recovery), Math.min(days.value, 30), (a) => a.time, (a) => (a.priority >= 4 ? 'bad' : a.priority === 3 ? 'warn' : 'info'), ['bad', 'warn', 'info']),
 )
-const highCount = computed(() => filtered.value.filter((a) => a.priority >= 4 && !isRecovery(a)).length)
+const triageDown = computed(() => inc.data.value?.triage_source && !inc.data.value.triage_source.available)
 
 function toggle(k: string) {
   const s = new Set(open.value)
@@ -71,14 +62,13 @@ function toggle(k: string) {
       <div>
         <h1 class="text-[22px] font-semibold tracking-tight">Alerts</h1>
         <p class="text-[13px] text-muted">
-          Everything that reached Mark's phone through ntfy, grouped by incident.
-          <span v-if="isDisconnected(hist.entry.value)">Showing ntfy's last 72 h; the stored history is not connected.</span>
+          Everything that reached Mark's phone through ntfy, grouped by incident (a failure and its recovery are one row), with what was found out about each.
         </p>
       </div>
       <div class="ml-auto flex flex-wrap items-center gap-2">
         <div class="relative">
           <Search class="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
-          <input v-model="q" class="input w-48 pl-8" placeholder="Search alerts…" />
+          <input v-model="q" class="input w-48 pl-8" placeholder="Search alerts and notes…" />
         </div>
         <select v-model.number="days" class="input">
           <option :value="1">24 hours</option>
@@ -91,13 +81,13 @@ function toggle(k: string) {
     </div>
 
     <section class="grid gap-3 md:grid-cols-4">
-      <div class="card p-4"><div class="text-[12px] text-muted">Open incidents</div><div class="mt-1 text-[26px] font-semibold" :class="openCount ? 'text-warn' : 'text-ok'"><CountUp :value="openCount" /></div><div class="text-[12px] text-muted">no recovery yet, active in the last 24 h</div></div>
-      <div class="card p-4"><div class="text-[12px] text-muted">Alerts</div><div class="mt-1 text-[26px] font-semibold"><CountUp :value="filtered.length" /></div><div class="text-[12px] text-muted">{{ groups.length }} groups</div></div>
-      <div class="card p-4"><div class="text-[12px] text-muted">High priority</div><div class="mt-1 text-[26px] font-semibold" :class="highCount ? 'text-bad' : ''"><CountUp :value="highCount" /></div><div class="text-[12px] text-muted">ntfy priority 4–5</div></div>
-      <div class="card p-4"><div class="text-[12px] text-muted">Noisiest source</div><div class="mt-1 truncate text-[17px] font-semibold">{{ sources[0]?.[0] ?? '—' }}</div><div class="text-[12px] text-muted">{{ sources[0]?.[1] ?? 0 }} messages</div></div>
+      <div class="card p-4"><div class="text-[12px] text-muted">Needs attention</div><div class="mt-1 text-[26px] font-semibold" :class="split.attention.length ? 'text-warn' : 'text-ok'"><CountUp :value="split.attention.length" /></div><div class="text-[12px] text-muted">open or investigating · {{ firing }} still firing</div></div>
+      <div class="card p-4"><div class="text-[12px] text-muted">Recovered, not reviewed</div><div class="mt-1 text-[26px] font-semibold" :class="needsReview ? 'text-warn' : ''"><CountUp :value="needsReview" /></div><div class="text-[12px] text-muted">fixed itself; nobody said why yet</div></div>
+      <div class="card p-4"><div class="text-[12px] text-muted">Reviewed</div><div class="mt-1 text-[26px] font-semibold text-ok"><CountUp :value="split.reviewed.length" /></div><div class="text-[12px] text-muted">resolved or ignored, with a note</div></div>
+      <div class="card p-4"><div class="text-[12px] text-muted">High-priority alerts</div><div class="mt-1 text-[26px] font-semibold" :class="highCount ? 'text-bad' : ''"><CountUp :value="highCount" /></div><div class="text-[12px] text-muted">{{ alertsIn.length }} alerts · noisiest: {{ sources[0]?.[0] ?? '—' }}</div></div>
     </section>
 
-    <Panel title="Alerts per day" :icon="BellRing" pad :status="live.status.value === 'loading' ? 'loading' : 'ok'">
+    <Panel title="Alerts per day" :icon="BellRing" pad :status="inc.status.value === 'loading' ? 'loading' : 'ok'">
       <template #actions>
         <span class="flex items-center gap-3 text-[11.5px] font-normal text-muted">
           <span class="flex items-center gap-1"><span class="tone-bad h-2 w-2 rounded-sm" style="background: var(--tone)" />high</span>
@@ -113,40 +103,94 @@ function toggle(k: string) {
       <span class="mx-1 h-4 w-px bg-line-2" />
       <button class="chip" :class="!src ? 'chip-on' : ''" @click="src = ''">All sources</button>
       <button v-for="[s, n] in sources" :key="s" class="chip" :class="src === s ? 'chip-on' : ''" @click="src = src === s ? '' : s">{{ s }} <span class="text-muted tnum">{{ n }}</span></button>
-      <span class="mx-1 h-4 w-px bg-line-2" />
-      <label class="chip cursor-pointer"><input v-model="showResolved" type="checkbox" class="accent-[var(--accent)]" /> show resolved</label>
     </div>
 
-    <Panel :status="live.status.value" :src="live.data.value?.source" :error="live.entry.value.error" :rows="10">
+    <div v-if="triageDown" class="tone-warn rounded-lg border px-3 py-2 text-[12.5px]" style="border-color: color-mix(in srgb, var(--tone) 35%, transparent); background: color-mix(in srgb, var(--tone) 8%, transparent); color: var(--tone)">
+      Review notes are unavailable right now ({{ inc.data.value?.triage_source?.error }}); every incident shows as open until they are back.
+    </div>
+
+    <Panel title="Needs attention" :icon="BellRing" :sub="`${split.attention.length} open or investigating`" :status="inc.status.value" :src="inc.data.value?.source" :error="inc.entry.value.error" :rows="10">
       <div class="divide-y divide-line/60">
-        <div v-for="g in groups" :key="g.key">
-          <button class="flex w-full items-start gap-3 px-4 py-3 text-left transition hover:bg-surface-2" @click="toggle(g.key)">
-            <ChevronRight class="mt-0.5 h-4 w-4 shrink-0 text-muted transition" :class="open.has(g.key) ? 'rotate-90' : ''" />
-            <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" :class="`tone-${g.resolved ? 'ok' : priorityTone(g.maxPriority)}`" style="background: var(--tone)" />
+        <div v-for="i in split.attention" :key="i.id">
+          <button class="flex w-full items-start gap-3 px-4 py-3 text-left transition hover:bg-surface-2" :aria-expanded="open.has(i.id)" @click="toggle(i.id)">
+            <ChevronRight class="mt-0.5 h-4 w-4 shrink-0 text-muted transition" :class="open.has(i.id) ? 'rotate-90' : ''" />
+            <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" :class="`tone-${i.recovered ? 'ok' : priorityTone(i.max_priority)}`" style="background: var(--tone)" />
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-[13.5px] font-medium">{{ g.title }}</span>
-                <Badge :tone="stateTone[groupState(g, now)]" :label="groupState(g, now) === 'quiet' ? 'no recovery seen' : groupState(g, now)" />
-                <Badge v-if="g.maxPriority >= 4" tone="bad" :label="priorityLabel(g.maxPriority)" />
-                <Badge tone="muted" :label="g.source" />
+                <span class="text-[13.5px] font-medium break-words">{{ i.title }}</span>
+                <Badge :tone="stateTone(i)" :label="stateLabel(i)" />
+                <Badge v-if="i.needs_review" tone="warn" label="recovered, not reviewed" dot />
+                <Badge v-else-if="i.refired_after_review" tone="bad" label="fired again after review" dot />
+                <Badge v-else :tone="statusTone(i.status)" :label="i.status === 'open' ? 'not reviewed' : STATUS_LABEL[i.status]" />
+                <Badge v-if="i.max_priority >= 4" tone="bad" :label="priorityLabel(i.max_priority)" />
+                <Badge tone="muted" :label="i.source" />
               </div>
-              <div class="mt-0.5 line-clamp-2 text-[12.5px] text-muted">{{ g.latest.message }}</div>
+              <div v-if="i.triage?.note" class="mt-0.5 line-clamp-2 text-[12.5px] text-fg-2">“{{ i.triage.note }}” — {{ i.triage.set_by }}</div>
+              <div v-else class="mt-0.5 line-clamp-2 text-[12.5px] text-muted">{{ failureMessage(i) }}</div>
             </div>
             <div class="flex shrink-0 flex-col items-end gap-1 text-[12px] text-muted">
-              <span :title="g.latest.time">{{ ago(g.latest.time, now) }}</span>
-              <span v-if="g.count > 1" class="tnum">×{{ g.count }} since {{ when(g.first.time) }}</span>
+              <span :title="i.last_at">{{ ago(i.last_at, now) }}</span>
+              <span v-if="i.count > 1" class="tnum">×{{ i.count }} since {{ when(i.first_at) }}</span>
             </div>
           </button>
-          <div v-if="open.has(g.key)" class="border-t border-line/60 bg-bg-2 px-4 py-2 pl-14">
-            <div v-for="a in g.items" :key="a.id" class="flex gap-3 border-b border-line/40 py-2 text-[12.5px] last:border-0">
-              <span class="w-28 shrink-0 text-muted tnum">{{ when(a.time) }}</span>
-              <span class="h-1.5 w-1.5 shrink-0 translate-y-1.5 rounded-full" :class="`tone-${isRecovery(a) ? 'ok' : priorityTone(a.priority)}`" style="background: var(--tone)" />
-              <div class="min-w-0"><div class="font-medium">{{ a.title }}</div><div class="break-words whitespace-pre-line text-muted">{{ a.message }}</div></div>
+          <div v-if="open.has(i.id)" class="grid gap-4 border-t border-line/60 bg-bg-2 px-4 py-3 pl-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,420px)]">
+            <div>
+              <div class="mb-1 text-[12px] font-medium text-muted">Alerts in this incident</div>
+              <div v-for="a in i.alerts" :key="a.id" class="flex gap-3 border-b border-line/40 py-2 text-[12.5px] last:border-0">
+                <span class="w-28 shrink-0 text-muted tnum">{{ when(a.time) }}</span>
+                <span class="h-1.5 w-1.5 shrink-0 translate-y-1.5 rounded-full" :class="`tone-${a.recovery ? 'ok' : priorityTone(a.priority)}`" style="background: var(--tone)" />
+                <div class="min-w-0"><div class="font-medium">{{ a.title }}<span v-if="a.recovery" class="ml-1.5 text-ok">recovery</span></div><div class="break-words whitespace-pre-line text-muted">{{ a.message }}</div><a v-if="a.click" :href="a.click" target="_blank" rel="noopener" class="text-accent hover:underline">Open link</a></div>
+              </div>
+            </div>
+            <div>
+              <div class="mb-1 flex items-center gap-1.5 text-[12px] font-medium text-muted"><ClipboardCheck class="h-3.5 w-3.5" /> Review <span class="font-mono font-normal opacity-70">{{ i.id }}</span></div>
+              <TriageEditor :incident="i" />
             </div>
           </div>
         </div>
       </div>
-      <EmptyState v-if="!groups.length" title="No alerts" detail="Nothing matches these filters in this window." />
+      <EmptyState v-if="!split.attention.length" title="Nothing needs attention" :detail="split.reviewed.length ? 'Every incident in this window has been reviewed.' : 'No alerts match these filters in this window.'" />
+    </Panel>
+
+    <Panel title="Reviewed" :icon="ClipboardCheck" :sub="`${split.reviewed.length} resolved or ignored`" :status="inc.status.value === 'loading' ? 'loading' : 'ok'" :rows="3">
+      <template #actions>
+        <button class="chip font-normal" :aria-expanded="showReviewed" @click="showReviewed = !showReviewed">{{ showReviewed ? 'Hide' : 'Show' }}</button>
+      </template>
+      <div v-if="showReviewed" class="divide-y divide-line/60">
+        <div v-for="i in split.reviewed" :key="i.id">
+          <button class="flex w-full items-start gap-3 px-4 py-3 text-left transition hover:bg-surface-2" :aria-expanded="open.has(i.id)" @click="toggle(i.id)">
+            <ChevronRight class="mt-0.5 h-4 w-4 shrink-0 text-muted transition" :class="open.has(i.id) ? 'rotate-90' : ''" />
+            <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" :class="`tone-${statusTone(i.status)}`" style="background: var(--tone)" />
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-[13.5px] font-medium break-words text-fg-2">{{ i.title }}</span>
+                <Badge :tone="statusTone(i.status)" :label="STATUS_LABEL[i.status]" dot />
+                <Badge :tone="stateTone(i)" :label="stateLabel(i)" />
+                <Badge tone="muted" :label="i.source" />
+              </div>
+              <div class="mt-0.5 text-[12.5px] break-words text-fg-2">“{{ i.triage?.note }}”</div>
+              <div class="text-[11.5px] text-muted">{{ i.triage?.set_by }}<template v-if="i.triage?.via && i.triage.via !== 'web'"> · {{ i.triage.via }}</template> · {{ ago(i.triage?.set_at, now) }}</div>
+            </div>
+            <div class="flex shrink-0 flex-col items-end gap-1 text-[12px] text-muted">
+              <span :title="i.last_at">{{ ago(i.last_at, now) }}</span>
+              <span v-if="i.count > 1" class="tnum">×{{ i.count }}</span>
+            </div>
+          </button>
+          <div v-if="open.has(i.id)" class="grid gap-4 border-t border-line/60 bg-bg-2 px-4 py-3 pl-14 lg:grid-cols-[minmax(0,1fr)_minmax(0,420px)]">
+            <div>
+              <div v-for="a in i.alerts" :key="a.id" class="flex gap-3 border-b border-line/40 py-2 text-[12.5px] last:border-0">
+                <span class="w-28 shrink-0 text-muted tnum">{{ when(a.time) }}</span>
+                <div class="min-w-0"><div class="font-medium">{{ a.title }}</div><div class="break-words whitespace-pre-line text-muted">{{ a.message }}</div></div>
+              </div>
+            </div>
+            <TriageEditor :incident="i" />
+          </div>
+        </div>
+      </div>
+      <div v-else class="px-4 py-3 text-[12.5px] text-muted">
+        {{ split.reviewed.length ? `${split.reviewed.length} incident${split.reviewed.length > 1 ? 's' : ''} marked resolved or ignored, each with a note on what happened.` : 'Nothing reviewed in this window yet.' }}
+        <template v-if="!signedIn"> Sign in to review incidents.</template>
+      </div>
     </Panel>
   </div>
 </template>
