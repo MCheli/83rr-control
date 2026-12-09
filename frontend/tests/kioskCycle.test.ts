@@ -4,19 +4,25 @@ import assert from 'node:assert/strict'
 import { DWELL_S, cycleSchedule, cycles, modeRound, parseCycle, slotAt, tick, type CycleClock } from '../utils/kioskCycle.ts'
 import { alertLists, alertWhen } from '../utils/map3d.ts'
 
-test('by default every colour mode, Health in every other slot, one round in 3D then one in 2D, 25 s each', () => {
+test('by default every colour mode, Health in every other slot, 3D only, 25 s each', () => {
   const cfg = parseCycle({})
   assert.equal(cfg.enabled, true)
   assert.equal(cfg.dwellS, DWELL_S)
-  assert.deepEqual(cfg.views, ['3d', '2d'])
+  assert.deepEqual(cfg.views, ['3d'])
   const round = ['health', 'memory', 'health', 'cpu', 'health', 'network', 'health', 'restarts', 'health', 'deploy']
   assert.deepEqual(modeRound(cfg.modes), round)
   const s = cycleSchedule(cfg)
+  assert.equal(s.length, 10)
+  assert.deepEqual(s.map((x) => x.metric), round)
+  assert.deepEqual(s.map((x) => x.view), Array(10).fill('3d'))
+  assert.equal(cycles(s), true)
+})
+
+test('&views=3d,2d still adds a 2D round after each 3D round', () => {
+  const s = cycleSchedule(parseCycle({ views: '3d,2d' }))
   assert.equal(s.length, 20)
   assert.deepEqual(s.slice(0, 10).map((x) => x.view), Array(10).fill('3d'))
-  assert.deepEqual(s.slice(10).map((x) => x.metric), round)
   assert.deepEqual(s.slice(10).map((x) => x.view), Array(10).fill('2d'))
-  assert.equal(cycles(s), true)
 })
 
 test('URL parameters pick the modes, views and dwell; junk falls back to the defaults', () => {
@@ -28,7 +34,7 @@ test('URL parameters pick the modes, views and dwell; junk falls back to the def
   // Aliases, case, spaces, repeats and unknown words.
   assert.deepEqual(parseCycle({ modes: 'CPU, mem,since,cpu,bogus' }).modes, ['cpu', 'memory', 'deploy'])
   assert.deepEqual(parseCycle({ modes: 'bogus' }).modes.length, 6)
-  assert.deepEqual(parseCycle({ views: '4d' }).views, ['3d', '2d'])
+  assert.deepEqual(parseCycle({ views: '4d' }).views, ['3d'])
   // Vue Router hands repeated parameters over as arrays: the first one counts.
   assert.deepEqual(parseCycle({ views: ['3d', '2d'] }).views, ['3d'])
   // Dwell is clamped to 3..600 s; nonsense is the default.
@@ -48,7 +54,8 @@ test('&cycle=0 turns it off; one view and one mode have nothing to cycle; no Web
   assert.equal(parseCycle({ cycle: 'false' }).enabled, false)
   assert.equal(parseCycle({ cycle: '1' }).enabled, true)
   assert.equal(cycles(cycleSchedule(parseCycle({ modes: 'health', views: '3d' }))), false)
-  assert.equal(cycles(cycleSchedule(parseCycle({ modes: 'health' }))), true) // 3D and 2D
+  assert.equal(cycles(cycleSchedule(parseCycle({ modes: 'health' }))), false) // 3D only by default
+  assert.equal(cycles(cycleSchedule(parseCycle({ modes: 'health', views: '3d,2d' }))), true)
   assert.deepEqual(parseCycle({ views: '3d' }, false).views, ['2d'])
 })
 

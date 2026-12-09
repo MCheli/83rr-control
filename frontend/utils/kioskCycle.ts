@@ -1,12 +1,15 @@
 // The kiosk's (and Full screen's) mode cycle: besides the 3D camera tour, the bare map steps through the colour
-// modes, Health in every other slot, and between the 3D view and the flat 2D honeycomb, one round of modes per view.
-// URL parameters override it:  &modes=health,cpu  &views=3d,2d  &dwell=30 (seconds per slot)  &cycle=0 (off).
+// modes, Health in every other slot. By default it stays in 3D; &views=3d,2d adds a round on the flat 2D honeycomb
+// after each 3D round. URL parameters:  &modes=health,cpu  &views=3d,2d  &dwell=30 (seconds per slot)  &cycle=0 (off).
 
 import type { Metric } from './honeycomb.ts'
 import type { MapView } from './mapView.ts'
 
 export const CYCLE_METRICS: Metric[] = ['health', 'memory', 'cpu', 'network', 'restarts', 'deploy']
+/** The views &views= may name. */
 export const CYCLE_VIEWS: MapView[] = ['3d', '2d']
+/** The views cycled without &views=: 3D only (the 2D rounds showed the same thing again, flat). */
+export const DEFAULT_VIEWS: MapView[] = ['3d']
 /** Seconds per slot: long enough to read the legend and for the camera to make two or three tour stops. */
 export const DWELL_S = 25
 export const DWELL_MIN_S = 3
@@ -46,7 +49,7 @@ function list<T extends string>(raw: unknown, known: readonly T[], alias: Record
 export function parseCycle(query: Record<string, unknown>, webgl = true): CycleConfig {
   const off = first(query.cycle)
   const modes = list(query.modes, CYCLE_METRICS, { since: 'deploy', 'since-deploy': 'deploy', mem: 'memory', net: 'network' }) ?? [...CYCLE_METRICS]
-  let views = list(query.views, CYCLE_VIEWS) ?? [...CYCLE_VIEWS]
+  let views = list(query.views, CYCLE_VIEWS) ?? [...DEFAULT_VIEWS]
   if (!webgl) views = ['2d']
   const d = Number(first(query.dwell))
   const dwellS = Number.isFinite(d) && d > 0 ? Math.min(DWELL_MAX_S, Math.max(DWELL_MIN_S, Math.round(d))) : DWELL_S
