@@ -244,6 +244,11 @@ every 60 s, fetched only while the view is drawing):
   there are fewer particles and no labels on the slab; the layers stay on.
   Everything is made once when the view opens (fixed-size buffers, rewritten
   in place on new data, nothing allocated per frame) and disposed with it.
+  Screenshots, frame rate and soak numbers:
+  [`docs/screenshots/host-network-layers/`](docs/screenshots/host-network-layers/).
+
+![Kiosk with the host and network layers](docs/screenshots/host-network-layers/kiosk-overview-1920x1080.png)
+![The tour's host stop](docs/screenshots/host-network-layers/kiosk-host-stop-1920x1080.png)
 
 **Mode cycle.** Alongside the camera tour the kiosk steps through the colour
 modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
