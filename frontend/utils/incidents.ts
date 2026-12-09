@@ -106,7 +106,8 @@ export function splitIncidents(list: Incident[]): { attention: Incident[]; revie
 
 /**
  * The phone's alert list: incidents needing attention (priority ≥ 3, active in the last `hours`), still
- * firing first, then highest priority, then newest; and the reviewed ones, most recently reviewed first.
+ * firing first, then highest priority, then newest; and the reviewed ones, newest incident first (reviews
+ * often land in one batch, so their review time says little about what to show first).
  */
 export function phoneTriage(list: Incident[], nowMs = Date.now(), limit = 8, hours = 72) {
   const cutoff = nowMs / 1000 - hours * 3600
@@ -114,7 +115,13 @@ export function phoneTriage(list: Incident[], nowMs = Date.now(), limit = 8, hou
   const { attention, reviewed } = splitIncidents(recent)
   const rank = (i: Incident) => (i.state === 'firing' && !i.recovered ? 0 : 1)
   attention.sort((a, b) => rank(a) - rank(b) || b.max_priority - a.max_priority || b.last_epoch - a.last_epoch)
-  return { open: attention.slice(0, limit), more: Math.max(0, attention.length - limit), reviewed: reviewed.slice(0, limit) }
+  reviewed.sort((a, b) => b.last_epoch - a.last_epoch)
+  return {
+    open: attention.slice(0, limit),
+    more: Math.max(0, attention.length - limit),
+    reviewed: reviewed.slice(0, limit),
+    reviewedTotal: reviewed.length,
+  }
 }
 
 /** High-priority incidents still firing, active in the last hour and not reviewed (the status pill). */

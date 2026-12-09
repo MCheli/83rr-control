@@ -79,7 +79,7 @@ const tabs = computed(() => NAV.filter((n) => n.to !== '/'))
       <NuxtLink v-if="phone.more" to="/alerts" class="flex min-h-[44px] items-center justify-center border-t border-line text-[12.5px] text-muted">+{{ phone.more }} more to review</NuxtLink>
       <details v-if="phone.reviewed.length" class="border-t border-line">
         <summary class="flex min-h-[44px] cursor-pointer list-none items-center gap-2 px-4 text-[12.5px] text-muted">
-          <ChevronRight class="chev h-3.5 w-3.5 transition" /> Reviewed ({{ phone.reviewed.length }})
+          <ChevronRight class="chev h-3.5 w-3.5 transition" /> Reviewed ({{ phone.reviewedTotal }})
         </summary>
         <ul class="divide-y divide-line/60 border-t border-line/60">
           <li v-for="i in phone.reviewed" :key="i.id">
@@ -93,6 +93,7 @@ const tabs = computed(() => NAV.filter((n) => n.to !== '/'))
             </button>
           </li>
         </ul>
+        <NuxtLink v-if="phone.reviewedTotal > phone.reviewed.length" to="/alerts?reviewed=1" class="flex min-h-[44px] items-center justify-center border-t border-line/60 text-[12.5px] text-muted">+{{ phone.reviewedTotal - phone.reviewed.length }} more reviewed</NuxtLink>
       </details>
       <NuxtLink to="/alerts" class="flex min-h-[44px] items-center justify-center gap-1 border-t border-line text-[12.5px] text-muted">All alerts <ChevronRight class="h-3.5 w-3.5" /></NuxtLink>
     </Panel>
