@@ -37,6 +37,8 @@ const selectedUid = ref<string | null>(null)
 const hover = ref<{ pod: any; x: number; y: number } | null>(null)
 const stage = ref<HTMLElement | null>(null)
 const narrow = ref(false)
+// Under 901 px the details panel floats over the page (with a scrim) instead of taking a column.
+const overlay = ref(false)
 // 2D honeycomb (default) or 3D columns (components/ClusterMap3D.vue, loaded only when picked).
 const view = ref<MapView>('2d')
 const webgl = ref(false)
@@ -59,9 +61,10 @@ async function refresh() {
 
 function onResize() {
   narrow.value = window.innerWidth < 640
+  overlay.value = window.innerWidth < 901
 }
 function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape') selectedUid.value = null
+  if (e.key === 'Escape') close()
 }
 
 let refreshTimer: ReturnType<typeof setInterval> | undefined
@@ -129,13 +132,67 @@ const wantedPod = ref<string | null>(null)
 const router = useRouter()
 const route = useRoute()
 // Through the router (not history.replaceState) so Vue Router's history state stays intact.
-watch(selectedUid, () => {
+// Opening the floating panel adds a history entry, so the browser's Back gesture closes it, and
+// closing it any other way steps back over that entry. The side-by-side panel only replaces.
+let pushed = false
+watch(selectedUid, (uid, prev) => {
   const p = selected.value
+  const want = p ? podKey(p) : undefined
+  if ((route.query.pod ?? undefined) === want) return
   const query = { ...route.query }
-  if (p) query.pod = podKey(p)
+  if (want) query.pod = want
   else delete query.pod
-  router.replace({ query })
+  if (want && !prev && overlay.value) {
+    pushed = true
+    router.push({ query })
+  } else if (!want && pushed) {
+    pushed = false
+    router.back()
+  } else router.replace({ query })
 })
+// Back (or Forward) moved to an entry with or without ?pod=: follow it.
+watch(
+  () => route.query.pod,
+  (pod) => {
+    if (!pod) {
+      pushed = false
+      selectedUid.value = null
+      return
+    }
+    const p = allPods.value.find((x) => podKey(x) === pod)
+    if (p && p.uid !== selectedUid.value) {
+      pushed = overlay.value
+      selectedUid.value = p.uid
+    }
+  },
+)
+function close() {
+  selectedUid.value = null
+}
+
+// Swipe the floating panel to the right to close it.
+const dragX = ref(0)
+let touch: { x: number; y: number; sideways: boolean | null } | null = null
+function onTouchStart(e: TouchEvent) {
+  if (!overlay.value || e.touches.length !== 1) return
+  touch = { x: e.touches[0].clientX, y: e.touches[0].clientY, sideways: null }
+}
+function onTouchMove(e: TouchEvent) {
+  if (!touch) return
+  const dx = e.touches[0].clientX - touch.x
+  const dy = e.touches[0].clientY - touch.y
+  if (touch.sideways == null && Math.hypot(dx, dy) > 10) touch.sideways = Math.abs(dx) > Math.abs(dy)
+  if (touch.sideways) dragX.value = Math.max(0, dx)
+}
+function onTouchEnd() {
+  if (touch?.sideways && dragX.value > 80) close()
+  touch = null
+  dragX.value = 0
+}
+// A tap on the map itself, not on a tile, closes the panel.
+function onMapClick(e: MouseEvent) {
+  if (!(e.target as Element).closest('.tile')) close()
+}
 watch(data, () => {
   if (!wantedPod.value) return
   const p = allPods.value.find((x) => podKey(x) === wantedPod.value)
@@ -474,10 +531,11 @@ function grafana(p: any): string {
           :selected-uid="selectedUid"
           :lite="phone"
           @select="select"
+          @deselect="close"
           @hover="onHover3d"
           @unsupported="no3d"
         />
-        <div v-else class="honeycomb">
+        <div v-else class="honeycomb" @click="onMapClick">
           <figure v-for="c in clusters" :key="c.name" class="cluster">
             <svg
               :viewBox="c.viewBox"
@@ -562,13 +620,23 @@ function grafana(p: any): string {
 
     <!-- Details panel -->
     <Transition name="slide">
-      <aside v-if="selected" class="details" role="dialog" :aria-label="`Details for ${selected.name}`">
+      <aside
+        v-if="selected"
+        class="details"
+        role="dialog"
+        :aria-label="`Details for ${selected.name}`"
+        :style="dragX ? { transform: `translateX(${dragX}px)`, transition: 'none' } : undefined"
+        @touchstart="onTouchStart"
+        @touchmove="onTouchMove"
+        @touchend="onTouchEnd"
+        @touchcancel="onTouchEnd"
+      >
         <div class="d-head">
           <div>
             <div class="d-app">{{ workload(selected) }}</div>
             <div class="mono dim d-pod">{{ selected.name }}</div>
           </div>
-          <button class="d-close" @click="selectedUid = null" aria-label="Close">✕</button>
+          <button class="d-close" @click="close" aria-label="Close">✕</button>
         </div>
         <div class="d-status">
           <span class="dot big" :style="{ background: STATUS[selected.health] }" />
@@ -617,7 +685,7 @@ function grafana(p: any): string {
         <div v-if="!actions.signedIn.value" class="dim small" style="margin-top: 10px">Read-only view. Sign in to sync, restart or roll back this app.</div>
       </aside>
     </Transition>
-    <div v-if="selected && narrow" class="scrim" @click="selectedUid = null" />
+    <div v-if="selected && overlay" class="scrim" @click="close" />
   </div>
 </template>
 
@@ -997,7 +1065,12 @@ function grafana(p: any): string {
   color: var(--m-text);
   border-left: 1px solid var(--m-border);
   box-shadow: -20px 0 50px rgb(0 0 0 / 40%);
-  padding: 16px 18px 24px;
+  /* Clear of the status bar / Dynamic Island in the Home Screen app (black-translucent), and of a
+     landscape notch; env() is 0 elsewhere, so these are the plain 16/18/24 px on a desktop. */
+  --d-pt: max(16px, calc(env(safe-area-inset-top) + 8px));
+  --d-pr: max(18px, env(safe-area-inset-right));
+  --d-pl: 18px;
+  padding: var(--d-pt) var(--d-pr) max(24px, calc(env(safe-area-inset-bottom) + 16px)) var(--d-pl);
   color-scheme: dark;
 }
 .details .dim {
@@ -1024,6 +1097,13 @@ function grafana(p: any): string {
   width: 32px;
   padding: 0;
   flex: none;
+  position: relative;
+}
+/* A 44 px hit area around the 32 px button. */
+.d-close::after {
+  content: '';
+  position: absolute;
+  inset: -6px;
 }
 .d-status {
   margin: 12px 0;
@@ -1143,12 +1223,13 @@ function grafana(p: any): string {
   }
   .map-tab.split .details {
     position: sticky;
-    top: 68px; /* below the layout's 56px sticky header */
+    top: calc(var(--topbar-h) + 12px); /* below the layout's sticky header (56 px + the safe area) */
     right: auto;
     bottom: auto;
     z-index: auto;
     width: auto;
-    max-height: calc(100vh - 80px);
+    max-height: calc(100vh - var(--topbar-h) - 24px);
+    padding: 16px 18px 24px; /* in the page, which already clears the safe area */
     border: 1px solid var(--m-border);
     border-radius: 12px;
     box-shadow: none;
@@ -1173,18 +1254,42 @@ function grafana(p: any): string {
   .ramp-wrap {
     width: 180px;
   }
+}
+
+/* The floating panel (phones, tablets, a narrow window): its header stays at the top while the
+   rest scrolls, its close button is a full 44 px, and touch scrolling stays vertical so a
+   sideways swipe can close it. */
+@media (max-width: 900px) {
   .details {
-    top: auto;
+    padding-top: 0;
+    touch-action: pan-y;
+    overscroll-behavior: contain;
+  }
+  .d-head {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: 0 calc(-1 * var(--d-pr)) 0 calc(-1 * var(--d-pl));
+    padding: var(--d-pt) var(--d-pr) 6px var(--d-pl);
+    background: var(--m-panel);
+    align-items: flex-start;
+  }
+  .d-close {
+    height: 44px;
+    width: 44px;
+    font-size: 18px;
+  }
+  .d-close::after {
+    content: none;
+  }
+}
+/* Phones: the panel takes the whole width. */
+@media (max-width: 767.98px) {
+  .details {
     left: 0;
     width: 100vw;
-    max-height: 82vh;
     border-left: 0;
-    border-top: 1px solid var(--m-border);
-    border-radius: 16px 16px 0 0;
-  }
-  .slide-enter-from,
-  .slide-leave-to {
-    transform: translateY(40px);
+    --d-pl: max(18px, env(safe-area-inset-left));
   }
 }
 

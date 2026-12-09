@@ -95,7 +95,7 @@ function onKey(e: KeyboardEvent) {
       <div v-if="open" class="fixed inset-0 z-50 bg-black/55 backdrop-blur-sm" @click="open = false" />
     </Transition>
     <Transition name="pop">
-      <div v-if="open" class="fixed inset-x-3 top-[12vh] z-50 mx-auto max-w-xl overflow-hidden rounded-2xl border border-line-2 bg-surface shadow-2xl" role="dialog" aria-label="Command palette">
+      <div v-if="open" class="fixed inset-x-3 top-[max(12vh,calc(env(safe-area-inset-top)+8px))] z-50 mx-auto max-w-xl overflow-hidden rounded-2xl border border-line-2 bg-surface shadow-2xl" role="dialog" aria-label="Command palette">
         <div class="flex items-center gap-3 border-b border-line px-4">
           <Search class="h-4 w-4 text-muted" />
           <input ref="input" v-model="q" class="h-12 flex-1 bg-transparent text-[14.5px] outline-none placeholder:text-muted" placeholder="Jump to a page, app or link…" @keydown="onKey" />
