@@ -93,6 +93,21 @@ export function groupAlerts(list: Alert[]): AlertGroup[] {
   return [...map.values()]
 }
 
+/**
+ * The phone summary's incident list: still-firing incidents first (highest priority, then newest),
+ * then the ones that resolved or went quiet in the last 24 h (newest first). Priority ≥ 3 only.
+ */
+export function phoneIncidents(list: Alert[], nowMs = Date.now(), limit = 8): { group: AlertGroup; state: 'open' | 'resolved' | 'quiet' }[] {
+  const groups = groupAlerts(list)
+    .filter((g) => g.maxPriority >= 3)
+    .map((group) => ({ group, state: groupState(group, nowMs) }))
+  const open = groups.filter((x) => x.state === 'open').sort((a, b) => b.group.maxPriority - a.group.maxPriority || b.group.latest.epoch - a.group.latest.epoch)
+  const recent = groups
+    .filter((x) => x.state !== 'open' && nowMs / 1000 - x.group.latest.epoch < 24 * 3600)
+    .sort((a, b) => b.group.latest.epoch - a.group.latest.epoch)
+  return [...open, ...recent].slice(0, limit)
+}
+
 export function priorityTone(p: number): string {
   return p >= 5 ? 'bad' : p >= 4 ? 'bad' : p >= 3 ? 'warn' : p >= 2 ? 'info' : 'muted'
 }

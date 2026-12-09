@@ -15,6 +15,22 @@ def test_unknown_api_path_is_404(client):
     assert client.get("/api/nope").status_code == 404
 
 
+def test_spa_serves_home_screen_files(tmp_path):
+    (tmp_path / "_nuxt").mkdir()
+    (tmp_path / "index.html").write_text("<html>app</html>")
+    (tmp_path / "manifest.webmanifest").write_text('{"name": "83rr control"}')
+    (tmp_path / "icon-192.png").write_bytes(b"\x89PNG")
+    c = TestClient(create_app(make_dashboard(), mcp=False, static_dir=tmp_path))
+    # Client routes (the phone summary included) get index.html, re-checked on every launch.
+    for path in ("/", "/mobile", "/apps/tasks"):
+        r = c.get(path)
+        assert r.text == "<html>app</html>" and r.headers["cache-control"] == "no-cache"
+    m = c.get("/manifest.webmanifest")
+    assert m.headers["content-type"].startswith("application/manifest+json")
+    assert m.headers["cache-control"] == "no-cache"
+    assert "cache-control" not in c.get("/icon-192.png").headers
+
+
 def test_apps(client):
     body = client.get("/api/apps").json()
     assert body["source"]["available"] is True

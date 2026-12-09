@@ -52,6 +52,11 @@ CONTAINERS = 'container!="",container!="POD"'
 ERROR_LEVELS = ["ERROR", "FATAL", "CRITICAL", "ALERT", "EMERG", "error", "fatal", "critical"]
 WARN_LEVELS = ["WARNING", "WARN", "warning", "warn"]
 
+# An app's error logs "spike" when the last hour has at least SPIKE_MIN_ERRORS errors and at
+# least SPIKE_FACTOR times its own hourly average over the 23 hours before.
+SPIKE_MIN_ERRORS = 3
+SPIKE_FACTOR = 3.0
+
 # Backup-like cron jobs (83rr-poweredge cron-notify.sh textfile metrics).
 BACKUP_CRON_JOBS = {
     "backup": ("NAS backup (nightly)", "nas", 26),
@@ -674,6 +679,37 @@ class DataBoard:
                 "errors_24h": self._discover_link(None, ERROR_LEVELS[:5], "now-24h"),
                 "dashboards": self.settings.dashboards_url,
             },
+        }
+
+    def log_spikes(self) -> dict:
+        """Apps whose error count in the last hour is well above their own baseline.
+
+        Same cached OpenSearch aggregation as logs_summary (no extra query): the baseline
+        is the hourly average of the 23 hours before the last one.
+        """
+        summary = self.logs_summary()
+        spikes = []
+        for r in summary["apps"]:
+            last_hour = r["error_1h"]
+            baseline = max(r["error_24h"] - last_hour, 0) / 23
+            if last_hour < max(SPIKE_MIN_ERRORS, SPIKE_FACTOR * baseline):
+                continue
+            spikes.append(
+                {
+                    "app": r["app"],
+                    "error_1h": last_hour,
+                    "error_24h": r["error_24h"],
+                    "baseline_per_hour": round(baseline, 2),
+                    # None: no errors at all in the 23 hours before (a new error source).
+                    "ratio": round(last_hour / baseline, 1) if baseline else None,
+                    "errors_link": self._discover_link(r["app"], ERROR_LEVELS[:5], "now-1h"),
+                }
+            )
+        spikes.sort(key=lambda s: (s["ratio"] is not None, -(s["ratio"] or 0), -s["error_1h"]))
+        return {
+            "source": summary["source"],
+            "rule": {"min_errors": SPIKE_MIN_ERRORS, "factor": SPIKE_FACTOR, "baseline_hours": 23},
+            "spikes": spikes,
         }
 
     # ------------------------------------------------------------ history

@@ -18,27 +18,12 @@ watch([days, appFilter], () => {
   router.replace({ query })
 })
 
-function result(d: any): string {
-  const r = (d.result ?? d.phase ?? d.status ?? 'Succeeded').toString()
-  return /fail|error/i.test(r) ? 'bad' : /run|progress|pending/i.test(r) ? 'warn' : 'ok'
-}
-function resultLabel(d: any): string {
-  return d.result ?? d.phase ?? d.status ?? 'Succeeded'
-}
+const result = deployTone
+const resultLabel = deployResultLabel
 
 const all = computed<any[]>(() => {
   const s = stored.data.value
-  const list = [...(live.data.value?.deploys ?? []), ...(s?.deploys ?? (Array.isArray(s) ? s : []))]
-  const seen = new Set<string>()
-  const out: any[] = []
-  for (const d of list) {
-    const k = `${d.app}-${d.revision}-${d.deployed_at}`
-    if (seen.has(k)) continue
-    seen.add(k)
-    out.push(d)
-  }
-  const cutoff = Date.now() - days.value * 86400_000
-  return out.filter((d) => Date.parse(d.deployed_at) >= cutoff).sort((a, b) => Date.parse(b.deployed_at) - Date.parse(a.deployed_at))
+  return mergeDeploys(live.data.value?.deploys ?? [], s?.deploys ?? (Array.isArray(s) ? s : []), days.value)
 })
 const appNames = computed(() => [...new Set(all.value.map((d) => d.app))].sort())
 const rows = computed(() => {
@@ -104,7 +89,7 @@ const status = computed(() => (live.status.value === 'loading' ? 'loading' : liv
 
     <Panel :status="status" :src="live.data.value?.source" :error="live.entry.value.error" :rows="10">
       <div v-for="g in grouped" :key="g.key">
-        <div class="sticky top-14 z-10 border-b border-line bg-surface/95 px-4 py-2 text-[12px] font-semibold text-fg-2 backdrop-blur">
+        <div class="sticky top-(--topbar-h) z-10 border-b border-line bg-surface/95 px-4 py-2 text-[12px] font-semibold text-fg-2 backdrop-blur">
           {{ dayLabel(g.key) }} <span class="font-normal text-muted">· {{ g.items.length }} deploy{{ g.items.length > 1 ? 's' : '' }}</span>
         </div>
         <ol class="relative ml-[5.5rem] border-l border-line">

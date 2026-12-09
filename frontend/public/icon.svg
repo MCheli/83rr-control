@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- 83rr control: a seven-cell honeycomb (the cluster map) in the console's violet-to-cyan accent.
+       Source of the Home Screen PNGs (apple-touch-icon 180, icon-192, icon-512, icon-maskable-512):
+       rendered opaque with headless Chromium; the cells stay inside the maskable safe zone. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#171a24" />
+      <stop offset="1" stop-color="#0a0b0f" />
+    </linearGradient>
+    <linearGradient id="hex" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#a78bfa" />
+      <stop offset="0.55" stop-color="#8b5cf6" />
+      <stop offset="1" stop-color="#06b6d4" />
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#8b5cf6" stop-opacity="0.35" />
+      <stop offset="1" stop-color="#8b5cf6" stop-opacity="0" />
+    </radialGradient>
+    <!-- pointy-top hexagon, circumradius 64 -->
+    <path id="h" d="M0-64 55.43-32V32L0 64-55.43 32V-32Z" />
+  </defs>
+  <rect width="512" height="512" fill="url(#bg)" />
+  <circle cx="256" cy="256" r="230" fill="url(#glow)" />
+  <g fill="url(#hex)" stroke="#0a0b0f" stroke-width="2">
+    <g transform="translate(256 256)">
+      <use href="#h" />
+      <use href="#h" x="121" y="0" opacity="0.9" />
+      <use href="#h" x="-121" y="0" opacity="0.55" />
+      <use href="#h" x="60.5" y="104.8" opacity="0.75" />
+      <use href="#h" x="-60.5" y="104.8" opacity="0.4" />
+      <use href="#h" x="60.5" y="-104.8" opacity="0.65" />
+      <use href="#h" x="-60.5" y="-104.8" opacity="0.85" />
+    </g>
+  </g>
+  <circle cx="256" cy="256" r="11" fill="#fff" opacity="0.95" />
+</svg>

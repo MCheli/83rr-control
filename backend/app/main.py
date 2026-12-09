@@ -7,6 +7,7 @@ the action service, the only component with write rights.
 """
 
 import logging
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
@@ -21,9 +22,13 @@ from .routes_data import data_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
+# Files a Home Screen web app must re-check on every launch (it keeps its own cache), so a new
+# release shows up without reinstalling; hashed /_nuxt assets and icons cache normally.
+REVALIDATE = {".html": "text/html", ".webmanifest": "application/manifest+json"}
+
 
 def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None,
-               mcp: bool = True) -> FastAPI:
+               mcp: bool = True, static_dir: Path | None = None) -> FastAPI:
     app = FastAPI(title="83rr control", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.dashboard = dashboard or Dashboard(settings)
     # v2 data endpoints (cp2-data); the history collector runs only in the real app.
@@ -81,7 +86,7 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     def api_not_found(rest: str) -> JSONResponse:
         return JSONResponse({"detail": "not found"}, status_code=404)
 
-    static = settings.static_dir
+    static = static_dir or settings.static_dir
     if static.is_dir():
         app.mount("/_nuxt", StaticFiles(directory=static / "_nuxt", check_dir=False), name="nuxt")
 
@@ -89,8 +94,11 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
         def spa(rest: str) -> FileResponse:
             candidate = (static / rest).resolve()
             if rest and candidate.is_file() and static.resolve() in candidate.parents:
-                return FileResponse(candidate)
-            return FileResponse(static / "index.html")
+                if candidate.suffix not in REVALIDATE:
+                    return FileResponse(candidate)
+                return FileResponse(candidate, media_type=REVALIDATE[candidate.suffix],
+                                    headers={"Cache-Control": "no-cache"})
+            return FileResponse(static / "index.html", headers={"Cache-Control": "no-cache"})
 
     return app
 
