@@ -176,13 +176,19 @@ and the links between apps, quietly, so the pods stay the subject
 `utils/map3dNetwork.ts`; data from `/api/host3d` every 10 s and `/api/net3d`
 every 60 s, fetched only while the view is drawing):
 
-- *Host* (the R630). The honeycomb stands on a dark chassis slab. Around its
-  top rim, one small segment per CPU core (56), lit and raised by that core's
-  busy % (`node_cpu_seconds_total` by `cpu`, 1 m); the slab's top grid
-  brightens and breathes very softly with the total. Memory is the R630's own
-  DIMM slots on the front margin: two banks of 12 (one per CPU), 20 of them
-  empty sockets and the four real 32 GiB sticks standing in them (EDAC lists
-  4 × 32 GiB). The sticks share the total equally and light from the bottom
+- *Host* (the R630). The honeycomb stands on a dark chassis slab, deeper in
+  front, where the CPU and the memory stand well apart, each with a two-line
+  label over its middle in its own colour, and shaped so they can't be taken
+  for each other. The **CPU** (left) is the R630's two processors as two flat
+  square chips (dark package, silver lid edge) with one small square tile per
+  logical core (28 each, 56 in all), raised and lit ice-blue → white → amber by
+  that core's busy % (`node_cpu_seconds_total` by `cpu`, 1 m); its label reads
+  "CPU · 56 CORES · x %" with the package temperature. The slab's top grid
+  brightens and breathes very softly with the total. The **memory** (right) is
+  the R630's own DIMM slots standing upright: two banks of 12, 20 of them empty
+  sockets and the four real 32 GiB sticks in them (EDAC lists 4 × 32 GiB); its
+  label reads "MEMORY · 128 GiB · x % USED" (used = apps) with apps, cache and
+  free below. The sticks share the total equally and light from the bottom
   up, one after another: apps in use (orange), then cache + buffers (blue), the
   rest dark board (`node_memory_*`: apps = total − free − buffers − cached −
   SReclaimable). Three big drums centred behind the back edge are `/`,
@@ -199,38 +205,35 @@ every 60 s, fetched only while the view is drawing):
   `edge`: receive coming down (cyan), transmit going up (orange), of `eno*`
   (cAdvisor's root cgroup, log scale; measured). It is the whole port, so LAN
   traffic counts too, and the label says "LAN PORT".
-  Arcs from `edge` to every namespace it proxies are the vhosts in homelab-k8s
-  `apps/edge/conf.d` (`backend/app/scene3d.py` `ROUTES`); their particles are
+  Links from `edge` to every namespace it proxies are the vhosts in homelab-k8s
+  `apps/edge/conf.d` (`backend/app/scene3d.py` `ROUTES`); their trails are
   the **measured** requests per minute per route over the last 10 minutes,
   counted in OpenSearch from the edge's access log (`host="…"` in the log line;
   the ingest pipeline doesn't parse it into a field for k8s pods, so each vhost
-  is a phrase match). Idle routes stay a faint arc. Without OpenSearch the arcs
-  stay and the legend says "configured routes". Faint dashed arcs are the
+  is a phrase match). Idle routes stay a faint street. Without OpenSearch the
+  streets stay and the legend says "configured routes". Faint dashed links are the
   **allowed** routes from the cluster's NetworkPolicies (egress rules resolved
   to the pods they select): an app to its own database, one namespace to
   another (Prometheus, OpenSearch, ntfy, basic-memory…), and stubs to LAN
   devices on a faint "home network" ring on the floor (Mac mini, UniFi gateway,
-  Home Assistant, the thermal printer, the LAN). The dots on them are the
+  Home Assistant, the thermal printer, the LAN). The trails on them are the
   *source pods' own* transmit bytes (cAdvisor), not traffic on that link: the
   cluster has no pod-to-pod flow data (no Hubble, no conntrack exporter), and
-  the legend says "allowed route; flow = the app's own traffic". The policies
+  the legend says "allowed route; trails = the app's own traffic". The policies
   are read live once the ServiceAccount may list them (homelab-k8s #74), else
   from `backend/app/netpol_snapshot.json` (taken 2026-12-09).
-- *Streets* (the default, an experiment). The links between namespaces don't
-  fly as arcs: they run across the slab top Tron-style, along right-angle
+- *Streets*. The links between namespaces run across the slab top
+  Tron-style, along right-angle
   streets in the gaps between the namespaces (Manhattan routing on the
   honeycomb's rows: out of the namespace to the street beside it, along it, up
   or down an alley that crosses no namespace, into the target), and their
   packets are light-cycle trails. Routes keep to one side of a street, allowed
   routes (dashed) to the other; links to LAN devices leave the slab, drop down
-  its side and cross the floor to their pad. The streets are a way of
-  drawing, not the real wiring, and the legend says so; the uplink stays the
-  vertical stream of bits and links inside a namespace stay small arcs
-  (`utils/map3dStreets.ts`). `&links=straight` shows the arcs instead,
-  `&links=streets` the streets. To make the arcs the default again, set
-  `LINK_STYLE_DEFAULT` to `'straight'` in `frontend/utils/map3dStreets.ts`
-  (one line); to drop streets entirely, `git revert` the commit that added
-  that file.
+  its side and cross the floor to their pad (round the CPU and memory, not
+  through them). The streets are a way of drawing, not the real wiring, and
+  the legend says so; the uplink stays the vertical stream of bits and links
+  inside a namespace stay small arcs (`utils/map3dStreets.ts`). There is no
+  other mode: the earlier straight arcs between namespaces are gone.
 - The legend (top left) has a Host and a Network part, each with an on/off
   toggle on the page (remembered on the device); the kiosk always shows both.
   The overview frames the slab and the drums, and every other overview stop

@@ -2,21 +2,9 @@
 // one namespace's centre to another's, a link runs across the slab top along right-angle streets in the gaps
 // between the namespaces (Manhattan routing on the honeycomb's row layout), and its packets are light-cycle trails.
 // The streets are a way of drawing the link, not a cable path. Pure functions, so they can be unit tested.
-//
-// Revert: set LINK_STYLE_DEFAULT to 'straight' (one line), or `git revert` the commit that added this file.
-// Either way ?links=straight / ?links=streets picks one per page.
 
 import { SLAB_T, type Slab } from './map3dHost.ts'
 import type { Vec3 } from './map3dNetwork.ts'
-
-export type LinkStyle = 'streets' | 'straight'
-/** The links' default look; `?links=straight` or `?links=streets` overrides it per page. */
-export const LINK_STYLE_DEFAULT: LinkStyle = 'streets'
-
-export function linkStyle(search: string | null | undefined): LinkStyle {
-  const v = new URLSearchParams(search ?? '').get('links')
-  return v === 'straight' || v === 'streets' ? v : LINK_STYLE_DEFAULT
-}
 
 /** Most points a street path has (stub, street, alley in and out, street, stub; for a LAN pad: the drop and the floor). */
 export const PATH_POINTS = 10
@@ -55,7 +43,7 @@ export interface Streets {
   /** z of street k: street k runs just before row k (k = 0 the back margin, k = rows.length the front). */
   streets: number[]
   blocks: Map<string, Block>
-  /** x range the alleys may use (inside the CPU rim). */
+  /** x range the alleys may use (inside the slab's edge). */
   xMin: number
   xMax: number
   slab: Slab
@@ -186,7 +174,10 @@ export function streetPath(g: Streets, from: string, to: End, lane: number): Vec
   add(sx, y, si === a.row ? a.z0 : a.z1)
   add(sx, y, g.streets[si] + lane)
   if (pz < s.z0 || pz > s.z1) {
-    const ex = Math.max(g.xMin, Math.min(g.xMax, px)) + lane
+    let ex = Math.max(g.xMin, Math.min(g.xMax, px))
+    // Out over the front margin: go round the CPU and memory, not through them.
+    if (pz > s.z1) for (const [h0, h1] of s.hw) if (ex > h0 && ex < h1) ex = ex - h0 < h1 - ex ? h0 : h1
+    ex += lane
     hop(si, sx, ti, ex)
     const ez = pz < s.z0 ? s.z0 : s.z1
     add(ex, y, ez)

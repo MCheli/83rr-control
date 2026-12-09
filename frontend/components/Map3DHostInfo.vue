@@ -20,8 +20,9 @@ const fromSnapshot = computed(() => props.net?.sources?.policies?.from === 'snap
     <div class="title">The R630</div>
     <div class="ns">Dell PowerEdge · {{ host?.cpu?.count ?? '—' }} cores · {{ bytes(host?.memory?.total_bytes) }}</div>
     <p class="desc">
-      The slab under the apps is the server: its rim lights each CPU core by how busy it is, its four memory sticks
-      fill with what the apps and the cache use, the drums are the disks and the cloud is its network port.
+      The slab under the apps is the server. At its front, the two CPU chips light a tile per core by how busy it
+      is and, to their right, the four memory sticks fill with what the apps and the cache use. The drums are the
+      disks and the cloud is its network port.
     </p>
     <dl class="grid">
       <div>

@@ -1,14 +1,18 @@
 // Unit tests for the 3D map's host and network layers (utils/map3dHost.ts, utils/map3dNetwork.ts; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { SLAB_MARGIN, bayLights, diskTone, edacErrors, hostLines, logLevel, memorySplit, rimPoints, slabLayout, stickFill, upsState } from '../utils/map3dHost.ts'
-import { CLOUD_Y, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
+import { CPU_SOCKETS, FRONT_BAY, SLAB_MARGIN, bayLights, cpuLayout, diskTone, edacErrors, hostLines, logLevel, memorySplit, slabLayout, stickFill, upsState } from '../utils/map3dHost.ts'
+import { CLOUD_UNDER, CLOUD_Y, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
 
 const slab = slabLayout(40, 30)
 
-test('the slab wraps the honeycomb with a margin and the drums stand behind the middle of its back edge', () => {
+test('the slab wraps the honeycomb with a margin (deeper in front) and the drums stand behind its back edge', () => {
   assert.equal(slab.w, 40 + 2 * SLAB_MARGIN)
-  assert.equal(slab.d, 30 + 2 * SLAB_MARGIN)
+  assert.equal(slab.d, 30 + 2 * SLAB_MARGIN + FRONT_BAY)
+  assert.equal(slab.z0, -15 - SLAB_MARGIN)
+  assert.equal(slab.z1, 15 + SLAB_MARGIN + FRONT_BAY)
+  assert.equal(slab.zMid, (slab.z0 + slab.z1) / 2)
+  assert.ok(slab.extentD / 2 >= slab.z1 && slab.extentD / 2 >= -slab.drums[0][1], 'the centred overview frames the front and the drums')
   assert.equal(slab.drums.length, 3)
   for (const [, z] of slab.drums) assert.ok(z < slab.z0, 'behind the back edge')
   assert.equal(slab.drums[1][0], 0, 'centred')
@@ -17,14 +21,48 @@ test('the slab wraps the honeycomb with a margin and the drums stand behind the 
   assert.ok(slab.extentD > slab.d, 'the overview frames the drums too')
 })
 
-test('DIMM slots: two banks of 12 on the front margin, the four sticks in fill order', () => {
+test('DIMM slots: two banks of 12 in the front bay, centred on the memory label, the four sticks in fill order', () => {
   assert.equal(slab.dimms.length, 24)
-  for (const d of slab.dimms) assert.ok(d.z < slab.z1 - 1 && d.z > slab.z1 - SLAB_MARGIN, 'between the rim and the honeycomb')
+  for (const d of slab.dimms) assert.ok(d.z < slab.z1 - 1 && d.z > 15, 'in front of the honeycomb')
   assert.deepEqual(
     slab.dimms.filter((d) => d.stick >= 0).map((d) => d.stick),
     [0, 1, 2, 3],
   )
-  assert.ok(slab.dimms[11].x < 0 && slab.dimms[12].x > 0, 'one bank either side of the middle')
+  const mid = (slab.dimms[0].x + slab.dimms[23].x) / 2
+  assert.ok(Math.abs(mid - slab.mem[0]) < 1e-9, 'the memory label stands over the middle of the slots')
+  assert.equal(slab.dimms[0].z, slab.mem[1])
+  // The four real sticks stand together in the middle (each bank's slots 1 and 2, banks mirrored), left to right.
+  assert.deepEqual(
+    slab.dimms.map((d, i) => (d.stick >= 0 ? i : -1)).filter((i) => i >= 0),
+    [10, 11, 12, 13],
+  )
+  for (let i = 1; i < 24; i++) assert.ok(slab.dimms[i].x > slab.dimms[i - 1].x, 'left to right')
+})
+
+test('CPU on the left, memory on the right, well apart and clear of each other', () => {
+  assert.ok(slab.cpu[0] < slab.mem[0])
+  const [cpuX, memX] = slab.hw
+  assert.ok(memX[0] - cpuX[1] > 4.9, `gap ${memX[0] - cpuX[1]}`)
+  for (const [a, b] of slab.hw) assert.ok(a > slab.x0 && b < slab.x1, 'on the slab')
+  // The whole CPU + memory group is centred on the slab.
+  assert.ok(Math.abs(cpuX[0] + memX[1]) < 1e-9)
+})
+
+test('CPU: two square chips with a tile per core, centred over the CPU label, inside its x range', () => {
+  const { tiles, plates } = cpuLayout(slab, 56)
+  assert.equal(tiles.length, 56)
+  assert.equal(plates.length, CPU_SOCKETS)
+  assert.equal(new Set(tiles.map((p) => `${p.x.toFixed(3)},${p.z.toFixed(3)}`)).size, 56, 'no two tiles overlap')
+  assert.ok(Math.abs((plates[0].x + plates[1].x) / 2 - slab.cpu[0]) < 1e-9, 'chips centred on the label')
+  for (const p of plates) assert.ok(Math.abs(p.w - p.d) < 1, 'roughly square')
+  for (const t of tiles) {
+    const on = plates.some((p) => Math.abs(t.x - p.x) < p.w / 2 && Math.abs(t.z - p.z) < p.d / 2)
+    assert.ok(on, `tile ${t.x},${t.z} on a chip`)
+    assert.ok(t.x > slab.hw[0][0] && t.x < slab.hw[0][1])
+  }
+  // Half the cores on each chip.
+  assert.equal(tiles.filter((t) => t.x < slab.cpu[0]).length, 28)
+  assert.deepEqual(cpuLayout(slab, 0), { tiles: [], plates: [] })
 })
 
 test('sticks fill one after another: apps, then cache', () => {
@@ -34,18 +72,6 @@ test('sticks fill one after another: apps, then cache', () => {
   assert.ok(Math.abs(s1.apps - 0.2) < 1e-9 && Math.abs(s1.cache - 0.8) < 1e-9)
   assert.deepEqual(stickFill(m, 2, 4), { apps: 0, cache: 0 })
   assert.deepEqual(stickFill(null, 0, 4), { apps: 0, cache: 0 })
-})
-
-test('one rim segment per core, all on the rim, evenly spread', () => {
-  const pts = rimPoints(slab, 56)
-  assert.equal(pts.length, 56)
-  for (const p of pts) {
-    const onX = Math.abs(Math.abs(p.x) - (slab.w / 2 - 0.85)) < 1e-9
-    const onZ = Math.abs(Math.abs(p.z) - (slab.d / 2 - 0.85)) < 1e-9
-    assert.ok(onX || onZ, `point ${p.x},${p.z} on the rim`)
-  }
-  assert.equal(new Set(pts.map((p) => `${p.x.toFixed(3)},${p.z.toFixed(3)}`)).size, 56)
-  assert.deepEqual(rimPoints(slab, 0), [])
 })
 
 test('memory split adds up and survives missing data', () => {
@@ -190,8 +216,15 @@ test('the network scene: uplink, one arc per routed namespace, allowed links das
   const tx = s.arcs.find((a) => a.kind === 'tx')!
   assert.ok(rx.p0[1] > rx.p2[1] && tx.p0[1] < tx.p2[1])
   for (const a of [rx, tx]) assert.ok(a.p0[0] === a.p2[0] && a.p0[2] === a.p2[2] && a.p1[0] === a.p0[0], 'vertical')
-  // Routes rise higher than the allowed links between the same places.
-  assert.ok(tasks.p1[1] > allowed[1].p1[1])
+  // The bit stream meets the (smaller) cloud's underside.
+  assert.equal(rx.p0[1], CLOUD_Y - CLOUD_UNDER)
+  // Every link between namespaces carries its ends for the streets; only links inside one namespace are arcs.
+  for (const a of [...routes, ...allowed]) {
+    const inside = !a.from
+    assert.equal(!a.to, inside)
+    if (inside) assert.ok(a.p1[1] > Math.max(a.p0[1], a.p2[1]), 'a link inside a namespace arcs over its columns')
+  }
+  assert.ok(routes.every((a) => a.from === 'edge'))
 })
 
 test('without the edge namespace there is no uplink and no routes', () => {
