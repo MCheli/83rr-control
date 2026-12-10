@@ -20,8 +20,7 @@ browser ─▶ edge (server.ops, LAN only) ─▶ control-page pod (backend, rea
 
 Image `ghcr.io/mcheli/83rr-control-actions`, built from this folder by the same
 CI workflow (lint, tests, image smoke test; published from `main` only).
-Manifests: [MCheli/homelab-k8s](https://github.com/MCheli/homelab-k8s)
-`apps/control-actions/` (Argo CD app `control-actions`, namespace
+Manifests: the private GitOps repo's `apps/control-actions/` (Argo CD app `control-actions`, namespace
 `control-page`) and the console's own `apps/control-page/`.
 
 ## Verbs
@@ -214,7 +213,7 @@ sign-in-free read view; that identity can't write, read the audit log or act.
   back. It shows the same message text as before and nothing more.
 - The MCP connector's Google sign-ins return to the same `/auth/callback`;
   mcp_oauth handles those first and never touches `cp_session`/`cp_oauth`.
-- Secure cookies need HTTPS: sign in at https://server.ops.markcheli.com (the
+- Secure cookies need HTTPS: sign in at `https://server.ops.markcheli.com` (the
   NodePort fallback on plain HTTP can read but not sign in).
 - Read-only endpoints stay open on the LAN as in v1. `/api/actions/*` and
   `/api/audit` answer 401 without a session.
@@ -229,8 +228,7 @@ sign-in-free read view; that identity can't write, read the audit log or act.
 | `POST /api/actions/{app}/{action}` | body `{revision_id?, reason?}`, header `X-CSRF-Token` → `{audit_id, status: ok/error/pending, detail}` (HTTP 202 when pending) |
 | `GET /api/audit?limit=` | `[{id, at, user, app, action, params, result, detail, finished_at}]` |
 
-**OAuth client**: the web client the Tasks, Cookbook and Knowledge apps share
-(Google Cloud project `tasks-493815`), with
+**OAuth client**: the web client the Tasks, Cookbook and Knowledge apps share, with
 `https://server.ops.markcheli.com/auth/callback` added as an authorized
 redirect URI on 2026-12-07. No JavaScript origin is needed.
 
