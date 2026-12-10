@@ -1,7 +1,7 @@
 import tailwindcss from '@tailwindcss/vite'
 
 // Statically generated single-page app; FastAPI serves .output/public and the /api routes.
-// `npm run dev` proxies /api and /auth to CONTROL_API_TARGET (default: a local backend on :8000;
+// `pnpm dev` proxies /api and /auth to CONTROL_API_TARGET (default: a local backend on :8000;
 // point it at the live page with CONTROL_API_TARGET=http://192.168.1.179:30220).
 const apiTarget = (process.env.CONTROL_API_TARGET || 'http://127.0.0.1:8000').replace(/\/$/, '')
 

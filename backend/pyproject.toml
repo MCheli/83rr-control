@@ -1,3 +1,29 @@
+[project]
+name = "83rr-control-backend"
+version = "0.1.0"
+description = "83rr control page: read API, MCP connector and the static Nuxt site (ghcr.io/mcheli/83rr-control)."
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fastapi>=0.165.2",
+    "uvicorn>=0.56.0",
+    "httpx>=0.29.0",
+    "kubernetes>=37.0.3",
+    "pyjwt[crypto]>=2.15.1",
+    # MCP connector (app/mcp_server.py) and the vendored mcp_oauth.
+    "mcp>=2.3,<3",
+    "sqlalchemy>=2",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.uv]
+# Not a package: the image copies app/ and installs only the locked dependencies.
+package = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "tests"]

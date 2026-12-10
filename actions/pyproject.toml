@@ -1,3 +1,26 @@
+[project]
+name = "83rr-control-actions"
+version = "0.1.0"
+description = "83rr control action service: signed sync/restart/rollback requests (ghcr.io/mcheli/83rr-control-actions)."
+requires-python = ">=3.11,<3.12"
+dependencies = [
+    "fastapi>=0.165.2",
+    "uvicorn>=0.56.0",
+    "kubernetes>=37.0.3",
+]
+
+[dependency-groups]
+dev = [
+    # FastAPI's TestClient.
+    "httpx>=0.29.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.uv]
+# Not a package: the image copies app/ and installs only the locked dependencies.
+package = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "tests"]

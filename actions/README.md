@@ -272,9 +272,9 @@ Rotating the signing secret: recreate it, then restart both Deployments.
 ## Run locally
 
 ```bash
-cd actions
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q && .venv/bin/python -m ruff check .
+cd actions          # its own uv project (pyproject.toml + uv.lock); `make setup` at the root does all of it
+uv sync --frozen
+uv run pytest -q && uv run ruff check .
 CONTROL_ACTIONS_SIGNING_SECRET=dev CONTROL_ACTIONS_ALLOWED_EMAILS=me@example.com \
-  CONTROL_ACTIONS_DB=/tmp/audit.db .venv/bin/uvicorn app.main:create_app --factory --port 8001
+  CONTROL_ACTIONS_DB=/tmp/audit.db uv run uvicorn app.main:create_app --factory --port 8001
 ```

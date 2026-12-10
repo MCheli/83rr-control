@@ -19,7 +19,7 @@ updates:
     schedule:
       interval: weekly
     ignore:
-      # A Python minor bump changes the wheels the requirements resolved; do those by hand.
+      # A Python minor bump changes the wheels uv.lock resolved (and .python-version); do those by hand.
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
       # Stay on the current Node major (LTS line).
@@ -29,8 +29,8 @@ updates:
       minor-and-patch:
         update-types: ["minor", "patch"]
 
-  # requirements.txt is the pinned lockfile compiled from requirements.in in each service.
-  - package-ecosystem: pip
+  # Each Python service is its own uv project (pyproject.toml + uv.lock).
+  - package-ecosystem: uv
     directories:
       - "/backend"
       - "/actions"
@@ -40,6 +40,7 @@ updates:
       minor-and-patch:
         update-types: ["minor", "patch"]
 
+  # The npm ecosystem reads frontend/pnpm-lock.yaml.
   - package-ecosystem: npm
     directory: "/frontend"
     schedule:
