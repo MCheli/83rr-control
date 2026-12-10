@@ -18,11 +18,10 @@ claude.ai connector for the same data.
 v1 was read-only: no buttons that changed anything. v2 (Dec 7 2026) added
 the sign-in and the action service; the connector and alert triage followed.
 
-Live at **https://server.ops.markcheli.com** through the edge, and at
-http://192.168.1.179:30220 (NodePort); both LAN only, the router forwards no
-port to them. Deployed from
-[MCheli/homelab-k8s](https://github.com/MCheli/homelab-k8s) `apps/control-page/`
-and `apps/control-actions/`.
+It runs at `server.ops.markcheli.com` through the edge and on NodePort 30220
+(`http://192.168.1.179:30220`); both are LAN only, and the router forwards no
+port to them. Argo CD deploys it from a private GitOps repo
+(`apps/control-page/` and `apps/control-actions/`).
 
 ![cluster map, memory view](docs/map-memory.png)
 
@@ -505,9 +504,8 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
   handshake. The only thing the app writes is its SQLite history file
   (alert triage is stored by the action service, below).
 - Secrets (created out of band, never in git): `control-page-env`
-  (`CONTROL_NTFY_TOKEN`) and `control-page-data` (`CONTROL_DEPTRACK_API_KEY`;
-  1Password, vault Agents, "Dependency-Track read-only API key (83rr
-  control)"; Dependency-Track team "83rr-control (read-only)").
+  (`CONTROL_NTFY_TOKEN`) and `control-page-data` (`CONTROL_DEPTRACK_API_KEY`,
+  from the Dependency-Track team "83rr-control (read-only)").
 
 ## Actions and sign-in (v2)
 
@@ -579,9 +577,8 @@ the page itself stays LAN-only on server.ops.
   `/auth/callback`, which hands MCP sign-ins to `handle_google_callback_if_mcp`
   first; the page's own login falls through unchanged. Tokens are SQLite on
   the history volume (`/var/lib/control/mcp_oauth.db`, tables `mcp_oauth_*`).
-- **Agent key**: one bearer key for scripts (1Password, vault Agents, "Control
-  MCP agent key"); the app holds only its SHA-256 and maps it to
-  `CONTROL_MCP_AGENT_EMAIL`.
+- **Agent key**: one bearer key for scripts; the app holds only its SHA-256
+  and maps it to `CONTROL_MCP_AGENT_EMAIL`.
 - **Read tools** (same data as the API): `control_summary`, `control_apps`,
   `control_deploys`, `control_workloads`, `control_host`, `control_alerts`,
   `control_links`, `control_map`, `control_uptime`, `control_certs`,
@@ -637,3 +634,15 @@ the page itself stays LAN-only on server.ops.
   write them as textfile metrics; the API already has the fields.
 - Grafana firing alerts as a second alert source (needs a read-only Grafana
   service account token).
+
+## Related
+
+- [83rr-poweredge](https://github.com/MCheli/83rr-poweredge): the server's host
+  config; its cron jobs write the backup, cron and UPS metrics this page reads.
+- [mcp-oauth](https://github.com/MCheli/mcp-oauth): the OAuth 2.1 server the MCP
+  connector vendors for sign-in.
+- [server.markcheli.com](https://server.markcheli.com)
+  ([source](https://github.com/MCheli/server-site)): how the server this page
+  watches is built, deployed and secured.
+
+Built by [Mark Cheli](https://markcheli.com).
