@@ -1,12 +1,28 @@
 # 83rr control
 
 One LAN-only page that shows what runs on the R630 homelab server
-(83rr-poweredge, 192.168.1.179, k3s + Argo CD) and how healthy it is.
-**Read-only:** v1 has no buttons that change anything.
+(83rr-poweredge, 192.168.1.179, k3s + Argo CD) and how healthy it is, plus a
+claude.ai connector for the same data.
 
-Live at **http://192.168.1.179:30220** (LAN only; the router forwards no port
-in the NodePort range). Deployed from
-[MCheli/homelab-k8s](https://github.com/MCheli/homelab-k8s) `apps/control-page/`.
+- **Anyone on the LAN can look**: apps, deploys, pods, host, alerts, uptime,
+  certificates, backups, security, logs, a live 2D/3D cluster map and a
+  kiosk mode for a wall screen. Viewing needs no sign-in.
+- **Mark can act**: a Google sign-in limited to his address unlocks Sync,
+  Restart, Roll back and Resume auto-sync on allowlisted apps, and alert
+  triage notes. Those requests go to a separate action service
+  (`actions/`) that checks an allowlist and writes an audit log. The page's
+  own backend still has no write rights in Kubernetes.
+- **Claude can read and act** through the MCP connector at
+  `control.markcheli.com/mcp`, with the same allowlist and audit log.
+
+v1 was read-only: no buttons that changed anything. v2 (Dec 7 2026) added
+the sign-in and the action service; the connector and alert triage followed.
+
+Live at **https://server.ops.markcheli.com** through the edge, and at
+http://192.168.1.179:30220 (NodePort); both LAN only, the router forwards no
+port to them. Deployed from
+[MCheli/homelab-k8s](https://github.com/MCheli/homelab-k8s) `apps/control-page/`
+and `apps/control-actions/`.
 
 ![cluster map, memory view](docs/map-memory.png)
 
@@ -333,7 +349,9 @@ browser ──▶ NodePort 30220 ──▶ control-page pod (FastAPI, uvicorn, u
                                  ├─ OpenSearch       _search only (logs, backup heartbeats, fail2ban, auth)
                                  ├─ Dependency-Track GET /api/v1/project (VIEW_PORTFOLIO key from a Secret)
                                  ├─ edge nginx       TLS handshakes on 192.168.1.179:443 (certificate expiry)
-                                 └─ SQLite           /var/lib/control/history.db (PVC): 90-day event history
+                                 ├─ SQLite           /var/lib/control/history.db (PVC): 90-day event history
+                                 └─ control-actions  :8001, HMAC-signed requests (actions, triage, audit log)
+                                                      └─ its own ServiceAccount: the only writer
 ```
 
 - `backend/app/sources.py`: one reader per source; raises on failure.
@@ -375,8 +393,10 @@ routes in `backend/app/routes_data.py`):
 
 ### API
 
-All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
-`{available, stale, error, fetched_at}`.
+All JSON. Reads are `GET` and need no sign-in. The few `POST`s (actions,
+alert triage, logout) need the Google session and an `X-CSRF-Token`, and the
+backend only forwards them, signed, to the action service. Every read payload
+carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`.
 
 | Path | |
 |---|---|
@@ -403,6 +423,11 @@ All `GET`, all JSON. Every payload carries a `source` (or `sources`) block:
 | `POST /api/alerts/incidents/{id}/triage` | session + `X-CSRF-Token`; body `{status, note}`; `id` may be any alert id in the incident → `{audit_id, status, detail, record}` |
 | `/api/history/deploys?days=1..90` | stored deploys (`result` Succeeded, or Failed/Error for failed syncs) |
 | `/api/history/restarts?days=1..90` | stored container restarts (pod, container, reason, exit code) |
+| `/auth/login`, `/auth/callback`, `POST /auth/logout` | Google sign-in (same-window redirect; session cookie) |
+| `/api/me` | sign-in state and the CSRF token |
+| `/api/actions/catalog` | session; allowlisted apps with their actions, revisions and auto-sync state; every other app as protected |
+| `POST /api/actions/{app}/{action}` | session + `X-CSRF-Token`; `action` is `sync`, `restart`, `rollback` or `resume_autosync`; body `{revision_id?, reason?}` → `{audit_id, status: pending}` |
+| `/api/audit?limit=` | session; the action service's audit log, newest first |
 
 Bad parameters answer 400. Pages with several sources carry a `sources`
 block with one entry per source.
@@ -458,12 +483,17 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
   persistentvolumeclaims, namespaces, `networkpolicies.networking.k8s.io`
   (for the 3D map's allowed routes; homelab-k8s #74) and `applications.argoproj.io`. No
   secrets, no write verbs (`kubectl auth can-i get secrets
-  --as=system:serviceaccount:control-page:control-page` → `no`).
+  --as=system:serviceaccount:control-page:control-page` → `no`). This is
+  still true with v2: the buttons don't give the page any write rights.
+- Writes (actions and triage) happen only in the action service, which
+  accepts nothing but HMAC-signed requests from the control-page pod, checks
+  the email against its allowlist and the app against its own allowlist and
+  protected list, and audits every request. See "Actions and sign-in" below.
 - The pod runs as non-root with a read-only root filesystem, all
   capabilities dropped; its NetworkPolicy admits the LAN, the node and pods on
   :8000 and lets it reach only DNS, the Kubernetes API, Prometheus, ntfy,
-  Uptime Kuma (:3001), OpenSearch (:9200), the Dependency-Track API (:8080)
-  and the edge on 192.168.1.179:443.
+  Uptime Kuma (:3001), OpenSearch (:9200), the Dependency-Track API (:8080),
+  the action service (:8001) and the edge on 192.168.1.179:443.
 - The page is LAN only. The one public route is control.markcheli.com, where
   the edge passes only the MCP connector's paths (see "MCP connector" below);
   every `/mcp` call needs a token from the Google sign-in or the agent key.
@@ -482,12 +512,24 @@ docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 80
 ## Actions and sign-in (v2)
 
 Sync, restart, rollback and resume auto-sync of allowlisted apps, behind a
-Google sign-in limited to Mark. The page's own backend still has no write
-rights: it signs each request (HMAC, 60 s window, single-use nonce) and hands it
-to a separate action service (`actions/`, image
+Google sign-in limited to Mark (`CONTROL_ALLOWED_EMAILS`). The page's own
+backend still has no write rights: it signs each request (HMAC, 60 s window,
+single-use nonce) and hands it to a separate action service (`actions/`, image
 `ghcr.io/mcheli/83rr-control-actions`) with its own narrowly scoped
-ServiceAccount, admission policies, an allowlist and an audit log. Design,
-endpoints, scope proof and tests: [actions/README.md](actions/README.md).
+ServiceAccount, admission policies, an allowlist and an audit log.
+
+| Button | What happens |
+|---|---|
+| **Sync** | Argo CD sync of the app's current target |
+| **Restart** | rollout restart of the app's Deployments |
+| **Roll back** | pauses auto-sync and syncs to an earlier Argo CD history entry (asks for the revision and the typed app name); the app stays pinned until Resume |
+| **Resume auto-sync** | turns auto-sync back on, so the latest commit and image apply again |
+
+Signed out, the page shows no buttons. Apps not on the allowlist show as
+protected. A request returns `pending` at once; the service watches the app
+until it is healthy (or times out) and writes the result into the audit log,
+which the Activity tab shows (who, app, action, parameters, reason, result).
+Design, endpoints, scope proof and tests: [actions/README.md](actions/README.md).
 
 ## Alert triage
 
@@ -568,15 +610,28 @@ the page itself stays LAN-only on server.ops.
 | `CONTROL_TZ` | `America/New_York` (alerts_recent times) |
 | `FORWARDED_ALLOW_IPS` | uvicorn: proxies trusted for `X-Forwarded-For` (the Deployment sets the pod network) |
 
-## Roadmap (v2)
+## Roadmap
 
-- **Actions**: deploy, sync, restart and roll back an app, behind a separate
-  allowlisted deployer service (its own ServiceAccount with narrow write
-  rights, an explicit app allowlist, an audit log); this page stays read-only.
-- Done in v2 (backend): Uptime Kuma, Dependency-Track, backups, fail2ban
-  and auth failures, certificates, log summary, metric series and the
-  90-day event store (SQLite rather than Postgres: one writer, one small
+### Shipped
+
+- **v1** (read-only): Argo CD apps and deploys, pods, host metrics, ntfy
+  alerts, links.
+- **v2 data**: Uptime Kuma, Dependency-Track, backups, fail2ban and auth
+  failures, certificates, log summary and error spikes, metric series and
+  the 90-day event store (SQLite rather than Postgres: one writer, one small
   table).
+- **v2 actions**: Google sign-in, Sync / Restart / Roll back / Resume
+  auto-sync through the separate action service (own ServiceAccount, app
+  allowlist, audit log); the page's backend stays without write rights.
+- **Alert triage**: incidents with status and notes, on the page, the phone
+  view and the connector.
+- **MCP connector** for claude.ai with read and write tools.
+- **Map**: 2D honeycomb and 3D view with host and network layers, auto tour,
+  kiosk URL and mode cycle; reboot-aware health.
+- **Phone**: `/mobile` summary and the Home Screen app with update check.
+
+### Still planned
+
 - **Off-site backup detail**: snapshot count, repository size and the
   weekly restore-test result need `offsite-backup.sh` (83rr-poweredge) to
   write them as textfile metrics; the API already has the fields.
