@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 # ---- Stage 1: generate the Nuxt site ----
-FROM node:24.22.3-alpine AS frontend-build
+FROM node:24.23.0-alpine AS frontend-build
 WORKDIR /app/frontend
 COPY frontend/ ./
 RUN npm ci --no-audit --no-fund && npm run build && node scripts/check-build.mjs
