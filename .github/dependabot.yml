@@ -1,0 +1,49 @@
+# Weekly dependency updates; minor and patch bumps arrive as one grouped PR per ecosystem.
+# Base-image bumps (docker) pair with the Friday fresh-base rebuild in CI: the rebuild picks up
+# OS fixes inside a tag, these PRs move the tag itself.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # Dockerfile (dashboard image) and actions/Dockerfile (control-actions image).
+  - package-ecosystem: docker
+    directories:
+      - "/"
+      - "/actions"
+    schedule:
+      interval: weekly
+    ignore:
+      # A Python minor bump changes the wheels the requirements resolved; do those by hand.
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Stay on the current Node major (LTS line).
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # requirements.txt is the pinned lockfile compiled from requirements.in in each service.
+  - package-ecosystem: pip
+    directories:
+      - "/backend"
+      - "/actions"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: npm
+    directory: "/frontend"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
