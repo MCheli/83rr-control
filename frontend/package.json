@@ -2,6 +2,10 @@
   "name": "83rr-control-frontend",
   "private": true,
   "type": "module",
+  "packageManager": "pnpm@10.34.9",
+  "engines": {
+    "node": ">=24 <25"
+  },
   "scripts": {
     "dev": "nuxt dev",
     "dev:live": "CONTROL_API_TARGET=http://192.168.1.179:30220 nuxt dev --port 3300 --host 127.0.0.1",
@@ -19,5 +23,10 @@
     "tailwindcss": "^4.3.5",
     "uplot": "^1.6.32",
     "vue": "^3.5.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
   }
 }

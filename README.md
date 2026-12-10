@@ -456,24 +456,36 @@ block with one entry per source.
 
 ## Run locally
 
+Tooling: [uv](https://docs.astral.sh/uv/) for the two Python services (each is
+its own uv project: `backend/` and `actions/` have a `pyproject.toml`, `uv.lock`
+and `.python-version` 3.11, the images' Python), pnpm 10 for the frontend
+(version pinned in `frontend/package.json`'s `packageManager`; `corepack enable`
+or `npm i -g pnpm@10.34.9`), Node from `.nvmrc` (24.23.0, the Dockerfile's base).
+
 ```bash
+make setup          # uv sync in backend/ and actions/, pnpm install in frontend/
+make test           # what CI's backend, actions and frontend jobs run (lint + tests)
+make build          # nuxt generate + the build check
+
 # backend (uses ~/.kube/config when not in a cluster; without one, the k8s panels say unavailable)
 cd backend
-python3 -m venv .venv
-.venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest -q
-CONTROL_PROMETHEUS_URL=http://localhost:9090 .venv/bin/uvicorn app.main:app --reload --port 8000
+uv run pytest -q
+CONTROL_PROMETHEUS_URL=http://localhost:9090 uv run uvicorn app.main:app --reload --port 8000
 
 # frontend (dev server proxies /api to :8000)
 cd frontend
-npm ci
-npm run dev
-npm run dev:live                        # same UI against the live API (LAN): http://127.0.0.1:3300
-npm test && npm run build && npm run build:check   # what CI runs
+pnpm dev
+pnpm dev:live                           # same UI against the live API (LAN): http://127.0.0.1:3300
+pnpm test && pnpm build && pnpm build:check   # what CI runs
 
 # or the whole image
 docker build -t 83rr-control . && docker run --rm --read-only --tmpfs /tmp -p 8000:8000 83rr-control
 ```
+
+Dependencies: change `pyproject.toml` with `uv add`/`uv remove` (or edit it and
+run `uv lock`) inside the service directory, and `pnpm add` in `frontend/`;
+commit the lockfile with it. The images install exactly what the lockfiles
+say (`uv sync --frozen --no-dev`, `pnpm install --frozen-lockfile`).
 
 ## Security
 

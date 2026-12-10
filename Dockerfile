@@ -1,19 +1,28 @@
 # syntax=docker/dockerfile:1.7
 
 # ---- Stage 1: generate the Nuxt site ----
-FROM node:24.22.3-alpine AS frontend-build
+# pnpm is installed in this build stage only (same version as package.json's packageManager).
+FROM node:24.23.0-alpine AS frontend-build
 WORKDIR /app/frontend
+RUN npm install -g --no-audit --no-fund pnpm@10.34.9
 COPY frontend/ ./
-RUN npm ci --no-audit --no-fund && npm run build && node scripts/check-build.mjs
+RUN pnpm install --frozen-lockfile && pnpm build && node scripts/check-build.mjs
 
 # ---- Stage 2: Python deps ----
+# uv is bind-mounted for this one step, so it never lands in an image layer; it builds
+# /opt/venv from backend/uv.lock (no dev tools, no project install: app/ is copied below).
 FROM python:3.11.18-slim AS python-deps
-ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PIP_NO_CACHE_DIR=1
-COPY backend/requirements.txt /tmp/requirements.txt
-RUN python -m venv /opt/venv \
-    && /opt/venv/bin/pip install pip==26.3 \
-    && /opt/venv/bin/pip install -r /tmp/requirements.txt
+ENV UV_PROJECT_ENVIRONMENT=/opt/venv \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never
+WORKDIR /src
+RUN --mount=from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af,source=/uv,target=/bin/uv \
+    --mount=type=cache,target=/root/.cache/uv \
+    --mount=type=bind,source=backend/pyproject.toml,target=pyproject.toml \
+    --mount=type=bind,source=backend/uv.lock,target=uv.lock \
+    --mount=type=bind,source=backend/.python-version,target=.python-version \
+    uv sync --frozen --no-dev --no-install-project
 
 # ---- Stage 3: runtime (no compiler, no curl; runs with a read-only root fs) ----
 FROM python:3.11.18-slim AS runtime
