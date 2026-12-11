@@ -23,6 +23,8 @@ from starlette.concurrency import run_in_threadpool
 from . import signing
 from .audit import TRIAGE_STATUSES, AuditLog
 from .config import Settings, settings
+from .dispatch import USER as DISPATCH_USER
+from .dispatch import Dispatcher
 from .engine import Engine
 from .kube import Kube
 from .net.cloudflare import CloudflareError
@@ -43,7 +45,8 @@ NOTE_MAX = 1000
 
 
 def create_app(cfg: Settings | None = None, engine: Engine | None = None,
-               audit: AuditLog | None = None, net: NetService | None = None) -> FastAPI:
+               audit: AuditLog | None = None, net: NetService | None = None,
+               dispatcher: Dispatcher | None = None) -> FastAPI:
     cfg = cfg or settings
     if not cfg.signing_secret:
         log.error("CONTROL_ACTIONS_SIGNING_SECRET is empty: every request will be refused")
@@ -51,10 +54,21 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
     engine = engine or Engine(cfg, Kube(cfg.argocd_namespace), audit)
     net = net or NetService(audit)
     log.info("network tools: %s", net.status())
+    own_dispatcher = dispatcher is None
+    dispatcher = dispatcher or Dispatcher(audit)
     app = FastAPI(title="83rr control actions", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.dispatcher = dispatcher
+    if own_dispatcher:
+        @app.on_event("startup")
+        def _start_dispatcher() -> None:
+            dispatcher.start()
+
+        @app.on_event("shutdown")
+        def _stop_dispatcher() -> None:
+            dispatcher.stop()
 
     async def authenticate(request: Request, app_name: str = "-", action: str = "-",
-                           page_reader: bool = False):
+                           page_reader: bool = False, service: str | None = None):
         body = await request.body()
         try:
             user, nonce = signing.verify(
@@ -62,7 +76,12 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
             )
             # The page itself may read triage records for its unauthenticated read view
             # (still signed with the shared secret); it never writes as itself.
-            if not (cfg.email_allowed(user) or (page_reader and user == PAGE_READER)):
+            # The backend's alert dispatcher signs its offers as its own service identity,
+            # accepted on that one endpoint only.
+            if service is not None:
+                if user != service:
+                    raise signing.SignatureError(f"user {user} is not allowed here")
+            elif not (cfg.email_allowed(user) or (page_reader and user == PAGE_READER)):
                 raise signing.SignatureError(f"user {user} is not allowed")
             if not audit.use_nonce(nonce):
                 raise signing.SignatureError("replayed request (nonce already used)")
@@ -187,6 +206,33 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
         log.info("%s triage %s -> %s (audit %s)", user, incident_id, status, rec.get("audit_id"))
         return {"audit_id": rec.get("audit_id"), "status": "ok",
                 "detail": f"{rec['history'][0]['from_status']} → {status}", "record": rec}
+
+    # ---- alert dispatcher (dispatch.py): alerts -> Claude routine --------------
+    # The backend offers candidate incidents; this service decides, caps and fires.
+
+    @app.post("/v1/alert-dispatch/offer")
+    async def dispatch_offer(request: Request):
+        user, body, denied = await authenticate(request, "alerts", "alert-dispatch-offer",
+                                                service=DISPATCH_USER)
+        if denied:
+            return denied
+        try:
+            params = json.loads(body or b"{}")
+            items = params.get("incidents") if isinstance(params, dict) else None
+            if not isinstance(items, list):
+                raise ValueError
+        except ValueError:
+            return JSONResponse({"detail": "body must be {\"incidents\": [...]}"},
+                                status_code=400)
+        return await run_in_threadpool(dispatcher.offer, items)
+
+    @app.get("/v1/alert-dispatch/status")
+    async def dispatch_status(request: Request, decisions: int = 50):
+        user, _, denied = await authenticate(request, "alerts", "alert-dispatch-read",
+                                             page_reader=True)
+        if denied:
+            return denied
+        return await run_in_threadpool(dispatcher.status, decisions)
 
     # ---- network: UniFi and Cloudflare (app/net) --------------------------
     # Reads: GET /v1/net/{provider}/read/{view}?params (redacted; the page itself may

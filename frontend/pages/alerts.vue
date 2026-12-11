@@ -124,6 +124,7 @@ function toggle(k: string) {
                 <Badge v-else :tone="statusTone(i.status)" :label="i.status === 'open' ? 'not reviewed' : STATUS_LABEL[i.status]" />
                 <Badge v-if="i.max_priority >= 4" tone="bad" :label="priorityLabel(i.max_priority)" />
                 <Badge tone="muted" :label="i.source" />
+                <Badge v-if="dispatchMark(i)" :tone="dispatchMark(i)!.tone" :label="dispatchMark(i)!.label" :title="dispatchMark(i)!.title" data-test="dispatch-mark" dot />
               </div>
               <div v-if="i.triage?.note" class="mt-0.5 line-clamp-2 text-[12.5px] text-fg-2">“{{ i.triage.note }}” — {{ i.triage.set_by }}</div>
               <div v-else class="mt-0.5 line-clamp-2 text-[12.5px] text-muted">{{ failureMessage(i) }}</div>
@@ -167,6 +168,7 @@ function toggle(k: string) {
                 <Badge :tone="statusTone(i.status)" :label="STATUS_LABEL[i.status]" dot />
                 <Badge :tone="stateTone(i)" :label="stateLabel(i)" />
                 <Badge tone="muted" :label="i.source" />
+                <Badge v-if="dispatchMark(i)" :tone="dispatchMark(i)!.tone" :label="dispatchMark(i)!.label" :title="dispatchMark(i)!.title" data-test="dispatch-mark" dot />
               </div>
               <div class="mt-0.5 text-[12.5px] break-words text-fg-2">“{{ i.triage?.note }}”</div>
               <div class="text-[11.5px] text-muted">{{ i.triage?.set_by }}<template v-if="i.triage?.via && i.triage.via !== 'web'"> · {{ i.triage.via }}</template> · {{ ago(i.triage?.set_at, now) }}</div>

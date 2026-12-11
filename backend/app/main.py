@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .agents3d import register as register_agents3d
+from .alert_dispatch import AlertDispatch
 from .auth import register as register_auth
 from .config import settings
 from .dashboard import Dashboard
@@ -116,6 +117,17 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     app.state.incidents = IncidentBoard(app.state.data, lambda: app.state.actions_client)
     app.include_router(incidents_router(app.state.incidents, app.state.data.settings.history_days))
 
+    # Alert dispatcher intake: ntfy live -> candidate incidents -> the action service, which
+    # decides, caps and fires them to Claude (alert_dispatch.py; actions/app/dispatch.py).
+    app.state.dispatch = AlertDispatch(app.state.data, lambda: app.state.actions_client)
+    app.state.incidents.dispatch = app.state.dispatch.handled
+    if dashboard is None:
+        app.state.dispatch.start()
+
+    @app.get("/api/alerts/dispatch")
+    def alerts_dispatch() -> dict:
+        return app.state.dispatch.status()
+
     # Network (UniFi) and Cloudflare panels, read through the action service (network.py).
     app.state.net = NetBoard(lambda: app.state.actions_client)
     app.include_router(network_router(app.state.net))
@@ -123,7 +135,8 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     # The MCP connector (control.markcheli.com/mcp); off until sign-in is configured.
     if mcp:
         mount_mcp(app, app.state.dashboard, app.state.data, app.state.auth_settings,
-                  app.state.actions_client, incidents=app.state.incidents)
+                  app.state.actions_client, incidents=app.state.incidents,
+                  dispatch=app.state.dispatch)
 
     @app.get("/api/{rest:path}", include_in_schema=False)
     def api_not_found(rest: str) -> JSONResponse:
