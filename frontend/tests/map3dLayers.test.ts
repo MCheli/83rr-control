@@ -2,7 +2,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { CPU_SOCKETS, FRONT_BAY, SLAB_MARGIN, bayLights, cpuLayout, diskTone, edacErrors, hostLines, logLevel, memorySplit, slabLayout, stickFill, upsState } from '../utils/map3dHost.ts'
-import { CLOUD_UNDER, CLOUD_Y, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
+import { CLOUD_UNDER, CLOUD_Y, LAN_MAX_GAP, LAN_MIN_GAP, LAN_PAD_R, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, lanSide, lanSpan, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
+import { padLayout } from '../utils/map3dAgents.ts'
 
 const slab = slabLayout(40, 30)
 
@@ -225,6 +226,60 @@ test('the network scene: uplink, one arc per routed namespace, allowed links das
     if (inside) assert.ok(a.p1[1] > Math.max(a.p0[1], a.p2[1]), 'a link inside a namespace arcs over its columns')
   }
   assert.ok(routes.every((a) => a.from === 'edge'))
+})
+
+// How far a circle (a LAN device's pad) is from a rectangle; <= 0 = they overlap.
+const rectGap = (x: number, z: number, r: number, [x0, x1, z0, z1]: number[]) => Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(z0 - z, 0, z - z1)) - r
+
+test('LAN devices: all on the left side, evenly spaced, clear of storage, CPU, memory, namespaces and the landing pad', () => {
+  for (const [w, h] of [
+    [8, 8],
+    [16, 12],
+    [40, 30],
+    [90, 60],
+  ]) {
+    const s = slabLayout(w, h)
+    // What else stands on or round the slab (footprints on the floor, with a little room).
+    const keepOut: [string, number[]][] = [
+      // The honeycomb's namespaces and their columns.
+      ['namespaces', [-Math.max(8, w) / 2, Math.max(8, w) / 2, -Math.max(8, h) / 2, Math.max(8, h) / 2]],
+      // The storage: the drums behind the back edge, the bay lights along it (up to 12, 0.62 apart), the UPS.
+      ...s.drums.map((d, k): [string, number[]] => [`drum ${k}`, [d[0] - s.drumDims[k].r, d[0] + s.drumDims[k].r, d[1] - s.drumDims[k].r, d[1] + s.drumDims[k].r]]),
+      ['bay lights', [s.bays[0] - 12 * 0.62, s.bays[0] + 0.4, s.z0 - 0.5, s.z0 + 0.5]],
+      ['UPS', [s.ups[0] - 0.8, s.ups[0] + 0.8, s.ups[1] - 1, s.ups[1] + 1]],
+      // The CPU and the memory in the front bay.
+      ...s.hw.map(([a, b], k): [string, number[]] => [k ? 'memory' : 'CPU', [a, b, s.cpu[1] - 1.8, s.cpu[1] + 1.8]]),
+      // The drones' landing pad (a phone's is narrower; the full one covers it).
+      ['landing pad', (({ x0, x1, z0, z1 }) => [x0, x1, z0, z1])(padLayout(s))],
+    ]
+    for (const n of [1, 2, 5, 9, 16]) {
+      const pts = lanSide(s, n)
+      assert.equal(pts.length, n)
+      const [za, zb] = lanSpan(s)
+      for (const p of pts) {
+        assert.ok(p.x + LAN_PAD_R < s.x0, `${w}x${h}, ${n}: left of the slab`)
+        assert.ok(p.z >= za - 1e-9 && p.z <= zb + 1e-9, `${w}x${h}, ${n}: within the side's span`)
+        for (const [what, box] of keepOut) assert.ok(rectGap(p.x, p.z, LAN_PAD_R, box) > 0.2, `${w}x${h}, ${n}: a device on ${what}`)
+      }
+      // Never on each other, and evenly spaced down each column.
+      for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) assert.ok(Math.hypot(pts[i].x - pts[j].x, pts[i].z - pts[j].z) >= LAN_MIN_GAP - 1e-9)
+      const col = pts.filter((p) => p.x === pts[0].x).map((p) => p.z)
+      for (let i = 2; i < col.length; i++) assert.ok(Math.abs(col[i] - col[i - 1] - (col[1] - col[0])) < 1e-9, 'even')
+      if (col.length > 1) assert.ok(col[1] - col[0] <= LAN_MAX_GAP + 1e-9)
+    }
+  }
+})
+
+test('LAN devices in the scene stand on the left side in the order of the namespaces that reach them', () => {
+  const s = netScene(NET, HOST, CLUSTERS, slab, () => 2)
+  assert.ok(s.lan.every((l) => l.x < slab.x0))
+  // mac-mini is reached from imessage-mcp (z 8), home-assistant from the edge (z 5): back to front.
+  assert.deepEqual(
+    s.lan.map((l) => l.id),
+    ['home-assistant', 'mac-mini'],
+  )
+  assert.ok(s.lan[0].z < s.lan[1].z)
+  assert.equal(lanSide(slab, 0).length, 0)
 })
 
 test('without the edge namespace there is no uplink and no routes', () => {

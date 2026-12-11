@@ -33,7 +33,7 @@ import {
 } from './map3dHost.ts'
 import { bytes, rate } from './format.ts'
 import { RIPPLE_REACH } from './ripple.ts'
-import { CLOUD_UNDER, CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
+import { CLOUD_UNDER, CLOUD_Y, RING_OFF, lanSpan, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
 import { PATH_POINTS, laneOf, pathLengths, streetGrid, streetPath } from './map3dStreets.ts'
 import { AgentsLayer } from './map3dAgentsLayer.ts'
 import type { Agent } from './map3dAgents.ts'
@@ -672,21 +672,17 @@ export class SceneLayers {
     this.upsShell.scale.set(1.1, 1.9, 1.4)
     this.upsShell.position.set(ux, -SLAB_T + 0.95, uz)
     this.spark.position.set(s.x1 - 1.2, 0.6, s.z1 - 1.2)
-    // Floor ring for the home network.
-    const o = 1.6
+    // The home network's rail: along the slab's left side, where the LAN devices stand (utils/map3dNetwork.ts
+    // lanSide), bracketed back to the slab at both ends of their span. Four segments in the fixed buffer.
+    const o = RING_OFF
     const y = -SLAB_T + 0.04
-    const c = [
-      [s.x0 - o, s.z0 - o],
-      [s.x1 + o, s.z0 - o],
-      [s.x1 + o, s.z1 + o],
-      [s.x0 - o, s.z1 + o],
-    ]
+    const [za, zb] = lanSpan(s)
+    const xr = s.x0 - o
     const r = this.ringAttr.array as Float32Array
-    for (let i = 0; i < 4; i++) {
-      const a = c[i]
-      const b = c[(i + 1) % 4]
-      r.set([a[0], y, a[1], b[0], y, b[1]], i * 6)
-    }
+    r.set([xr, y, za - 1, xr, y, zb + 1], 0)
+    r.set([xr, y, za - 1, s.x0, y, za - 1], 6)
+    r.set([xr, y, zb + 1, s.x0, y, zb + 1], 12)
+    r.set([xr, y, za - 1, xr, y, za - 1], 18)
     this.ringAttr.needsUpdate = true
     this.ring.geometry.computeBoundingSphere()
   }
@@ -1031,7 +1027,7 @@ export class SceneLayers {
     }
     // The drum, UPS and RAID labels stand close together: each one that would overlap another label on screen (any
     // that is showing and stays put, or an earlier one of these) moves up until it is clear, so the drums' two-line
-    // labels stack instead of covering each other or the floor ring's names. Sizes are measured once per text.
+    // labels stack instead of covering each other or the LAN devices' names. Sizes are measured once per text.
     const GAP_X = 10
     const GAP_Y = 5
     for (let i = 0; i < L.length; i++) {

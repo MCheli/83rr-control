@@ -36,7 +36,7 @@ const emit = defineEmits<{ toggle: [layer: 'host' | 'net' | 'agents'] }>()
       <span v-else><i style="color: #73f2ff">┗</i>edge → app: configured routes</span>
       <span><i style="color: #9d8cff">┅</i>allowed route; trails = the app's own traffic</span>
       <span><i style="color: #4f8fa0">╋</i>streets between namespaces: drawn, not wiring</span>
-      <span><i style="color: #7a6fd6">⬡</i>floor ring: home network devices</span>
+      <span><i style="color: #7a6fd6">⬡</i>left side: home network devices</span>
     </template>
     <div class="hd">
       <span>AGENTS<template v-if="showAgents && agentCount"> · {{ agentCount }}</template></span>

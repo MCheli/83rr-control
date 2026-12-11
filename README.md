@@ -256,8 +256,15 @@ every 60 s, fetched only while the view is drawing):
   **allowed** routes from the cluster's NetworkPolicies (egress rules resolved
   to the pods they select): an app to its own database, one namespace to
   another (Prometheus, OpenSearch, ntfy, basic-memory…), and stubs to LAN
-  devices on a faint "home network" ring on the floor (Mac mini, UniFi gateway,
-  Home Assistant, the thermal printer, the LAN). The trails on them are the
+  devices (Mac mini, UniFi gateway, Home Assistant, the thermal printer, the
+  LAN). The devices have a side of their own: on the floor along the slab's
+  left edge, on a faint "home network" rail, evenly spaced (at most 5 apart)
+  over the honeycomb's depth and ordered back to front by where the
+  namespaces that reach them are; a second column opens further out if they
+  don't fit 2.4 apart (`utils/map3dNetwork.ts` `lanSide`). That is the side at
+  a right angle to both the storage (the drums, bay lights and UPS behind the
+  back edge) and the CPU and memory (the front bay), so none stands on them,
+  on a namespace or on the drones' landing pad (the right side). The trails on them are the
   *source pods' own* transmit bytes (cAdvisor), not traffic on that link: the
   cluster has no pod-to-pod flow data (no Hubble, no conntrack exporter), and
   the legend says "allowed route; trails = the app's own traffic". The policies
@@ -327,7 +334,8 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
   count went up since the last poll. At most 6 beams at once (3 on a phone).
 - *Landing pad.* A session that finished, was resolved, stopped or ended
   today flies to the landing pad, a deck against the slab's right edge at its
-  front (outside the slab, so it covers no namespace), sets down on a spot,
+  front (outside the slab, so it covers no namespace; the LAN devices have the
+  left side), sets down on a spot,
   stops its rotors and dims its LED. It takes the next free spot, in reading
   order from the front corner by the slab (marked with a dot), so the ones
   already down stay put: 24 spots (18 on a phone). When it is full the newest
