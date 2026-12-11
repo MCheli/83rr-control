@@ -137,14 +137,13 @@ class AuditLog:
                       actions: tuple[str, ...] = ("restart", "sync")) -> list[dict]:
         """`agent`'s actions at or after `since` that went out (pending, ok or error; not refused),
         newest first; one app's only when `app` is given."""
-        sql = (f"SELECT * FROM audit WHERE agent = ? AND at >= ? AND result != 'refused'"
-               f" AND action IN ({','.join('?' * len(actions))})")
-        args: list = [agent, _iso(since), *actions]
-        if app is not None:
-            sql += " AND app = ?"
-            args.append(app)
         with self._lock:
-            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT 200", args).fetchall()
+            rows = self._db.execute(
+                "SELECT * FROM audit WHERE agent = ? AND at >= ? AND result != 'refused'"
+                " AND (? IS NULL OR app = ?) ORDER BY id DESC LIMIT 500",
+                (agent, _iso(since), app, app),
+            ).fetchall()
+        rows = [r for r in rows if r["action"] in actions]
         return [_row(r) for r in rows]
 
     def recent(self, limit: int = 50) -> list[dict]:
