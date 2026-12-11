@@ -167,7 +167,7 @@ def source_label(source: str | None) -> str:
     return SOURCE_LABELS.get(source or "", source or "unknown")
 
 
-_SECRETISH = re.compile(
+_COMPARED_LITERAL = re.compile(  # gitleaks:allow (a pattern for rule expressions, no secret)
     r'((?:http\.request\.(?:headers|cookies)|http\.cookie|http\.request\.uri\.args)'
     r'(?:[^"]|"[^"]*"){0,80}?(?:\beq\b|==|\bcontains\b|\bmatches\b|~|\bin\b)\s*\{?\s*)"[^"]*"')
 
@@ -177,7 +177,7 @@ def mask_expression(expr: Any) -> Any:
     secret; those literals are replaced with "[redacted]"."""
     if not isinstance(expr, str):
         return expr
-    return _SECRETISH.sub(r'\1"[redacted]"', expr)
+    return _COMPARED_LITERAL.sub(r'\1"[redacted]"', expr)
 
 
 def _trunc(value: Any, n: int) -> Any:
