@@ -1,7 +1,7 @@
 // Unit tests for the incident/triage helpers (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { needsNote, phoneTriage, recentHighIncidents, splitIncidents, stateLabel, type Incident } from '../utils/incidents.ts'
+import { dispatchMark, needsNote, phoneTriage, recentHighIncidents, splitIncidents, stateLabel, type Incident } from '../utils/incidents.ts'
 
 const NOW = Date.parse('2026-12-09T12:00:00Z')
 const at = (hoursAgo: number) => NOW / 1000 - hoursAgo * 3600
@@ -88,4 +88,16 @@ test('labels and note rule', () => {
   assert.equal(stateLabel(inc('x', 30, { state: 'quiet' })), 'no recovery seen')
   assert.equal(needsNote('resolved'), true)
   assert.equal(needsNote('investigating'), false)
+})
+
+test('dispatch mark: sent, would send (dry run), held, none', () => {
+  assert.equal(dispatchMark(inc('x', 1)), null)
+  assert.equal(dispatchMark(inc('x', 1, { dispatch: null })), null)
+  const sent = dispatchMark(inc('x', 1, { dispatch: { state: 'sent', mode: 'live', at: '2026-12-11 12:31:05 EST', session_url: 'https://claude.ai/code/session_1' } }))
+  assert.equal(sent?.label, 'Sent to Claude')
+  assert.equal(sent?.href, 'https://claude.ai/code/session_1')
+  const dry = dispatchMark(inc('x', 1, { dispatch: { state: 'would_send', mode: 'dry' } }))
+  assert.equal(dry?.label, 'Would send')
+  assert.match(dry!.title, /Dry run/)
+  assert.equal(dispatchMark(inc('x', 1, { dispatch: { state: 'held', mode: 'live', reason: 'cap reached: 4 fires in the last hour' } }))?.label, 'Held for Claude')
 })

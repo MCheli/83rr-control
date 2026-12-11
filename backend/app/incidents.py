@@ -285,6 +285,8 @@ class IncidentBoard:
         self.triage_ttl = triage_ttl
         self._triage: tuple[float, list[dict] | None, str | None] | None = None
         self._lock = threading.Lock()
+        # incident id -> what the alert dispatcher did with it (alert_dispatch.py), if wired.
+        self.dispatch: Callable[[], dict[str, dict]] | None = None
 
     # ---- reads ---------------------------------------------------------
 
@@ -353,6 +355,13 @@ class IncidentBoard:
         picked.sort(key=lambda i: (not i["attention"], -i["max_priority"] if i["attention"] else 0,
                                    -i["last_epoch"]))
         shown = picked[: max(1, limit)]
+        handled: dict[str, dict] = {}
+        if self.dispatch is not None:
+            try:
+                handled = self.dispatch() or {}
+            except Exception as exc:  # noqa: BLE001 - the marks are optional
+                log.warning("dispatch marks unavailable: %s", exc)
+        shown = [{**i, "dispatch": handled.get(i["id"])} for i in shown]
         if max_alerts is not None:
             shown = [{**i, "alerts": i["alerts"][:max_alerts],
                       "alerts_omitted": max(0, len(i["alerts"]) - max_alerts)} for i in shown]

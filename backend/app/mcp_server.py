@@ -67,7 +67,9 @@ the control-actions service with the caller's email: only allowlisted apps, ever
 audited (control_audit). Actions start and return at once with status "pending"; \
 control_audit_entry(audit_id) shows how they finished. alerts_triage_list shows alert \
 incidents (90 days) with their review status and note; alerts_triage_set records what an \
-incident was and how it was checked (audited like the other writes). The unifi_* tools \
+incident was and how it was checked (audited like the other writes); \
+alerts_dispatch_status shows what the alert dispatcher sent (or would send) to Claude. \
+The unifi_* tools \
 read Mark's UniFi network (UDM SE gateway) and cloudflare_* his Cloudflare zones and DNS; \
 cloudflare_security_overview / _events / _rules and cloudflare_traffic show what Cloudflare \
 blocks or challenges, which protections are on and where visitors come from (read-only; \
@@ -132,8 +134,8 @@ def _via(pod_key_sha256: str = "") -> str:
 
 def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
                  ntfy: NtfyReader | None, tz: ZoneInfo,
-                 incidents: IncidentBoard | None = None, pod_key_sha256: str = ""
-                 ) -> MCPServer:
+                 incidents: IncidentBoard | None = None, pod_key_sha256: str = "",
+                 dispatch=None) -> MCPServer:
     server = MCPServer(name="83rr-control", instructions=INSTRUCTIONS)
 
     def via() -> str:
@@ -268,6 +270,29 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
 
         server.add_tool(alerts_recent_tool, name="alerts_recent",
                         description=ALERTS_DESCRIPTION.strip(), annotations=READ)
+
+    # ---- alert dispatcher (alert_dispatch.py) -----------------------------------
+
+    if dispatch is not None:
+        async def alerts_dispatch_status(decisions: int = 30) -> dict[str, Any]:
+            out = dict(await anyio.to_thread.run_sync(dispatch.status))
+            n = max(1, min(int(decisions or 30), 200))
+            out["recent_decisions"] = (out.get("recent_decisions") or [])[:n]
+            return out
+
+        server.add_tool(alerts_dispatch_status, annotations=READ, description=(
+            "Status of the alert dispatcher, which sends real homelab alerts (ntfy topic "
+            "homelab: priority >= 4, not deploy noise, not the weekly route tests) to Claude's "
+            "Alert responder routine within about two minutes. Returns enabled, dry_run (true "
+            "until the routine Secret exists: decisions are recorded as \"would fire\" and "
+            "nothing is called), caps (debounce 90 s after an incident's first alert, each "
+            "incident at most once per 6 h, max fires per hour and per day, min seconds between "
+            "fires), used (fires in the last hour / 24 h), can_fire_now and not_now_because, "
+            "blocked (the fire API refused with 400/401/403/404), last_error, pending and held "
+            "incident ids, last_fire (with its full text), recent_fires, recent_decisions "
+            "(newest first: pending, would fire, fired, held, skipped, each with its reason; "
+            "decisions: how many, default 30) and handled (incident id -> sent / would_send / "
+            "held). intake shows the live ntfy stream and the last offer. Read-only."))
 
     # ---- alert triage ---------------------------------------------------------
 
@@ -451,7 +476,7 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
           actions: ActionsClient, *, engine=None, identity_fetcher=None,
           ntfy: NtfyReader | None = None, agent_key_sha256: str | None = None,
           agent_email: str | None = None, incidents: IncidentBoard | None = None,
-          pod_key_sha256: str | None = None):
+          pod_key_sha256: str | None = None, dispatch=None):
     """Mount /mcp and its authorization server on `app`; None when sign-in isn't configured."""
     if not cfg.configured or _env("CONTROL_MCP_ENABLED", "true").lower() == "false":
         log.info("MCP connector off (Google sign-in not configured)")
@@ -485,5 +510,6 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         db = _env("CONTROL_MCP_DB", "/var/lib/control/mcp_oauth.db")
         engine = create_engine(f"sqlite:///{db}")
     store = OAuthStore(engine, table_prefix="mcp_oauth_")
-    server = build_server(dashboard, data, actions, ntfy, tz, incidents, pod_hash)
+    server = build_server(dashboard, data, actions, ntfy, tz, incidents, pod_hash,
+                          dispatch=dispatch)
     return mount_mcp(app, server, config, store)

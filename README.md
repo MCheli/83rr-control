@@ -721,6 +721,68 @@ So Mark can see what each alert actually was. `backend/app/incidents.py`.
   only) so its read view needs no sign-in; changes need the Google session and
   CSRF token, or an MCP token.
 
+## Alert dispatcher (alerts → Claude)
+
+Real alerts reach Claude's "Alert responder" routine within about two minutes, not
+only Mark's phone (Dec 11 2026). Two halves, so the routine token lives only where
+the one outbound call is made:
+
+```
+ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
+                          store the push, group into incidents, filter candidates
+                          │ every 10 s and right after a push: POST /v1/alert-dispatch/offer
+                          ▼   (HMAC-signed as "alert-dispatcher", accepted on that path only)
+                         control-actions (actions/app/dispatch.py, SQLite next to the audit log)
+                          triage check, debounce, recovery skip, caps, batching
+                          ├─ POST api.anthropic.com/v1/claude_code/routines/{id}/fire  {"text": …}
+                          ├─ triage → investigating ("Sent to Claude (Alert responder) at …, run …")
+                          └─ ntfy notice (priority 3, tag alert-dispatch) when held or failing
+```
+
+- **Intake**: one long-lived ntfy JSON stream (`/homelab/json?since=<last id>`, the
+  claude-reader token), reconnecting with backoff; each push is written to the
+  history store at once.
+- **Candidates**: priority ≥ 4, not a recovery, not deploy noise (tag
+  `deploy-noise`, what `alerts_recent include_noise=false` drops), not the weekly
+  route tests (`OpenSearch alert test`, Kuma's `homelab [Uptime-Kuma]` /
+  "Uptime Kuma alert test"), not the dispatcher's own notices. A title with
+  `[dispatch-test]` is always a candidate.
+- **Decisions** (control-actions): skip incidents triaged resolved, ignored or
+  investigating (a resolved one that fired again goes); wait 90 s after the
+  incident's first alert and skip it if its recovery came inside that window (left
+  open for the check-ins); one fire carries every incident due; each incident at
+  most once per 6 h; at most 4 fires an hour and 12 a day (rolling), 2 min apart;
+  capped incidents are held and go with the next allowed fire, with one notice
+  ("Alert dispatch held: cap reached") once a hold passes 30 min. An incident first
+  seen with its newest alert older than 15 min is never fired, so a restart (or
+  switching it on) doesn't replay old alerts; every decision and fire is in SQLite,
+  so a restart never fires twice.
+- **Errors**: 5xx and connection failures retried 3 times (2 s, 6 s); 429 waits for
+  `Retry-After`; 400/401/403/404 stop firing (incidents stay open) until the
+  routine credentials change or 6 h pass, with one "Alert dispatch failing: HTTP
+  <code>" notice per 6 h. A timeout after the request went out (or a restart in the
+  middle of a fire) counts as sent: the API has no idempotency, so it never resends.
+- **Dry run**: without the Secret `control-actions-alert-routine` (keys
+  `ROUTINE_ID`, `ROUTINE_TOKEN`, optional) the same decisions are recorded as
+  "would fire" and nothing is called; triage is left alone.
+- **Visibility**: `/api/alerts/dispatch` (no sign-in, like the other alert reads) and
+  the MCP tool `alerts_dispatch_status`: enabled, dry_run, caps, fires used this
+  hour/day, can_fire_now, blocked, last_error, pending/held ids, the last fire with
+  its text, recent fires and decisions with reasons. The Alerts tab marks handled
+  incidents "Sent to Claude" (or "Would send" in a dry run, "Held for Claude").
+
+| Variable (control-actions) | Default |
+|---|---|
+| `ALERT_DISPATCH_ENABLED` | `false` (the kill switch; the Deployment sets `true`) |
+| `ROUTINE_ID` / `ROUTINE_TOKEN` | from the optional Secret; empty → dry run |
+| `ALERT_DISPATCH_DEBOUNCE_S` / `_PER_INCIDENT_H` | `90` / `6` |
+| `ALERT_DISPATCH_MAX_PER_HOUR` / `_MAX_PER_DAY` / `_MIN_INTERVAL_S` | `4` / `12` / `120` |
+| `ALERT_DISPATCH_MAX_AGE_S` / `_HOLD_NOTICE_S` / `_FAIL_NOTICE_H` | `900` / `1800` / `6` |
+| `ALERT_DISPATCH_API_VERSION` | `2026-10-21` |
+
+The backend side has `CONTROL_ALERT_DISPATCH` (`true`; `false` stops the stream and
+the offers) and `CONTROL_ALERT_DISPATCH_EVERY_S` (`10`).
+
 ## MCP connector (claude.ai)
 
 `https://control.markcheli.com/mcp`: the control plane as a claude.ai custom

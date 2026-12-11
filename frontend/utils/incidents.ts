@@ -53,6 +53,28 @@ export interface Incident {
   refired_after_review: boolean
   review_label: string
   alerts: IncidentAlert[]
+  /** What the alert dispatcher did with it (null/absent: never sent to Claude). */
+  dispatch?: IncidentDispatch | null
+}
+
+export interface IncidentDispatch {
+  state: 'sent' | 'would_send' | 'held'
+  mode: 'live' | 'dry'
+  reason?: string
+  at?: string | null
+  session_url?: string | null
+  fire_id?: number | null
+}
+
+/** The small "Sent to Claude" mark on an incident the dispatcher handled, or null. */
+export function dispatchMark(i: Incident): { label: string; tone: string; title: string; href: string | null } | null {
+  const d = i.dispatch
+  if (!d) return null
+  const when = d.at ? ` at ${d.at}` : ''
+  if (d.state === 'sent') return { label: 'Sent to Claude', tone: 'accent', title: `Sent to the Alert responder routine${when}`, href: d.session_url || null }
+  if (d.state === 'would_send') return { label: 'Would send', tone: 'muted', title: `Dry run: would have gone to Claude${when} (no routine configured yet)`, href: null }
+  if (d.state === 'held') return { label: 'Held for Claude', tone: 'warn', title: `Waiting to go to Claude: ${d.reason || 'cap reached'}`, href: null }
+  return null
 }
 
 export const STATUSES: TriageStatus[] = ['open', 'investigating', 'resolved', 'ignored']
