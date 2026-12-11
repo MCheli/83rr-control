@@ -431,6 +431,10 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/actions/catalog` | session; allowlisted apps with their actions, revisions and auto-sync state; every other app as protected |
 | `POST /api/actions/{app}/{action}` | session + `X-CSRF-Token`; `action` is `sync`, `restart`, `rollback` or `resume_autosync`; body `{revision_id?, reason?}` → `{audit_id, status: pending}` |
 | `/api/audit?limit=` | session; the action service's audit log, newest first |
+| `/api/sessions` | session (401 otherwise, nothing fetched); session-dispatch's status, proxied in-cluster and masked: `{at, polling, cache {bus_health, bus_sessions, bus_doctor}, calls, canary {running, runs, every_h, checks}, verdicts}` |
+| `/api/sessions/{name}` | session; one Claude Code session on the Mac mini: `{status, detail {brief, result, transcript, git}, logs}` (masked) |
+| `POST /api/sessions/checks/run` | session + `X-CSRF-Token`; start the permission check now (202, or 429 within the 30-minute cooldown) |
+| `POST /api/sessions/refresh` | session + `X-CSRF-Token`; ask session-dispatch to re-poll the Mac mini now |
 | `/api/network` | UniFi summary through the action service: `{version, devices {total, by_state}, clients {total, wired, wireless}, access_points [{name, model, state, clients}], wans [{name}], gateway {model, state, firmware, uptime_seconds, cpu_percent, memory_percent, uplink}}`; `{available: false}` without a UniFi key; cached 60 s |
 | `/api/cloudflare` | `{zones: [{name, status, records: [{name, type, content, proxied, protected}]}]}`; `{available: false}` without a Cloudflare token |
 | `/api/cloudflare/front-door` | last 24 hours: `{zone, requests, cached_share, events, stopped, stopped_share, actions, reasons: [{label, count}], countries: [{country, requests, threats}], country_count}` (aggregates only: no IPs, paths or user agents; cached 5 minutes); `{available: false, needs: "Analytics Read"}` until the token may read analytics |
@@ -547,6 +551,29 @@ protected. A request returns `pending` at once; the service watches the app
 until it is healthy (or times out) and writes the result into the audit log,
 which the Activity tab shows (who, app, action, parameters, reason, result).
 Design, endpoints, scope proof and tests: [actions/README.md](actions/README.md).
+
+## Sessions (Claude Code on the Mac mini)
+
+The Sessions section (Operate → Sessions, `/sessions`, `/sessions/<name>`, `/sessions/checks`,
+`/sessions/mac-mini`, `/sessions/how-it-works`) shows the session bus that
+[session-dispatch](https://github.com/MCheli/session-dispatch) drives: what's running and what's
+broken, the request path, each session's prompt, report, step-by-step activity (refused and failed
+steps marked), files, git state and logs, the permission-check history with a "Run the check now"
+button, and the Mac mini's own health. It replaced the separate dispatch.ops site.
+
+- **Signed in only.** Unlike the rest of the page, every `/api/sessions*` route needs the
+  signed-in owner (401 otherwise) and the POSTs need the CSRF token. Signed out, the pages show a
+  sign-in card and fetch nothing. Everything else stays open on the LAN as before.
+- **No new secret.** `backend/app/sessions_api.py` calls session-dispatch's status JSON API
+  in-cluster (`CONTROL_SESSIONS_URL`, default
+  `http://session-dispatch-status.session-dispatch.svc.cluster.local:8001`); NetworkPolicy lets
+  only the control-page pods reach that port (MCheli/homelab-k8s `apps/session-dispatch`).
+- **Masked twice.** session-dispatch redacts credentials; the backend masks again (tokens, keys,
+  auth headers, `password=`-style assignments, URL passwords) before anything reaches the browser.
+- Polls every 5 s while a Sessions page is open and visible; one session's detail every 5 s while
+  it runs. Logic: `frontend/utils/sessions.ts` (tests in `frontend/tests/sessions.test.ts`,
+  `backend/tests/test_sessions.py`). Screenshots with synthetic data:
+  [docs/screenshots/sessions](docs/screenshots/sessions/README.md).
 
 ## Alert triage
 

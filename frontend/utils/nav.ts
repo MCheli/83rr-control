@@ -10,6 +10,7 @@ import {
   ScrollText,
   Server,
   ShieldCheck,
+  SquareTerminal,
 } from '@lucide/vue'
 import type { Component } from 'vue'
 
@@ -33,6 +34,7 @@ export const NAV: NavItem[] = [
   { to: '/backups', label: 'Backups', icon: DatabaseBackup, desc: 'Backup jobs and restore tests', group: 'Platform' },
   { to: '/logs', label: 'Logs & metrics', icon: ScrollText, desc: 'Error counts and deep links', group: 'Operate' },
   { to: '/activity', label: 'Activity', icon: History, desc: 'Actions and audit log', group: 'Operate' },
+  { to: '/sessions', label: 'Sessions', icon: SquareTerminal, desc: 'Claude Code sessions on the Mac mini (sign-in)', group: 'Operate' },
 ]
 
 export const NAV_GROUPS: NavItem['group'][] = ['Monitor', 'Platform', 'Operate']

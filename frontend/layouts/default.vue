@@ -18,7 +18,8 @@ const refreshing = ref(false)
 const avatarMenu = ref(false)
 
 const current = computed(() => NAV.find((n) => (n.to === '/' ? route.path === '/' : route.path.startsWith(n.to))))
-const crumb = computed(() => (route.params.name ? String(route.params.name) : null))
+// A detail page's name, or a sub-page's own crumb (definePageMeta({ crumb }), e.g. /sessions/checks).
+const crumb = computed(() => (route.params.name ? String(route.params.name) : typeof route.meta.crumb === 'string' ? route.meta.crumb : null))
 const updated = computed(() => {
   const t = lastUpdated()
   return t ? ago(new Date(t).toISOString(), now.value) : null

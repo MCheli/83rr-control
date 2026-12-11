@@ -23,6 +23,7 @@ from .network import NetBoard, network_router
 from .routes_data import data_router
 from .routes_incidents import incidents_router
 from .scene3d import Scene3D
+from .sessions_api import register as register_sessions
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
@@ -103,6 +104,9 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
 
     # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
     register_auth(app)
+
+    # The Sessions section: session-dispatch's status API, signed-in only (sessions_api.py).
+    register_sessions(app)
 
     # Alert incidents + triage (stored by the action service, so every change is audited).
     app.state.incidents = IncidentBoard(app.state.data, lambda: app.state.actions_client)

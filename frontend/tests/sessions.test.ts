@@ -1,0 +1,133 @@
+// The Sessions section (utils/sessions.ts) against a synthetic fixture shaped like session-dispatch's
+// status API (tests/fixtures/sessions-state.json: made-up names and values only).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import {
+  checkMatrix,
+  checkOutcome,
+  checkScore,
+  filterEvents,
+  filterSessions,
+  latestRun,
+  phaseBadge,
+  problems,
+  runOutcome,
+  sessionFacts,
+  sessionPhase,
+  sessionRows,
+  sessionsHeadline,
+  sessionsLoginHref,
+  sessionsPath,
+  verdict,
+  type SessionsState,
+} from '../utils/sessions.ts'
+
+const S: SessionsState = JSON.parse(readFileSync(new URL('./fixtures/sessions-state.json', import.meta.url), 'utf8'))
+
+test('signed out: no path, so the section fetches nothing; the sign-in link comes back here', () => {
+  assert.equal(sessionsPath(false), null)
+  assert.equal(sessionsPath(false, 'demo-working-1211'), null)
+  assert.equal(sessionsLoginHref('/sessions/checks'), '/auth/login?next=%2Fsessions%2Fchecks')
+  assert.equal(sessionsLoginHref(''), '/auth/login?next=%2Fsessions')
+})
+
+test('signed in: the overview and a checked session name', () => {
+  assert.equal(sessionsPath(true), '/api/sessions')
+  assert.equal(sessionsPath(true, 'demo-working-1211'), '/api/sessions/demo-working-1211')
+  assert.equal(sessionsPath(true, '../etc'), null)
+  assert.equal(sessionsPath(true, 'Bad Name'), null)
+})
+
+test('sessions: live first, then newest first', () => {
+  const names = sessionRows(S).map((r) => r.name)
+  assert.deepEqual(names, ['demo-working-1211', 'demo-blocked-1211', 'demo-done-1211', 'perm-check-20261211-110000', 'demo-old-1210', 'demo-stopped-1210'])
+  assert.deepEqual(sessionRows(null), [])
+})
+
+test('state words and badges', () => {
+  assert.equal(sessionPhase({ state: 'working' }), 'running')
+  assert.equal(sessionPhase({ state: 'blocked' }), 'waiting')
+  assert.equal(sessionPhase({ state: 'done' }), 'finished')
+  assert.equal(sessionPhase({ state: 'gone' }), 'ended')
+  assert.equal(sessionPhase({}), 'unknown')
+  assert.deepEqual(phaseBadge({ state: 'working' }), { label: 'Running', tone: 'accent', live: true })
+  assert.equal(phaseBadge({ state: 'weird' }).label, 'weird')
+})
+
+test('filters and search', () => {
+  const rows = sessionRows(S)
+  assert.equal(filterSessions(rows, 'running', '').length, 1)
+  assert.equal(filterSessions(rows, 'waiting', '').length, 1)
+  assert.equal(filterSessions(rows, 'finished', '').length, 3)
+  assert.equal(filterSessions(rows, 'checks', '').length, 1)
+  assert.deepEqual(filterSessions(rows, 'all', 'demo-api').map((r) => r.name), ['demo-working-1211'])
+  assert.deepEqual(filterSessions(rows, 'all', 'T-0001').map((r) => r.name), ['demo-working-1211'])
+})
+
+test("what's broken: problems and the headline", () => {
+  const p = problems(S)
+  assert.deepEqual(p.map((x) => [x.key, x.level]), [['claude_health', 'warn'], ['permissions', 'fail']])
+  assert.deepEqual(sessionsHeadline(S), { level: 'fail', text: '2 problems: Mac mini self-check, Permission check' })
+  const ok: SessionsState = { ...S, verdicts: { dispatcher: { level: 'ok', text: '' } } }
+  assert.deepEqual(sessionsHeadline(ok), { level: 'ok', text: 'All working · 1 session running' })
+  assert.equal(sessionsHeadline(null).text, 'Loading…')
+  assert.equal(verdict(S, 'nope').level, 'unknown')
+})
+
+test('permission checks: latest, score, outcomes, history grid', () => {
+  const run = latestRun(S)!
+  assert.equal(run.name, 'perm-check-20261211-110000')
+  assert.deepEqual(checkScore(run), { passed: 1, total: 2 })
+  assert.deepEqual(run.results!.map((c) => checkOutcome(c).word), ['passed', 'refused'])
+  assert.deepEqual(checkOutcome({ id: 'x', what: '', allowed: true, exit: 1, result: '', ok: false }), { word: 'failed', tone: 'warn' })
+  assert.deepEqual(checkOutcome({ id: 'x', what: '', allowed: null, exit: null, result: '', ok: false }), { word: 'not run', tone: 'muted' })
+  assert.deepEqual(S.canary!.runs.map((r) => runOutcome(r).word), ['some failed', 'failed', 'all passed'])
+  // Order comes from start times, whatever order the API lists them in.
+  const reversed: SessionsState = { ...S, canary: { ...S.canary!, runs: S.canary!.runs.slice().reverse() } }
+  assert.equal(latestRun(reversed)!.id, 3)
+  assert.deepEqual(checkMatrix(reversed).runs.map((r) => r.id), [3, 1])
+  const m = checkMatrix(S)
+  assert.deepEqual(m.runs.map((r) => r.id), [3, 1]) // the run without results has no column
+  assert.deepEqual(m.rows.map((r) => [r.id, r.cells.map((c) => c.word)]), [['lan-https', ['passed', 'passed']], ['pnpm', ['refused', 'passed']]])
+})
+
+test('one session: facts merged from the row, status and detail; activity filters', () => {
+  const detail = {
+    status: { state: 'working' },
+    detail: {
+      transcript: {
+        first_at: '2026-12-11T11:53:00+00:00',
+        last_at: '2026-12-11T11:57:00+00:00',
+        model: 'claude-model',
+        tokens: { input: 1200, output: 300 },
+        tool_counts: { Bash: 2, Read: 1 },
+        denied: 1,
+        errors: 0,
+        events: [
+          { kind: 'said', text: 'Starting.' },
+          { kind: 'tool', tool: 'Bash', outcome: 'ok' },
+          { kind: 'tool', tool: 'Bash', outcome: 'denied' },
+          { kind: 'tool', tool: 'Read', outcome: 'error' },
+        ],
+      },
+      git: [{ folder: '/x', branch: 'demo/branch', changes: [] }],
+    },
+  }
+  const row = sessionRows(S)[0]
+  const f = sessionFacts(row, detail, { stamp: () => 'T', ago: () => 'A' })
+  const facts = Object.fromEntries(f.facts)
+  assert.equal(facts.Repo, 'demo-api')
+  assert.equal(facts.Branch, 'demo/branch')
+  assert.equal(facts['Tool calls'], '3')
+  assert.equal(facts['Refused by permissions'], '1')
+  assert.equal(facts.Model, 'opus · claude-model')
+  assert.equal(facts['Task id'], 't-0001')
+  assert.equal(f.took, 240)
+  const ev = detail.detail.transcript.events
+  assert.equal(filterEvents(ev, 'tools').length, 3)
+  assert.equal(filterEvents(ev, 'problems').length, 2)
+  assert.equal(filterEvents(ev, 'said').length, 1)
+  // Before the detail arrives the list row alone still gives the basics.
+  assert.equal(Object.fromEntries(sessionFacts(row, null, { stamp: () => 'T', ago: () => 'A' }).facts).Repo, 'demo-api')
+})
