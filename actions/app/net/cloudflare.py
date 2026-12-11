@@ -46,12 +46,16 @@ RECORD_TYPES = ("A", "AAAA", "CNAME", "TXT", "MX", "SRV", "CAA", "NS")
 PROXIABLE = {"A", "AAAA", "CNAME"}
 FIELDS = {"type", "name", "content", "ttl", "proxied", "priority", "comment", "tags", "data"}
 
+# Permission names as the Cloudflare dashboard's API token page shows them.
 SCOPE_FOR = {
-    "zones": "Zone:Read",
-    "dns": "DNS:Read",
-    "dns_write": "DNS:Edit",
-    "settings": "Zone Settings:Read",
-    "analytics": "Analytics:Read",
+    "zones": "Zone Read",
+    "dns": "DNS Read",
+    "dns_write": "DNS Edit",
+    "settings": "Zone Settings Read",
+    "analytics": "Analytics Read",
+    "waf": "Zone WAF Read",
+    "firewall": "Firewall Services Read",
+    "bots": "Bot Management Read",
 }
 
 
@@ -182,7 +186,8 @@ class CloudflareViews:
             rows = self.api.result("GET", f"/zones/{zid}/settings", scope="settings") or []
         except CloudflareError as e:
             if e.status in (401, 403):
-                return {"zone": zname, "available": False, "error": str(e)}
+                return {"zone": zname, "available": False, "error": str(e),
+                        "needs": SCOPE_FOR["settings"]}
             raise
         return {"zone": zname, "available": True,
                 "settings": {s.get("id"): s.get("value") for s in rows}}
@@ -205,7 +210,8 @@ class CloudflareViews:
                 "query": query, "variables": {"zone": zid, "since": since}}, scope="analytics")
         except CloudflareError as e:
             if e.status in (401, 403):
-                return {"zone": zname, "available": False, "error": str(e)}
+                return {"zone": zname, "available": False, "error": str(e),
+                        "needs": SCOPE_FOR["analytics"]}
             raise
         errors = body.get("errors") if isinstance(body, dict) else None
         if errors:

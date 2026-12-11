@@ -62,3 +62,23 @@ def test_no_write_route_on_the_page():
 
     client = client_with(handler)
     assert client.post("/api/network", json={}).status_code in (404, 405)
+
+
+def test_front_door_reads_its_own_view_as_the_page_and_caches_longer():
+    seen = []
+
+    def handler(request):
+        user, _ = signing.verify(SIGNING, request.method, request.url.path, request.headers,
+                                 request.content)
+        seen.append((request.url.path, user))
+        return httpx.Response(200, json={"zone": "markcheli.com", "available": False,
+                                         "needs": "Analytics Read"})
+
+    client = client_with(handler)
+    out = client.get("/api/cloudflare/front-door").json()
+    assert out["available"] is False and out["needs"] == "Analytics Read"
+    assert seen == [("/v1/net/cloudflare/read/front_door", "control-page")]
+    client.get("/api/cloudflare/front-door")
+    client.get("/api/cloudflare")
+    assert seen[1:] == [("/v1/net/cloudflare/read/summary", "control-page")]
+    assert client.app.state.net.slow_cache.ttl == 300.0

@@ -65,7 +65,10 @@ control_audit_entry(audit_id) shows how they finished. alerts_triage_list shows 
 incidents (90 days) with their review status and note; alerts_triage_set records what an \
 incident was and how it was checked (audited like the other writes). The unifi_* tools \
 read Mark's UniFi network (UDM SE gateway) and cloudflare_* his Cloudflare zones and DNS; \
-their changes take two steps: a *_preview tool returns a diff and a confirm token, and the \
+cloudflare_security_overview / _events / _rules and cloudflare_traffic show what Cloudflare \
+blocks or challenges, which protections are on and where visitors come from (read-only; \
+available=false with the missing token permission until it is granted). DNS and UniFi \
+changes take two steps: a *_preview tool returns a diff and a confirm token, and the \
 *_apply tool may be called only after Mark has seen that diff and said yes in the \
 conversation. Guards in the action service refuse changes that could cut off the LAN, the \
 servers or the connectors' DNS names.\

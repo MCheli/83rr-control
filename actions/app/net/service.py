@@ -24,6 +24,8 @@ import httpx
 from ..audit import AuditLog
 from .cloudflare import VIEWS as CF_VIEWS
 from .cloudflare import CloudflareChanges, CloudflareClient, CloudflareError, CloudflareViews
+from .cloudflare_security import VIEWS as CF_SECURITY_VIEWS
+from .cloudflare_security import CloudflareSecurity
 from .gate import TOKEN_TTL, ChangeError, Pending, TokenStore, state_hash
 from .redact import redact
 from .spec import Spec
@@ -35,9 +37,10 @@ from .unifi_views import UniFiViews
 log = logging.getLogger(__name__)
 
 PROVIDERS = ("unifi", "cloudflare")
-VIEWS = {"unifi": UNIFI_VIEWS, "cloudflare": CF_VIEWS}
-# Views the control page may read without a signed-in user (small, no client names).
-PAGE_VIEWS = {"unifi": {"summary"}, "cloudflare": {"summary"}}
+VIEWS = {"unifi": UNIFI_VIEWS, "cloudflare": CF_VIEWS + CF_SECURITY_VIEWS}
+# Views the control page may read without a signed-in user (small, no client names;
+# front_door is aggregates only: no IPs, paths or user agents).
+PAGE_VIEWS = {"unifi": {"summary"}, "cloudflare": {"summary", "front_door"}}
 APPLY_NEXT = ("Show Mark this summary and diff (and any proxy_change / would_break / "
               "would_disconnect) and get his explicit yes in this conversation, then call the "
               "apply tool with confirm_token. Never apply without that yes.")
@@ -92,6 +95,7 @@ class NetService:
         self.cloudflare = cloudflare or CloudflareClient(self.cfg.cloudflare_token)
         self.unifi_views = UniFiViews(self.unifi)
         self.cf_views = CloudflareViews(self.cloudflare)
+        self.cf_security = CloudflareSecurity(self.cloudflare, self.cf_views)
         self._spec = spec
         self.cf_changes = CloudflareChanges(self.cloudflare, self.cf_views)
         self._unifi_changes: UniFiChanges | None = None
@@ -120,9 +124,15 @@ class NetService:
     def read(self, provider: str, view: str, params: dict) -> dict:
         if provider not in PROVIDERS or view not in VIEWS[provider]:
             raise ChangeError(f"unknown view {provider}/{view}")
-        target = self.unifi_views if provider == "unifi" else self.cf_views
+        if provider == "unifi":
+            target = self.unifi_views
+        elif view in CF_SECURITY_VIEWS:
+            target = self.cf_security
+        else:
+            target = self.cf_views
         clean = {k: v for k, v in params.items() if isinstance(v, str) and len(v) <= 200}
-        return getattr(target, view)(**clean)
+        out = getattr(target, view)(**clean)
+        return redact(out) if target is self.cf_security else out
 
     # ---- rate limits -----------------------------------------------------
 

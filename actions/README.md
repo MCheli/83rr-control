@@ -187,7 +187,7 @@ tests: the main README, "Network: UniFi and Cloudflare".
 | Endpoint | |
 |---|---|
 | `GET /v1/net/status` | `{unifi, cloudflare, ntfy: configured \| not configured, writes_per_hour}`; also for the page (`control-page`) |
-| `GET /v1/net/{unifi\|cloudflare}/read/{view}?…` | redacted reads. UniFi views: summary, overview, devices, device, pending_devices, clients, client, networks, wifi, firewall_zones, firewall_policies, acl_rules, dns_policies, traffic_lists, wans, vpn; Cloudflare: summary, zones, dns_records, settings, analytics. The page may read only the two `summary` views. 503 when not configured |
+| `GET /v1/net/{unifi\|cloudflare}/read/{view}?…` | redacted reads. UniFi views: summary, overview, devices, device, pending_devices, clients, client, networks, wifi, firewall_zones, firewall_policies, acl_rules, dns_policies, traffic_lists, wans, vpn; Cloudflare: summary, zones, dns_records, settings, analytics, security_overview, security_events, security_rules, traffic, front_door (see docs/cloudflare-security.md). The page may read only the two `summary` views and `cloudflare/front_door`. 503 when not configured |
 | `POST /v1/net/{provider}/preview` | UniFi body `{resource, operation, id?, body?, allow_wifi_disconnect?, reason?}`, Cloudflare `{operation, id?, body?, zone?, allow_protected?, reason?}` → `{ok, summary, diff, confirm_token?, refused?, would_break?, proxy_change?, would_disconnect?, audit_id}`; audited (`<provider>-preview`, ok or refused) |
 | `POST /v1/net/{provider}/apply` | `{confirm_token, reason?}` → `{ok, audit_id, summary, result}` (200) or `{ok: false, error}` (409); audited (`<provider>-apply`: refused, or pending → ok/error) and pushed to ntfy |
 

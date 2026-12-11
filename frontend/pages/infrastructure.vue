@@ -166,6 +166,10 @@ const upsTone = computed(() => (!h.value?.ups ? 'muted' : !h.value.ups.up || h.v
       <CloudflarePanel />
     </section>
 
+    <!-- Cloudflare front door: what reaches the edge, what it stops and where it comes from -->
+    <FrontDoorPanel />
+
+
     <section class="grid gap-3 lg:grid-cols-2">
       <!-- Top pods -->
       <Panel title="Top pods by memory" :icon="Container" :status="host.status.value">
