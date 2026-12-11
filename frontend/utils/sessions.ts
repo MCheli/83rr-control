@@ -19,7 +19,15 @@ export interface SessionRow {
   bg_id?: string
   mode?: string
   stale_state?: string
+  /** For a blocked session: the Tasks follow-up the Mac mini filed for it (bus-gateway blocked-followups). */
+  followup?: Followup
   [k: string]: unknown
+}
+export interface Followup {
+  item: number
+  status: string
+  note?: string
+  filed_at?: string
 }
 export interface CheckResult {
   id: string
@@ -76,15 +84,22 @@ export function sessionsLoginHref(path: string): string {
 // ── sessions ────────────────────────────────────────────────────────────
 
 const RUNNING = new Set(['working', 'running', 'busy', 'starting', 'active', 'spawning', 'thinking'])
-const WAITING = new Set(['blocked', 'waiting', 'needs_input', 'needs-input', 'paused'])
+// Live and paused on a question (a person can answer it in the session).
+const WAITING = new Set(['waiting', 'needs_input', 'needs-input', 'paused'])
 const FINISHED = new Set(['done', 'idle', 'finished', 'completed', 'reported', 'success'])
 
-export type Phase = 'running' | 'waiting' | 'finished' | 'stopped' | 'ended' | 'other' | 'unknown'
+// A blocked session has ended its turn with "STATUS: blocked": nothing runs, but someone has to act. It
+// counts as needing attention until its Tasks follow-up is done (finished, superseded or handed to Mark),
+// then it reads as resolved. Neither counts as running.
+export type Phase = 'running' | 'waiting' | 'blocked' | 'resolved' | 'finished' | 'stopped' | 'ended' | 'other' | 'unknown'
 
-export function sessionPhase(row?: { state?: string } | null): Phase {
+const followupDone = (row?: { followup?: Followup | null } | null) => ['done', 'completed'].includes(String(row?.followup?.status ?? ''))
+
+export function sessionPhase(row?: { state?: string; followup?: Followup | null } | null): Phase {
   const st = String(row?.state ?? '').toLowerCase()
   if (RUNNING.has(st)) return 'running'
   if (WAITING.has(st)) return 'waiting'
+  if (st === 'blocked') return followupDone(row) ? 'resolved' : 'blocked'
   if (FINISHED.has(st)) return 'finished'
   if (st === 'stopped') return 'stopped'
   if (st === 'gone') return 'ended'
@@ -92,11 +107,13 @@ export function sessionPhase(row?: { state?: string } | null): Phase {
 }
 
 /** Label and tone (83rr control's tone names) for a session's state. */
-export function phaseBadge(row?: { state?: string } | null): { label: string; tone: string; live: boolean } {
+export function phaseBadge(row?: { state?: string; followup?: Followup | null } | null): { label: string; tone: string; live: boolean } {
   const p = sessionPhase(row)
   const map: Record<Phase, [string, string]> = {
     running: ['Running', 'accent'],
     waiting: ['Waiting', 'warn'],
+    blocked: ['Blocked', 'bad'],
+    resolved: ['Resolved', 'muted'],
     finished: ['Finished', 'ok'],
     ended: ['Ended', 'muted'],
     stopped: ['Stopped', 'muted'],
@@ -109,6 +126,18 @@ export function phaseBadge(row?: { state?: string } | null): { label: string; to
 
 export const isCheckSession = (row: { name?: string }) => String(row.name ?? '').startsWith('perm-check-')
 export const isLive = (row?: { state?: string } | null) => ['running', 'waiting'].includes(sessionPhase(row))
+/** Blocked and not yet resolved: someone has to act. */
+export const needsAttention = (row?: { state?: string; followup?: Followup | null } | null) => sessionPhase(row) === 'blocked'
+
+/** What a blocked session's follow-up says, in a few words: "Tasks #412, open" or "Tasks #412, done: superseded by …". */
+export function followupText(row?: { state?: string; followup?: Followup | null } | null): string {
+  const p = sessionPhase(row)
+  if (p !== 'blocked' && p !== 'resolved') return ''
+  const f = row?.followup
+  if (!f) return 'No follow-up filed yet'
+  const word = followupDone(row) ? 'done' : String(f.status || 'open').replace(/_/g, ' ')
+  return `Tasks #${f.item}, ${word}${f.note ? `: ${f.note}` : ''}`
+}
 
 const t = (iso?: string | null) => {
   const v = iso ? Date.parse(iso) : NaN
@@ -124,14 +153,16 @@ export function cached<T = any>(s: SessionsState | null | undefined, name: strin
 export function sessionRows(s: SessionsState | null | undefined): SessionRow[] {
   const r = cached<{ session_bus?: SessionRow[] }>(s, 'bus_sessions')
   const rows = (Array.isArray(r?.session_bus) ? r!.session_bus : []).filter((x) => x && x.name)
-  return rows.slice().sort((a, b) => Number(isLive(b)) - Number(isLive(a)) || t(b.at) - t(a.at))
+  const rank = (r: SessionRow) => (isLive(r) ? 2 : needsAttention(r) ? 1 : 0)
+  return rows.slice().sort((a, b) => rank(b) - rank(a) || t(b.at) - t(a.at))
 }
 
 export const SESSION_FILTERS: { key: string; label: string; match: (r: SessionRow) => boolean }[] = [
   { key: 'all', label: 'All', match: () => true },
   { key: 'running', label: 'Running', match: (r) => sessionPhase(r) === 'running' },
   { key: 'waiting', label: 'Waiting', match: (r) => sessionPhase(r) === 'waiting' },
-  { key: 'finished', label: 'Finished', match: (r) => ['finished', 'ended'].includes(sessionPhase(r)) },
+  { key: 'blocked', label: 'Blocked', match: needsAttention },
+  { key: 'finished', label: 'Finished', match: (r) => ['finished', 'ended', 'resolved'].includes(sessionPhase(r)) },
   { key: 'stopped', label: 'Stopped', match: (r) => sessionPhase(r) === 'stopped' },
   { key: 'checks', label: 'Permission checks', match: isCheckSession },
 ]

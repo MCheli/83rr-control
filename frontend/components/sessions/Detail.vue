@@ -53,7 +53,14 @@ const logLabel: Record<string, string> = { user: 'asked', assistant: 'said', too
         <div v-if="detail.error.value" class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-warn">Couldn't load this session: {{ detail.error.value }}</div>
         <div v-if="d.detail_error" class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-warn">{{ d.detail_error }} Until then this page shows only the report and logs.</div>
         <div v-if="d.status_error" class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-warn">Status: {{ d.status_error }}</div>
-        <div v-if="info.row.stale_state" class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-fg-2">Claude Code's own tracker still says "{{ info.row.stale_state }}", but the session has reported and its job is idle, so it counts as finished.</div>
+        <div v-if="info.row.stale_state" class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-fg-2">Claude Code's own tracker still says "{{ info.row.stale_state }}", but the session has reported and its job is idle, so it counts as ended.</div>
+        <div
+          v-if="['blocked', 'resolved'].includes(sessionPhase(info.row))"
+          class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] break-words text-fg-2"
+          :class="sessionPhase(info.row) === 'blocked' ? 'tone-bad' : ''"
+        >
+          {{ sessionPhase(info.row) === 'blocked' ? 'This session stopped and needs someone to act.' : 'This session reported blocked; its follow-up is done.' }} {{ followupText(info.row) }}.
+        </div>
         <div v-if="!detail.data.value && !detail.error.value" class="rounded-lg border border-line bg-surface-2 px-3 py-2 text-[12.5px] text-muted">Loading this session from the Mac mini…</div>
       </div>
       <dl class="grid grid-cols-2 gap-x-4 gap-y-3 p-4 sm:grid-cols-3 lg:grid-cols-5">

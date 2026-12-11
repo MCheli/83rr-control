@@ -11,7 +11,8 @@
           { "name": "demo-done-1211", "state": "done", "workdir": "/Users/demo/repos/demo-app", "at": "2026-12-11T11:20:00+00:00", "model": "opus", "permission_mode": "dontAsk", "parent": "claude.ai" },
           { "name": "demo-working-1211", "state": "working", "workdir": "/Users/demo/repos/demo-api", "at": "2026-12-11T11:53:00+00:00", "model": "opus", "permission_mode": "dontAsk", "parent": "claude.ai", "task_id": "t-0001" },
           { "name": "perm-check-20261211-110000", "state": "done", "workdir": "/Users/demo/repos/session-dispatch", "at": "2026-12-11T11:00:00+00:00", "model": "opus", "permission_mode": "dontAsk", "parent": "status-page" },
-          { "name": "demo-blocked-1211", "state": "blocked", "workdir": "/Users/demo/repos/demo-docs", "at": "2026-12-11T10:00:00+00:00", "model": "sonnet", "permission_mode": "dontAsk" },
+          { "name": "demo-blocked-1211", "state": "blocked", "workdir": "/Users/demo/repos/demo-docs", "at": "2026-12-11T10:00:00+00:00", "model": "sonnet", "permission_mode": "dontAsk", "result_status": "STATUS: blocked — needs a yes for the demo step", "followup": { "item": 901, "status": "open", "note": "", "filed_at": "2026-12-11T10:05:00+00:00" } },
+          { "name": "demo-resolved-1210", "state": "blocked", "workdir": "/Users/demo/repos/demo-docs", "at": "2026-12-10T10:00:00+00:00", "model": "opus", "permission_mode": "dontAsk", "result_status": "STATUS: blocked — waiting on a demo review", "followup": { "item": 900, "status": "done", "note": "Superseded by demo-done-1211", "filed_at": "2026-12-10T10:05:00+00:00" } },
           { "name": "demo-old-1210", "state": "gone", "workdir": "/Users/demo/repos/demo-site", "at": "2026-12-10T09:00:00+00:00" },
           { "name": "demo-stopped-1210", "state": "stopped", "workdir": "/Users/demo/repos/demo-notes", "at": "2026-12-10T08:00:00+00:00" }
         ]

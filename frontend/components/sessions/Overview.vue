@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Activity, CircleCheck, ListChecks, PhoneCall, Search, SquareTerminal, TriangleAlert, Workflow } from '@lucide/vue'
+import { Activity, CircleAlert, CircleCheck, ListChecks, PhoneCall, Search, SquareTerminal, TriangleAlert, Workflow } from '@lucide/vue'
 
 const { state, status, error } = useSessions()
 const now = useSecondClock()
@@ -7,6 +7,8 @@ const now = useSecondClock()
 const rows = computed(() => sessionRows(state.value))
 const running = computed(() => rows.value.filter((r) => sessionPhase(r) === 'running'))
 const waiting = computed(() => rows.value.filter((r) => sessionPhase(r) === 'waiting'))
+const blocked = computed(() => rows.value.filter(needsAttention))
+const resolved = computed(() => rows.value.filter((r) => sessionPhase(r) === 'resolved'))
 const today = computed(() => rows.value.filter((r) => r.at && new Date(r.at).toDateString() === new Date(now.value).toDateString()))
 const probs = computed(() => problems(state.value))
 const run = computed(() => latestRun(state.value))
@@ -51,7 +53,7 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
     <Panel v-else :status="status === 'error' ? 'error' : 'loading'" :error="error" :rows="2" />
 
     <div class="grid grid-cols-2 gap-3 lg:grid-cols-4">
-      <KpiTile label="Running now" :icon="Activity" :text="state ? String(running.length) : null" :loading="!state" :tone="running.length ? 'accent' : 'muted'" :sub="waiting.length ? plural(waiting.length, 'waiting on someone', 'waiting on someone') : 'nothing waiting'" to="/sessions#all" />
+      <KpiTile label="Running now" :icon="Activity" :text="state ? String(running.length) : null" :loading="!state" :tone="running.length ? 'accent' : 'muted'" :sub="blocked.length ? plural(blocked.length, 'blocked session') + ' need someone' : waiting.length ? plural(waiting.length, 'waiting on an answer', 'waiting on an answer') : 'nothing blocked'" to="/sessions#blocked" />
       <KpiTile label="Started today" :icon="SquareTerminal" :text="state ? String(today.length) : null" :loading="!state" tone="muted" :sub="today.filter(isCheckSession).length ? `${today.filter(isCheckSession).length} of them permission checks` : 'sessions on the Mac mini'" to="/sessions#all" />
       <KpiTile
         label="Permission check"
@@ -91,6 +93,30 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
           <EmptyState v-else compact title="Nothing is running" :detail="rows.length ? `The last session started ${agoNow(rows[0].at)}.` : 'No sessions yet.'" />
         </Panel>
 
+        <Panel
+          id="blocked"
+          title="Blocked"
+          :icon="CircleAlert"
+          :sub="blocked.length ? plural(blocked.length, 'session') + ' need someone to act' : resolved.length ? `none open · ${resolved.length} resolved` : null"
+          :status="panelStatus"
+          :error="error"
+        >
+          <ul v-if="blocked.length" class="flex flex-col">
+            <li v-for="r in blocked" :key="r.name" class="border-b border-line/60 last:border-0">
+              <NuxtLink :to="`/sessions/${r.name}`" class="flex min-w-0 flex-col gap-1 px-4 py-2.5 transition hover:bg-surface-2">
+                <div class="flex items-center gap-2">
+                  <SessionBadge :row="r" />
+                  <span class="truncate font-mono text-[12.5px] font-medium">{{ r.name }}</span>
+                  <span class="ml-auto shrink-0 text-[12px] text-muted">{{ stamp(r.at, now) }}</span>
+                </div>
+                <div v-if="r.result_status" class="text-[12px] break-words text-fg-2">{{ String(r.result_status).replace(/^\s*STATUS:\s*blocked\s*[—–-]?\s*/i, '') }}</div>
+                <div class="text-[11.5px] break-words text-muted">{{ basename(r.workdir) || '?' }} · {{ followupText(r) }}</div>
+              </NuxtLink>
+            </li>
+          </ul>
+          <EmptyState v-else compact title="Nothing is blocked" :detail="resolved.length ? `${plural(resolved.length, 'blocked session')} resolved; they're under Finished.` : 'Every session that reported blocked has been dealt with.'" />
+        </Panel>
+
         <Panel id="all" title="All sessions" :icon="SquareTerminal" :sub="rows.length ? `${rows.length} on the Mac mini, newest first` : null" :status="panelStatus" :error="error">
           <div class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
             <button v-for="f in SESSION_FILTERS" :key="f.key" type="button" class="chip" :class="filter === f.key ? 'chip-on' : ''" @click="filter = f.key">
@@ -114,6 +140,7 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
                     <div class="flex gap-1.5 text-[11px] text-muted">
                       <span class="sm:hidden">{{ basename(r.workdir) }}</span>
                       <span v-if="isCheckSession(r)">check</span>
+                      <span v-if="r.followup" class="truncate" :title="followupText(r)">Tasks #{{ r.followup.item }}</span>
                       <span v-if="r.stale_state" class="text-warn" :title="`Claude Code's tracker still says ${r.stale_state}`">tracker lags</span>
                     </div>
                   </td>
