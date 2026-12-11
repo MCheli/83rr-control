@@ -9,6 +9,7 @@ import {
   checkScore,
   filterEvents,
   filterSessions,
+  isK3s,
   latestRun,
   phaseBadge,
   problems,
@@ -63,6 +64,20 @@ test('filters and search', () => {
   assert.equal(filterSessions(rows, 'checks', '').length, 1)
   assert.deepEqual(filterSessions(rows, 'all', 'demo-api').map((r) => r.name), ['demo-working-1211'])
   assert.deepEqual(filterSessions(rows, 'all', 'T-0001').map((r) => r.name), ['demo-working-1211'])
+})
+
+test('k3s sessions: tagged, filtered and described next to the Mac ones', () => {
+  const pod = { name: 'demo-pod-1211', where: 'k3s', backend: 'local', job: 'agent-demo-pod-1211-1', state: 'running', workdir: 'k3s:/work/workspace/demo-app', at: '2026-12-11T12:00:00+00:00' }
+  const s: SessionsState = structuredClone(S)
+  s.cache!.bus_sessions.result.session_bus.push(pod)
+  const rows = sessionRows(s)
+  assert.equal(rows[0].name, 'demo-pod-1211')
+  assert.ok(isK3s(rows[0]) && !isK3s(rows[1]))
+  assert.deepEqual(filterSessions(rows, 'k3s', '').map((r) => r.name), ['demo-pod-1211'])
+  assert.deepEqual(filterSessions(rows, 'all', 'k3s').map((r) => r.name), ['demo-pod-1211'])
+  const facts = Object.fromEntries(sessionFacts(pod, null, { stamp: (x) => x, ago: (x) => x }).facts)
+  assert.equal(facts['Runs on'], 'k3s (local model, Job agent-demo-pod-1211-1)')
+  assert.equal(facts.Repo, 'demo-app')
 })
 
 test("what's broken: problems and the headline", () => {
