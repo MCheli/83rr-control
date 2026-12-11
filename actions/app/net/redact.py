@@ -17,7 +17,7 @@ REDACTED = "[redacted]"
 # Field names that hold secrets, matched against the whole key with separators
 # removed: "passphrase", "presharedKeys", "x_passphrase", "radiusSecret",
 # "privateKey", "apiKey", "wireguardPsk", "authToken"...
-_SECRET_KEY = re.compile(
+_SECRET_KEY = re.compile(  # gitleaks:allow (a pattern of field names, no secret)
     r"(pass(word|phrase|wd)|pass$|secret|psk|presharedkey|privatekey|publickey|apikey|token|"
     r"credential|(^|[a-z])key$|keys$|^key|certificate|x509|sharedsecret|otp)",
     re.IGNORECASE,

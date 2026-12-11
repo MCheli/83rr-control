@@ -1,0 +1,4 @@
+# False positive: the regex in actions/app/net/redact.py names secret-like field
+# names (passphrase, apiKey, token...) so they can be redacted; it holds no secret.
+# The line now carries gitleaks:allow; this covers the commit before that.
+4328b2df549c5acc08ab0fe45a65398c390eedf2:actions/app/net/redact.py:env-credential-assignment:20
