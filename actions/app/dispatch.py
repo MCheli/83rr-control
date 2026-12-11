@@ -60,6 +60,9 @@ SKIP_TRIAGE = ("resolved", "ignored", "investigating")
 # Results that started (or may have started) a Claude run, so they count toward the caps.
 COUNTED = ("ok", "unknown", "would_fire")
 BLOCKING = (400, 401, 403, 404)
+# The ledger columns _set may change (never caller input).
+LEDGER_COLUMNS = frozenset({"state", "reason", "snapshot", "offered_at", "last_alert",
+                            "handled_alert", "held_since", "sent_at", "fire_id"})
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS dispatch_incidents (
@@ -350,10 +353,14 @@ class Dispatcher:
         log.info("dispatch %s %s: %s (%s)", self.mode, incident_id, decision, reason)
 
     def _set(self, incident_id: str, **cols: Any) -> None:
+        bad = set(cols) - LEDGER_COLUMNS
+        if bad:
+            raise ValueError(f"unknown ledger column(s): {sorted(bad)}")
+        # Column names come only from the fixed allow-list above; values are bound.
         keys = ", ".join(f"{k} = ?" for k in cols)
-        self._db.execute(
-            f"UPDATE dispatch_incidents SET {keys} WHERE incident_id = ? AND mode = ?",
-            (*cols.values(), incident_id, self.mode))
+        sql = f"UPDATE dispatch_incidents SET {keys} WHERE incident_id = ? AND mode = ?"
+        params = (*cols.values(), incident_id, self.mode)
+        self._db.execute(sql, params)  # nosemgrep: sqlalchemy-execute-raw-query
 
     def _recover_interrupted(self) -> None:
         """A restart in the middle of a fire: the call may have gone out, so never resend."""
