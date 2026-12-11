@@ -308,7 +308,8 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
             "decisions: how many, default 30), responder_fixes (the Alert responder's restarts "
             "and syncs in the last 24 h from the audit log: audit_id, app, action, result, "
             "reason; check each against its incident's FIX: note and the app's health) and "
-            "handled (incident id -> sent / would_send / held). intake shows the live ntfy stream and the last offer. Read-only."))
+            "handled (incident id -> sent / would_send / held). intake shows the live ntfy "
+            "stream and the last offer. Read-only."))
 
     # ---- alert triage ---------------------------------------------------------
 
