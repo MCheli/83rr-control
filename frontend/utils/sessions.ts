@@ -125,6 +125,8 @@ export function phaseBadge(row?: { state?: string; followup?: Followup | null } 
 }
 
 export const isCheckSession = (row: { name?: string }) => String(row.name ?? '').startsWith('perm-check-')
+/** A session session-dispatch runs as a Job on the server's k3s (bus_spawn where="k3s"), not on the Mac mini. */
+export const isK3s = (row: { where?: unknown }) => row.where === 'k3s'
 export const isLive = (row?: { state?: string } | null) => ['running', 'waiting'].includes(sessionPhase(row))
 /** Blocked and not yet resolved: someone has to act. */
 export const needsAttention = (row?: { state?: string; followup?: Followup | null } | null) => sessionPhase(row) === 'blocked'
@@ -164,6 +166,7 @@ export const SESSION_FILTERS: { key: string; label: string; match: (r: SessionRo
   { key: 'blocked', label: 'Blocked', match: needsAttention },
   { key: 'finished', label: 'Finished', match: (r) => ['finished', 'ended', 'resolved'].includes(sessionPhase(r)) },
   { key: 'stopped', label: 'Stopped', match: (r) => sessionPhase(r) === 'stopped' },
+  { key: 'k3s', label: 'On k3s', match: isK3s },
   { key: 'checks', label: 'Permission checks', match: isCheckSession },
 ]
 
@@ -172,7 +175,7 @@ export function filterSessions(rows: SessionRow[], key: string, q: string): Sess
   const n = q.trim().toLowerCase()
   return rows
     .filter(f)
-    .filter((r) => !n || [r.name, r.workdir, r.model, r.task_id, r.parent, r.permission_mode].some((x) => String(x ?? '').toLowerCase().includes(n)))
+    .filter((r) => !n || [r.name, r.workdir, r.model, r.task_id, r.parent, r.permission_mode, r.where, r.backend].some((x) => String(x ?? '').toLowerCase().includes(n)))
 }
 
 export const basename = (p?: unknown) => (typeof p === 'string' ? p.replace(/\/+$/, '').split('/').pop() ?? '' : '')
@@ -290,6 +293,7 @@ export function sessionFacts(row: SessionRow, detail: any, fmt: { stamp: (iso: s
   const facts: [string, string][] = (
     [
       ['Repo', basename(r.workdir)],
+      ['Runs on', isK3s(r) ? `k3s (${r.backend === 'local' ? 'local model' : 'Claude'}${r.job ? `, Job ${r.job}` : ''})` : ''],
       ['Branch', git[0]?.branch || (git.length ? '' : '—')],
       ['Permission mode', r.permission_mode],
       ['Model', [r.model, tr?.model].filter(Boolean).join(' · ')],
@@ -363,7 +367,7 @@ export function shortDay(iso?: string | null): string {
 
 /** The Sessions section's own pages, for the sub-navigation and the ⌘K palette. */
 export const SESSION_PAGES = [
-  { to: '/sessions', label: 'Sessions', desc: "What's running on the Mac mini and what's broken" },
+  { to: '/sessions', label: 'Sessions', desc: "What's running on the Mac mini and k3s, and what's broken" },
   { to: '/sessions/checks', label: 'Permission checks', desc: 'Latest check, history, run one now' },
   { to: '/sessions/mac-mini', label: 'Mac mini', desc: 'Gateway, self-check, Claude Code, calls' },
   { to: '/sessions/how-it-works', label: 'How sessions work', desc: 'The request path, explained' },
