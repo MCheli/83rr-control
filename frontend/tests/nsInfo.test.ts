@@ -1,8 +1,8 @@
 // Unit tests for the auto tour's info panel (utils/nsInfo.ts) and the namespace descriptions (node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { argoState, clusterInfo, healthLine, lastDeploy, namespaceInfo } from '../utils/nsInfo.ts'
-import { NAMESPACE_DESCRIPTIONS, describeNamespace } from '../utils/namespaceDescriptions.ts'
+import { argoState, clusterInfo, healthLine, lastDeploy, namespaceInfo } from '../app/utils/nsInfo.ts'
+import { NAMESPACE_DESCRIPTIONS, describeNamespace } from '../app/utils/namespaceDescriptions.ts'
 
 const NOW = Date.parse('2026-12-09T16:00:00Z')
 const argo = { sync: 'Synced', health: 'Healthy', last_deployed: '2026-12-08T14:31:42Z' }

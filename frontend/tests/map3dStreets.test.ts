@@ -1,9 +1,9 @@
 // Unit tests for the 3D map's Tron streets (utils/map3dStreets.ts; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { slabLayout } from '../utils/map3dHost.ts'
-import type { Vec3 } from '../utils/map3dNetwork.ts'
-import { PATH_POINTS, STREET_Y, alleyX, laneOf, pathLengths, streetGrid, streetPath } from '../utils/map3dStreets.ts'
+import { slabLayout } from '../app/utils/map3dHost.ts'
+import type { Vec3 } from '../app/utils/map3dNetwork.ts'
+import { PATH_POINTS, STREET_Y, alleyX, laneOf, pathLengths, streetGrid, streetPath } from '../app/utils/map3dStreets.ts'
 
 // Two rows of namespaces, the way the packer lays them out: row 0 at z -6..-2, row 1 at z 2..6, gaps between.
 const block = (name: string, x0: number, x1: number, z0: number, z1: number) => {

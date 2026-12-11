@@ -1,8 +1,8 @@
 // Unit tests for the phone summary's pure helpers (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { phoneIncidents, type Alert } from '../utils/alerts.ts'
-import { deployTone, mergeDeploys } from '../utils/deploys.ts'
+import { phoneIncidents, type Alert } from '../app/utils/alerts.ts'
+import { deployTone, mergeDeploys } from '../app/utils/deploys.ts'
 
 const NOW = Date.parse('2026-12-09T02:30:00Z')
 const at = (hoursAgo: number) => NOW / 1000 - hoursAgo * 3600

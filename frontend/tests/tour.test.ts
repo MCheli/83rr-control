@@ -1,7 +1,7 @@
 // Unit tests for the 3D map's auto tour order (utils/tour.ts; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DEPLOY_WINDOW_S, deployTimes, droneWeight, newTour, nextStop, nsWeight, type TourInput, type TourStop } from '../utils/tour.ts'
+import { DEPLOY_WINDOW_S, deployTimes, droneWeight, newTour, nextStop, nsWeight, type TourInput, type TourStop } from '../app/utils/tour.ts'
 
 const NOW = Date.parse('2026-12-11T12:00:00Z')
 const ns = (name: string, n = 2, health = 'ok', mem = 1e8) => ({ name, pods: Array.from({ length: n }, () => ({ health, memory_bytes: mem })) })

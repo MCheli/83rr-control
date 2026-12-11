@@ -9,7 +9,7 @@ holds the token (Secret `control-actions-cloudflare`, from the 1Password
 Agents item "Cloudflare DNS token (83rr control)") and does every read; the
 backend's connector tools sign the caller's request and forward it; the page
 reads only the small `front_door` view. Code: `actions/app/net/cloudflare_security.py`,
-tools in `backend/app/mcp_net.py`, panel `frontend/components/FrontDoorPanel.vue`.
+tools in `backend/app/mcp_net.py`, panel `frontend/app/components/FrontDoorPanel.vue`.
 
 ## Tools
 

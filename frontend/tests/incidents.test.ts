@@ -1,7 +1,7 @@
 // Unit tests for the incident/triage helpers (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { dispatchMark, needsNote, phoneTriage, recentHighIncidents, splitIncidents, stateLabel, type Incident } from '../utils/incidents.ts'
+import { dispatchMark, needsNote, phoneTriage, recentHighIncidents, splitIncidents, stateLabel, type Incident } from '../app/utils/incidents.ts'
 
 const NOW = Date.parse('2026-12-09T12:00:00Z')
 const at = (hoursAgo: number) => NOW / 1000 - hoursAgo * 3600

@@ -1,7 +1,7 @@
 // Unit tests for the 3D view's floor ripple (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { RIPPLE_REACH, RIPPLE_SPEED, RIPPLE_WAIT_S, armRipple, arrived, newRipple, rippleRadius, stepRipple } from '../utils/ripple.ts'
+import { RIPPLE_REACH, RIPPLE_SPEED, RIPPLE_WAIT_S, armRipple, arrived, newRipple, rippleRadius, stepRipple } from '../app/utils/ripple.ts'
 
 // The camera eases toward its goal as ClusterMap3D.vue's advance() does (rates 0.75 for x/z, 0.6 for distance).
 const smooth = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))

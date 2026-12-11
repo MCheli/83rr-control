@@ -1,7 +1,7 @@
 // Unit tests for the 3D view's rings and the Restarts colour (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DEPLOY_RING_S, countedRestarts, recentlyDeployed, ringKind } from '../utils/map3d.ts'
+import { DEPLOY_RING_S, countedRestarts, recentlyDeployed, ringKind } from '../app/utils/map3d.ts'
 
 // As on Dec 9 2026: the node booted at 12:41:51, the map was read at 18:19.
 const boot = { node_boot_at: '2026-12-09T12:41:51Z', boot_settle_seconds: 900 }

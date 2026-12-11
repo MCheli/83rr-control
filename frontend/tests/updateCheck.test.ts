@@ -1,7 +1,7 @@
 // Unit tests for the new-build check (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { buildIdFrom, createUpdateCheck, UPDATE_GUARD_KEY, UPDATE_MIN_GAP_MS, type UpdateEnv } from '../utils/updateCheck.ts'
+import { buildIdFrom, createUpdateCheck, UPDATE_GUARD_KEY, UPDATE_MIN_GAP_MS, type UpdateEnv } from '../app/utils/updateCheck.ts'
 
 const OLD = '313a02cc-2cac-46ae-8d07-a2fc5e5eeed9'
 const NEW = '9f0e1d2c-3b4a-4596-8778-695a4b3c2d1e'

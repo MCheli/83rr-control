@@ -10,6 +10,9 @@ export default defineNuxtConfig({
   devtools: { enabled: false },
   telemetry: false,
   compatibilityDate: '2025-07-15',
+  // Nuxt 4 turns on noUncheckedIndexedAccess; keep Nuxt 3's typing (it flags ~300 array/record
+  // lookups, mostly in the 3D map) and tighten it in its own change.
+  typescript: { tsConfig: { compilerOptions: { noUncheckedIndexedAccess: false } } },
   css: ['uplot/dist/uPlot.min.css', '~/assets/main.css'],
   vite: { plugins: [tailwindcss()] },
   // plugins/update-check.client.ts replaces Nuxt's hourly outdated-build check (the app manifest it

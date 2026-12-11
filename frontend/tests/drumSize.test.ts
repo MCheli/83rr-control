@@ -1,7 +1,7 @@
 // Unit tests for the storage drums' sizes by capacity (utils/map3dHost.ts drumDims and slabLayout; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DRUM_GAP, DRUM_H, DRUM_MIN, DRUM_R, drumDims, slabLayout } from '../utils/map3dHost.ts'
+import { DRUM_GAP, DRUM_H, DRUM_MIN, DRUM_R, drumDims, slabLayout } from '../app/utils/map3dHost.ts'
 
 // The R630's volumes (Dec 2026): / 105 GB, /data 1.0 TB, /storage 4.96 TB.
 const REAL = [105e9, 1.0e12, 4.96e12]

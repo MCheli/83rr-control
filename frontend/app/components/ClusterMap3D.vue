@@ -25,7 +25,7 @@
 // three.js r170 is vendored in vendor/three (MIT). Nuxt loads this component (and three.js with it) only
 // when someone picks 3D. Each kind of mark is one instanced draw; the render loop runs only while the view
 // is on screen and the tab is visible, and everything is disposed when the view closes.
-import * as THREE from '../vendor/three/three.module.min.js'
+import * as THREE from '~~/vendor/three/three.module.min.js'
 import { ago, bytes, cores, duration } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
 import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, recentlyDeployed, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'

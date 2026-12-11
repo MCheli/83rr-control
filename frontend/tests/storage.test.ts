@@ -2,8 +2,8 @@
 // size / used / free (utils/map3dHost.ts). node --test.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bytesSI } from '../utils/format.ts'
-import { diskSpace, drumLabel, storageRows } from '../utils/map3dHost.ts'
+import { bytesSI } from '../app/utils/format.ts'
+import { diskSpace, drumLabel, storageRows } from '../app/utils/map3dHost.ts'
 
 test('bytesSI: decimal units, three significant figures, like df -H', () => {
   assert.equal(bytesSI(4.96e12), '4.96 TB')

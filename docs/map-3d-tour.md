@@ -1,6 +1,6 @@
 # The 3D map's auto tour
 
-The auto tour (`frontend/components/ClusterMap3D.vue`, order from `frontend/utils/tour.ts`) moves the
+The auto tour (`frontend/app/components/ClusterMap3D.vue`, order from `frontend/app/utils/tour.ts`) moves the
 camera every 12 s. It runs on the kiosk (`/?view=3d&kiosk=1`), in Full screen and when the page's
 **Auto tour** button is on; any drag, tap or scroll stops it (the kiosk picks it up again after a minute).
 

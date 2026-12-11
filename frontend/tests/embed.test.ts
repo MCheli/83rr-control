@@ -1,7 +1,7 @@
 // Unit tests for the kiosk page framed by the ambient display (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { embedFromQuery, embedMessage } from '../utils/embed.ts'
+import { embedFromQuery, embedMessage } from '../app/utils/embed.ts'
 
 test('privacy comes from the URL', () => {
   assert.deepEqual(embedFromQuery({ privacy: '1' }), { privacy: true, visible: true })

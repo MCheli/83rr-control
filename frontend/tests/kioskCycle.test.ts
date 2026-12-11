@@ -1,8 +1,8 @@
 // Unit tests for the kiosk's mode cycle and the namespace alert panel (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { DWELL_S, cycleSchedule, cycles, modeRound, parseCycle, slotAt, tick, type CycleClock } from '../utils/kioskCycle.ts'
-import { alertLists, alertWhen } from '../utils/map3d.ts'
+import { DWELL_S, cycleSchedule, cycles, modeRound, parseCycle, slotAt, tick, type CycleClock } from '../app/utils/kioskCycle.ts'
+import { alertLists, alertWhen } from '../app/utils/map3d.ts'
 
 test('by default every colour mode, Health in every other slot, 3D only, 25 s each', () => {
   const cfg = parseCycle({})
