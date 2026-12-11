@@ -25,6 +25,9 @@
     "vue": "^3.5.0"
   },
   "pnpm": {
+    "overrides": {
+      "@mapbox/node-pre-gyp>tar": "^8.1.7"
+    },
     "onlyBuiltDependencies": [
       "esbuild"
     ]
