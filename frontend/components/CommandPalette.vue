@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Boxes, CornerDownLeft, ExternalLink, Moon, RefreshCw, Search } from '@lucide/vue'
+import { Boxes, CornerDownLeft, ExternalLink, Moon, RefreshCw, Search, SquareTerminal } from '@lucide/vue'
 import type { Component } from 'vue'
 
 interface Item {
@@ -24,6 +24,8 @@ const list = ref<HTMLDivElement>()
 const items = computed<Item[]>(() => {
   const go = (to: string) => () => router.push(to)
   const out: Item[] = NAV.map((n) => ({ id: `nav:${n.to}`, label: n.label, hint: n.desc, group: 'Pages', icon: n.icon, run: go(n.to) }))
+  // The Sessions section's own pages (its overview is the NAV entry above).
+  for (const p of SESSION_PAGES.slice(1)) out.push({ id: `nav:${p.to}`, label: p.label, hint: p.desc, group: 'Pages', icon: SquareTerminal, run: go(p.to) })
   for (const a of apps.data.value?.apps ?? [])
     out.push({
       id: `app:${a.name}`,
@@ -124,7 +126,7 @@ function onKey(e: KeyboardEvent) {
         <div class="flex items-center gap-3 border-t border-line px-4 py-2 text-[11px] text-muted">
           <span><span class="kbd">↑</span> <span class="kbd">↓</span> move</span>
           <span><span class="kbd">↵</span> open</span>
-          <span class="ml-auto">{{ apps.data.value?.apps?.length ?? 0 }} apps · {{ NAV.length }} pages</span>
+          <span class="ml-auto">{{ apps.data.value?.apps?.length ?? 0 }} apps · {{ NAV.length + SESSION_PAGES.length - 1 }} pages</span>
         </div>
       </div>
     </Transition>

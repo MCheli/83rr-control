@@ -1,0 +1,59 @@
+{
+  "at": "2026-12-11T12:00:00+00:00",
+  "polling": { "watched": true, "health_s": 15, "sessions_s": 20, "doctor_s": 900 },
+  "cache": {
+    "bus_sessions": {
+      "at": "2026-12-11T12:00:00+00:00",
+      "ok": true,
+      "ms": 140,
+      "result": {
+        "session_bus": [
+          { "name": "demo-done-1211", "state": "done", "workdir": "/Users/demo/repos/demo-app", "at": "2026-12-11T11:20:00+00:00", "model": "opus", "permission_mode": "dontAsk", "parent": "claude.ai" },
+          { "name": "demo-working-1211", "state": "working", "workdir": "/Users/demo/repos/demo-api", "at": "2026-12-11T11:53:00+00:00", "model": "opus", "permission_mode": "dontAsk", "parent": "claude.ai", "task_id": "t-0001" },
+          { "name": "perm-check-20261211-110000", "state": "done", "workdir": "/Users/demo/repos/session-dispatch", "at": "2026-12-11T11:00:00+00:00", "model": "opus", "permission_mode": "dontAsk", "parent": "status-page" },
+          { "name": "demo-blocked-1211", "state": "blocked", "workdir": "/Users/demo/repos/demo-docs", "at": "2026-12-11T10:00:00+00:00", "model": "sonnet", "permission_mode": "dontAsk" },
+          { "name": "demo-old-1210", "state": "gone", "workdir": "/Users/demo/repos/demo-site", "at": "2026-12-10T09:00:00+00:00" },
+          { "name": "demo-stopped-1210", "state": "stopped", "workdir": "/Users/demo/repos/demo-notes", "at": "2026-12-10T08:00:00+00:00" }
+        ]
+      }
+    },
+    "bus_health": {
+      "at": "2026-12-11T12:00:00+00:00",
+      "ok": true,
+      "ms": 90,
+      "result": {
+        "gateway": { "pid": 1234, "uptime_s": 3600, "python": "3.9.6" },
+        "audit": { "by_tool": { "bus_health": { "ok": 40, "failed": 0, "deadline": 0 }, "bus_spawn": { "ok": 3, "failed": 1, "deadline": 0 } } }
+      }
+    }
+  },
+  "calls": [{ "at": "2026-12-11T12:00:00+00:00", "tool": "bus_health", "source": "status page", "ok": true, "ms": 90, "error": null }],
+  "canary": {
+    "running": false,
+    "every_h": 6,
+    "checks": [
+      { "id": "lan-https", "what": "Home network: HTTPS to the server", "how": "curl …" },
+      { "id": "pnpm", "what": "pnpm", "how": "pnpm --version" }
+    ],
+    "runs": [
+      { "id": 3, "name": "perm-check-20261211-110000", "trigger": "schedule", "started_at": "2026-12-11T11:00:00+00:00", "finished_at": "2026-12-11T11:04:00+00:00", "state": "done", "summary": "Failed: pnpm",
+        "results": [
+          { "id": "lan-https", "what": "Home network: HTTPS to the server", "allowed": true, "exit": 0, "result": "200", "ok": true },
+          { "id": "pnpm", "what": "pnpm", "allowed": false, "exit": null, "result": "refused", "ok": false }
+        ] },
+      { "id": 2, "name": "perm-check-20261211-050000", "trigger": "schedule", "started_at": "2026-12-11T05:00:00+00:00", "finished_at": null, "state": "failed", "summary": "No report within 25 minutes.", "results": null },
+      { "id": 1, "name": "perm-check-20261210-230000", "trigger": "manual", "started_at": "2026-12-10T23:00:00+00:00", "finished_at": "2026-12-10T23:03:00+00:00", "state": "done", "summary": "All checks passed.",
+        "results": [
+          { "id": "lan-https", "what": "Home network: HTTPS to the server", "allowed": true, "exit": 0, "result": "200", "ok": true },
+          { "id": "pnpm", "what": "pnpm", "allowed": true, "exit": 0, "result": "pnpm 10.0.0", "ok": true }
+        ] }
+    ]
+  },
+  "verdicts": {
+    "dispatcher": { "level": "ok", "text": "Reaching the Mac mini over ssh." },
+    "gateway": { "level": "ok", "text": "The gateway answers." },
+    "claude_cli": { "level": "ok", "text": "bus_doctor passed." },
+    "claude_health": { "level": "warn", "text": "Warnings: tmux" },
+    "permissions": { "level": "fail", "text": "Failed: pnpm" }
+  }
+}
