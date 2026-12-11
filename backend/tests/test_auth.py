@@ -222,7 +222,7 @@ def test_session_for_removed_address_not_renewed(setup):
 def test_login_is_same_window_navigation():
     # Sign-in must be a plain top-level link (no popup / new tab), so an iOS
     # home-screen web app gets the Google round trip back in its own window.
-    root = pathlib.Path(__file__).resolve().parents[2] / "frontend"
+    root = pathlib.Path(__file__).resolve().parents[2] / "frontend" / "app"
     hits = 0
     for f in root.rglob("*.vue"):
         if "node_modules" in f.parts:
