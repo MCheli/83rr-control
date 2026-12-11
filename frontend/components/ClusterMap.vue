@@ -681,6 +681,7 @@ function grafana(p: any): string {
           :paused="!embed.visible"
           :privacy="embed.privacy"
           :map="data"
+          :signed-in="actions.signedIn.value"
           @select="select"
           @deselect="close"
           @hover="onHover3d"

@@ -31,6 +31,7 @@ import { KIOSK_IDLE_MS } from '~/utils/mapView'
 import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
 import { SLAB_T } from '~/utils/map3dHost'
+import { PHASE_CSS, PHASE_WORD, PLACE_RGB, agentFacts, type Agent } from '~/utils/map3dAgents'
 
 const props = defineProps<{
   namespaces: any[]
@@ -53,6 +54,8 @@ const props = defineProps<{
   privacy?: boolean
   /** The rest of /api/map (totals, node boot time) for the info panel's overview stops. */
   map?: any
+  /** Signed in: a drone's panel links to its session page (/sessions/<name>). */
+  signedIn?: boolean
 }>()
 const emit = defineEmits<{
   select: [pod: any]
@@ -79,10 +82,14 @@ const alertItems = shallowRef<Record<string, NsAlert[]>>({})
 // Argo CD's deploy history (/api/deploys), for the panel's "last deploy" and what it changed.
 const deploys = shallowRef<any[]>([])
 // The tour stop the info panel is about: a namespace, or null for an overview stop. A new key fades it in again.
-const infoStop = ref<{ ns: string | null; key: number; host?: boolean } | null>(null)
+const infoStop = ref<{ ns: string | null; key: number; host?: boolean; agent?: string } | null>(null)
 const infoNow = ref(Date.now())
 const info = computed(() => {
   const s = infoStop.value
+  if (s?.agent) {
+    const a = agentsData.value.find((x) => x.name === s.agent)
+    return a ? { kind: 'agent' as const, agent: a, facts: agentFacts(a, agoIso) } : null
+  }
   if (!s || props.lite) return null
   if (s.host) return { kind: 'host' as const }
   if (s.ns == null) return clusterInfo({ ...(props.map ?? {}), namespaces: props.namespaces }, { deploys: deploys.value, alertsByNs: alertsByNs.value })
@@ -91,16 +98,21 @@ const info = computed(() => {
   return namespaceInfo(ns, { deploys: deploys.value, alerts: alertItems.value[s.ns] ?? [], alertCount: alertsByNs.value[s.ns] ?? 0, nowMs: infoNow.value })
 })
 const agoIso = (iso: string | null | undefined) => ago(iso, infoNow.value)
+// The agents layer (utils/map3dAgents.ts): its sessions as the last poll saw them, and the drone picked (its panel).
+const agentsData = shallowRef<Agent[]>([])
+const agentSel = ref<string | null>(null)
+const placeCss = (p: string) => `rgb(${(PLACE_RGB[p] ?? PLACE_RGB['mac-mini']).map((v) => Math.round(v * 255)).join(' ')})`
 
 // The host and network layers in this same scene (utils/map3dLayers.ts: the chassis slab under the honeycomb,
 // the uplink and the links between apps). The page can switch each off (remembered); the kiosk shows both.
 let layers: SceneLayers | null = null
 const layerData = shallowRef<LayerData>({ host: null, net: null })
 const LAYERS_KEY = 'map3d.layers'
-const layerShow = ref({ host: true, net: true })
-function toggleLayer(k: 'host' | 'net') {
+const layerShow = ref({ host: true, net: true, agents: true })
+function toggleLayer(k: 'host' | 'net' | 'agents') {
   layerShow.value = { ...layerShow.value, [k]: !layerShow.value[k] }
-  layers?.setVisible(layerShow.value.host, layerShow.value.net)
+  layers?.setVisible(layerShow.value.host, layerShow.value.net, layerShow.value.agents)
+  if (k === 'agents' && !layerShow.value.agents && infoStop.value?.agent) closeAgent()
   try {
     localStorage.setItem(LAYERS_KEY, JSON.stringify(layerShow.value))
   } catch {}
@@ -509,6 +521,9 @@ function recolour(snap = false) {
 // cam eases toward goal; the tour moves goal between namespaces, a drag or the wheel moves it by hand.
 const cam = { x: 0, z: 0, dist: 80, el: 0.9, az: 0.7 }
 const goal = { x: 0, z: 0, dist: 60, el: 0.88, az: 0.7 }
+// The height the camera looks at: the floor's, or a picked drone's (eased like the rest).
+let lookY = 1.2
+let lookYGoal = 1.2
 let overviewDist = 60
 // The overview distance that fits the field into the part of the screen the info panel leaves free.
 let overviewDistPanel = 60
@@ -584,7 +599,25 @@ function applyShift() {
 let panelKey = 0
 function setInfoStop(ns: string | null, host = false) {
   infoNow.value = Date.now()
+  agentSel.value = null
   infoStop.value = { ns, key: ++panelKey, host }
+}
+/** A drone was picked: stop the tour, glide towards it and show its panel. */
+function showAgent(name: string) {
+  stopTour()
+  agentSel.value = name
+  infoNow.value = Date.now()
+  infoStop.value = { ns: null, key: ++panelKey, agent: name }
+  const p = layers?.agents.position(name)
+  if (p) {
+    Object.assign(goal, { x: p.x, z: p.z, dist: Math.min(goal.dist, 26), el: Math.max(0.4, Math.min(goal.el, 0.7)) })
+    lookYGoal = p.y * 0.8
+  }
+}
+function closeAgent() {
+  agentSel.value = null
+  lookYGoal = 1.2
+  if (infoStop.value?.agent) infoStop.value = null
 }
 function toggleTour() {
   if (touring.value) return stopTour()
@@ -596,10 +629,11 @@ function resetView() {
   stopTour()
   Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88, az: 0.7 })
 }
-function lookAt(x: number, z: number, dist: number, el: number, az: number) {
+function lookAt(x: number, z: number, dist: number, el: number, az: number, y = 1.2) {
   stopTour()
   touched()
   Object.assign(goal, { x, z, dist, el, az })
+  lookYGoal = y
 }
 
 /** Glide to a pod (when it is picked here or in the side list). */
@@ -638,7 +672,13 @@ function advance(dt: number) {
     const k = Math.floor(tourClock / FOCUS_S)
     if (k !== stopIdx) {
       stopIdx = k
-      const c = tourStop(k)
+      let c = tourStop(k)
+      // One stop in five is the app with the most drones working on it (when there are any).
+      if (k % 5 === 3 && layerShow.value.agents) {
+        const app = layers?.agents.busiest()
+        const hit = app ? built?.clusters.find((x) => x.ns.name === app) : null
+        if (hit) c = hit
+      }
       // Every other overview stop is the host layer's: the slab's back corner with the drums, bay lights and UPS.
       const host = !c && k % 10 === 5 && layerShow.value.host ? layers?.hostView(goal.az, !props.lite) : null
       trackName.value = c ? c.ns.name : host ? 'THE R630' : null
@@ -656,6 +696,7 @@ function advance(dt: number) {
   cam.dist = smooth(cam.dist, goal.dist, 0.6 * r, dt)
   cam.el = smooth(cam.el, goal.el + (touring.value ? 0.08 * Math.sin(sim * 0.09) : 0), 0.5 * r, dt)
   cam.az = smooth(cam.az, goal.az, 0.9 * r, dt)
+  lookY = smooth(lookY, touring.value ? 1.2 : lookYGoal, 0.8, dt)
   stepRipple(ripple, cam, sim)
   placeSelection(dt)
   if (!built) return
@@ -688,10 +729,10 @@ const look = new THREE.Vector3()
 function place() {
   camera.position.set(
     cam.x + Math.sin(cam.az) * Math.cos(cam.el) * cam.dist,
-    Math.sin(cam.el) * cam.dist,
+    lookY - 1.2 + Math.sin(cam.el) * cam.dist,
     cam.z + Math.cos(cam.az) * Math.cos(cam.el) * cam.dist,
   )
-  look.set(cam.x, 1.2, cam.z)
+  look.set(cam.x, lookY, cam.z)
   camera.lookAt(look)
   common.uCam.value.copy(camera.position)
   common.uTime.value = sim
@@ -753,6 +794,11 @@ function placeLabels() {
 const ray = new THREE.Raycaster()
 const ndc = new THREE.Vector2()
 function pick(clientX: number, clientY: number): any | null {
+  const hit = pickAny(clientX, clientY)
+  return hit?.pod ?? null
+}
+/** The nearest thing under the pointer: a pod's column or a drone (its session's name). */
+function pickAny(clientX: number, clientY: number): { pod?: any; agent?: string } | null {
   if (!built || !renderer) return null
   const box = renderer.domElement.getBoundingClientRect()
   ndc.set(((clientX - box.left) / box.width) * 2 - 1, -((clientY - box.top) / box.height) * 2 + 1)
@@ -764,7 +810,10 @@ function pick(clientX: number, clientY: number): any | null {
     const t = rayColumn(o, d, c.x, c.z, 0.8, Math.max(0.05, built!.aH[i]))
     if (t != null && (!best || t < best.t)) best = { t, pod: c.pod }
   })
-  return (best as { t: number; pod: any } | null)?.pod ?? null
+  const b = best as { t: number; pod: any } | null
+  const drone = layers?.agents.pick(o, d)
+  if (drone && (!b || drone.t < b.t)) return { agent: drone.name }
+  return b ? { pod: b.pod } : null
 }
 
 const pointers = new Map<number, { x: number; y: number }>()
@@ -801,10 +850,11 @@ function onPointerMove(e: PointerEvent) {
   const p = pointers.get(e.pointerId)
   if (!p) {
     if (e.pointerType !== 'mouse') return
-    const pod = pick(e.clientX, e.clientY)
+    const hit = pickAny(e.clientX, e.clientY)
+    const pod = hit?.pod ?? null
     hoverUid = pod?.uid ?? null
     emit('hover', pod, e.clientX, e.clientY)
-    if (renderer) renderer.domElement.style.cursor = pod ? 'pointer' : 'grab'
+    if (renderer) renderer.domElement.style.cursor = hit ? 'pointer' : 'grab'
     return
   }
   const dx = e.clientX - p.x
@@ -840,8 +890,10 @@ function onPointerUp(e: PointerEvent) {
   if (pointers.size < 2) pinch = null
   follow = 1.6
   if (!wasClick) return
-  const pod = pick(e.clientX, e.clientY)
-  if (pod) emit('select', pod)
+  const hit = pickAny(e.clientX, e.clientY)
+  if (hit?.agent) return showAgent(hit.agent)
+  closeAgent()
+  if (hit?.pod) emit('select', hit.pod)
   else emit('deselect')
 }
 function onWheel(e: WheelEvent) {
@@ -1036,19 +1088,22 @@ onMounted(() => {
   if (!props.kiosk) {
     try {
       const saved = JSON.parse(localStorage.getItem(LAYERS_KEY) || 'null')
-      if (saved && typeof saved === 'object') layerShow.value = { host: saved.host !== false, net: saved.net !== false }
+      if (saved && typeof saved === 'object') layerShow.value = { host: saved.host !== false, net: saved.net !== false, agents: saved.agents !== false }
     } catch {}
   }
+  // A kiosk is there to be watched, so it tours whatever the motion setting of its browser.
+  calm = !props.kiosk && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
   layers = new SceneLayers(THREE, scene, common, el, {
     lite: !!props.lite,
     active: () => running,
     onData: (d) => (layerData.value = d),
     ripple: floorMat.uniforms.uRipple,
+    calm,
+    privacy: () => !!props.privacy,
+    selectedAgent: () => agentSel.value,
+    onAgents: (a) => (agentsData.value = a),
   })
-  layers.setVisible(layerShow.value.host, layerShow.value.net)
-
-  // A kiosk is there to be watched, so it tours whatever the motion setting of its browser.
-  calm = !props.kiosk && !!window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  layers.setVisible(layerShow.value.host, layerShow.value.net, layerShow.value.agents)
   if (calm) touring.value = false
   resize()
   build()
@@ -1074,6 +1129,8 @@ onMounted(() => {
   ;(window as any).__map3d = stats
   // For screenshot scripts: stop the tour and glide to a view (target x, z; distance, elevation, turn).
   ;(window as any).__map3dLook = lookAt
+  // For tests and screenshot scripts: feed the agents layer a list (as /api/agents3d would) and read it back.
+  ;(window as any).__map3dAgents = { apply: (list: Agent[]) => layers?.agents.apply(list), list: () => agentsData.value, pick: showAgent, position: (n: string) => layers?.agents.position(n) }
   loadAlerts()
   loadDeploys()
   alertTimer = setInterval(() => {
@@ -1107,6 +1164,7 @@ onBeforeUnmount(() => {
   renderer = null
   if ((window as any).__map3d === stats) delete (window as any).__map3d
   if ((window as any).__map3dLook === lookAt) delete (window as any).__map3dLook
+  delete (window as any).__map3dAgents
 })
 
 // A refresh with the same pods updates heights and colours in place; new or gone pods rebuild the scene
@@ -1142,7 +1200,13 @@ watch(
   () => props.metric,
   () => recolour(),
 )
-watch(() => props.selectedUid, (uid) => focusPod(uid))
+watch(
+  () => props.selectedUid,
+  (uid) => {
+    if (uid) closeAgent()
+    focusPod(uid)
+  },
+)
 watch(touring, (on) => emit('touring', on), { immediate: true })
 // Under the 2D phase: stop drawing; back on screen: size up again and carry on.
 watch(
@@ -1176,13 +1240,15 @@ defineExpose({ resetView, toggleTour })
       v-if="!lite"
       :show-host="layerShow.host"
       :show-net="layerShow.net"
+      :show-agents="layerShow.agents"
+      :agent-count="agentsData.length"
       :kiosk="kiosk"
       :measured="layerData.net ? layerData.net.routes_measured : null"
       @toggle="toggleLayer"
     />
     <!-- The auto tour's info panel: what this stop is and how it is doing, readable from across the room. -->
     <Transition name="m3-info" mode="out-in">
-      <aside v-if="info && infoStop" :key="infoStop.key" class="m3-info" :class="{ low: !kiosk && !fullscreen, bare: kiosk || fullscreen, sel: info.kind === 'ns' }" aria-live="polite">
+      <aside v-if="info && infoStop" :key="infoStop.key" class="m3-info" :class="{ low: !kiosk && !fullscreen, bare: kiosk || fullscreen, sel: info.kind === 'ns', agent: info.kind === 'agent', lite }" aria-live="polite">
         <template v-if="info.kind === 'ns'">
           <div class="cap">NAMESPACE · AUTO TOUR</div>
           <div class="title">{{ info.title }}</div>
@@ -1222,6 +1288,18 @@ defineExpose({ resetView, toggleTour })
               <div v-if="info.moreAlerts" class="more">+ {{ info.moreAlerts }} more on the Alerts page</div>
             </template>
           </div>
+        </template>
+        <template v-else-if="info.kind === 'agent'">
+          <div class="cap">AGENT · CLAUDE CODE SESSION<button class="x" aria-label="Close" @click="closeAgent">×</button></div>
+          <div class="title ag" :style="{ borderLeftColor: PHASE_CSS[info.agent.phase] ?? PHASE_CSS.running }">{{ privacy ? 'A session' : info.agent.name }}</div>
+          <div class="state" :style="{ color: PHASE_CSS[info.agent.phase] ?? PHASE_CSS.running }"><i />{{ PHASE_WORD[info.agent.phase] ?? info.agent.phase }}</div>
+          <dl class="grid">
+            <div v-for="[k, v] in info.facts.filter(([k]) => k !== 'Phase')" :key="k" :class="{ wide: !lite && (k === 'Repo' || k === 'Runs on') }">
+              <dt>{{ k }}</dt>
+              <dd :style="k === 'Runs on' ? { color: placeCss(info.agent.place) } : undefined">{{ v }}</dd>
+            </div>
+          </dl>
+          <a v-if="signedIn && !kiosk" class="go" :href="`/sessions/${encodeURIComponent(info.agent.name)}`">Open the session →</a>
         </template>
         <Map3DHostInfo v-else-if="info.kind === 'host'" :host="layerData.host" :net="layerData.net" />
         <template v-else>
@@ -1266,6 +1344,7 @@ defineExpose({ resetView, toggleTour })
       <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
       <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
       <span><i style="color: #4db8ff">⬡</i>blue floor + ripple = the namespace shown</span>
+      <span v-if="layerShow.agents"><i style="color: #4db8ff">✣</i>drone = a Claude Code session ({{ agentsData.length }})</span>
     </div>
   </div>
 </template>
@@ -1606,6 +1685,49 @@ defineExpose({ resetView, toggleTour })
   color: #ffc24a;
   font-size: max(11px, 1.6cqh);
   margin-top: 0.2em;
+}
+/* A drone's panel: its name barred in its LED colour, a close button and the link to its session. */
+.m3-info.agent {
+  pointer-events: auto;
+}
+.m3-info.lite {
+  left: 12px;
+  right: 12px;
+  top: auto;
+  bottom: 12px;
+  width: auto;
+  max-height: 46%;
+  overflow: auto;
+  font-size: 12px;
+}
+.m3-info.lite .title {
+  font-size: 18px;
+}
+.m3-info.lite dd {
+  font-size: 14px;
+}
+.m3-info .cap .x {
+  float: right;
+  background: none;
+  border: 0;
+  color: #8fd8ff;
+  font-size: 1.6em;
+  line-height: 0.6;
+  cursor: pointer;
+  padding: 0 0 0 0.4em;
+}
+.m3-info .title.ag {
+  border-left: 0.16em solid;
+  padding-left: 0.4em;
+  overflow-wrap: anywhere;
+}
+.m3-info .go {
+  display: inline-block;
+  margin-top: 0.9em;
+  color: #8ff0ff;
+  font-weight: 650;
+  text-decoration: none;
+  border-bottom: 1px solid rgb(143 240 255 / 40%);
 }
 /* Fades between tour stops: out, then the next one in. */
 .m3-info-enter-active,
