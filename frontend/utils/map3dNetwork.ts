@@ -10,9 +10,12 @@
 //   allowed       dashed faint links from the NetworkPolicies' egress rules: app -> its own database, one namespace
 //                 to another, a pod to a LAN device. The flow hint on them is the SOURCE pods' own transmit
 //                 bytes (cAdvisor), not traffic on that link: there is no pod-to-pod flow data on this cluster.
-//   home network  a faint ring on the floor around the slab, with a marker per LAN device the policies name.
+//   home network  a marker per LAN device the policies name, all on the floor along the slab's LEFT side (-x), with a
+//                 faint rail: the side at a right angle to both the storage (drums, bays, UPS behind the back edge,
+//                 -z) and the CPU and memory (the front bay, +z). The right side (+x) holds the drones' landing pad
+//                 (utils/map3dAgents.ts padLayout), so each has a side of its own and nothing overlaps.
 
-import { SLAB_T, logLevel, type Slab } from './map3dHost.ts'
+import { FRONT_BAY, SLAB_MARGIN, SLAB_T, logLevel, type Slab } from './map3dHost.ts'
 
 export type ArcKind = 'rx' | 'tx' | 'route' | 'allowed'
 export type Vec3 = [number, number, number]
@@ -48,8 +51,44 @@ export interface NetScene {
   ring: { off: number; y: number }
 }
 
-/** Where the home-network ring runs: this far outside the slab, on the floor. */
+/** Where the home-network rail (and the first column of LAN devices) runs: this far outside the slab's left edge. */
 export const RING_OFF = 1.6
+/** A LAN device's floor pad radius (utils/map3dLayers.ts draws it), the least spacing between two along the side,
+ *  the most (a few devices spread out no further than this), and the spacing between columns when one isn't enough. */
+export const LAN_PAD_R = 0.75
+export const LAN_MIN_GAP = 2.4
+export const LAN_MAX_GAP = 5
+export const LAN_COL_GAP = 3.4
+
+/** The z range LAN devices use on the left side: the honeycomb's depth, clear of the back edge's bay lights (and the
+ *  drums behind it) and of the front bay's CPU and memory. */
+export function lanSpan(s: Slab): [number, number] {
+  return [s.z0 + SLAB_MARGIN, s.z1 - SLAB_MARGIN - FRONT_BAY]
+}
+
+/**
+ * Where n LAN devices stand: on the floor along the slab's left side (-x), RING_OFF out, evenly spaced and centred
+ * in lanSpan (at most LAN_MAX_GAP apart). When they don't fit LAN_MIN_GAP apart, more columns open further out
+ * (LAN_COL_GAP apart), filled in turn (device k: column k % cols, row k / cols), all columns sharing the rows. In
+ * order: back (-z) to front.
+ */
+export function lanSide(s: Slab, n: number): { x: number; z: number }[] {
+  if (n <= 0) return []
+  const [za, zb] = lanSpan(s)
+  const span = Math.max(0, zb - za)
+  const perCol = Math.max(1, Math.floor(span / LAN_MIN_GAP) + 1)
+  const cols = Math.ceil(n / perCol)
+  const rows = Math.ceil(n / cols)
+  const gap = rows > 1 ? Math.min(LAN_MAX_GAP, span / (rows - 1)) : 0
+  const mid = (za + zb) / 2
+  const out: { x: number; z: number }[] = []
+  for (let k = 0; k < n; k++) {
+    const c = k % cols
+    const r = Math.floor(k / cols)
+    out.push({ x: s.x0 - RING_OFF - c * LAN_COL_GAP, z: mid + (r - (rows - 1) / 2) * gap })
+  }
+  return out
+}
 const RING_Y = -SLAB_T + 0.04
 /** The uplink cloud's height over the slab top, and how far apart the in and out streams run. */
 export const CLOUD_Y = 15
@@ -142,7 +181,8 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
     return [cs.reduce((a, q) => a + q.x, 0) / cs.length, y, cs.reduce((a, q) => a + q.z, 0) / cs.length]
   }
 
-  // LAN devices on the floor ring, each near the namespaces that reach it, kept apart along the ring.
+  // LAN devices along the slab's left side (lanSide), in the order of where the namespaces that reach them are
+  // (back to front), so their links stay short and don't cross each other more than they must.
   const lanDefs: { id: string; name: string }[] = net?.lan ?? []
   const want = new Map<string, { x: number; z: number; n: number }>()
   const near = (id: string, c: ClusterLike | undefined) => {
@@ -154,14 +194,10 @@ export function netScene(net: any, host: any, clusters: ClusterLike[], s: Slab, 
   for (const r of net?.routes ?? []) if (r.lan) near(r.lan, byNs.get(net.edge_namespace))
   const placed = lanDefs
     .filter((d) => want.has(d.id))
-    .map((d) => {
-      const w = want.get(d.id)!
-      return { ...d, ...onRing(s, w.x / w.n, w.z / w.n) }
-    })
-    .sort((a, b) => a.t - b.t)
-  const GAP = 5
-  for (let i = 1; i < placed.length; i++) if (placed[i].t - placed[i - 1].t < GAP) placed[i].t = placed[i - 1].t + GAP
-  const lan: LanMark[] = placed.map((p) => ({ id: p.id, name: p.name, ...ringAt(s, p.t) }))
+    .map((d) => ({ ...d, wz: want.get(d.id)!.z / want.get(d.id)!.n }))
+    .sort((a, b) => a.wz - b.wz || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+  const spots = lanSide(s, placed.length)
+  const lan: LanMark[] = placed.map((p, k) => ({ id: p.id, name: p.name, ...spots[k] }))
   const lanPos = new Map(lan.map((l) => [l.id, [l.x, RING_Y, l.z] as Vec3]))
 
   // The uplink: a cloud straight above the edge namespace, in coming down and out going up side by side.

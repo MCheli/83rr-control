@@ -256,8 +256,15 @@ every 60 s, fetched only while the view is drawing):
   **allowed** routes from the cluster's NetworkPolicies (egress rules resolved
   to the pods they select): an app to its own database, one namespace to
   another (Prometheus, OpenSearch, ntfy, basic-memory…), and stubs to LAN
-  devices on a faint "home network" ring on the floor (Mac mini, UniFi gateway,
-  Home Assistant, the thermal printer, the LAN). The trails on them are the
+  devices (Mac mini, UniFi gateway, Home Assistant, the thermal printer, the
+  LAN). The devices have a side of their own: on the floor along the slab's
+  left edge, on a faint "home network" rail, evenly spaced (at most 5 apart)
+  over the honeycomb's depth and ordered back to front by where the
+  namespaces that reach them are; a second column opens further out if they
+  don't fit 2.4 apart (`utils/map3dNetwork.ts` `lanSide`). That is the side at
+  a right angle to both the storage (the drums, bay lights and UPS behind the
+  back edge) and the CPU and memory (the front bay), so none stands on them,
+  on a namespace or on the drones' landing pad (the right side). The trails on them are the
   *source pods' own* transmit bytes (cAdvisor), not traffic on that link: the
   cluster has no pod-to-pod flow data (no Hubble, no conntrack exporter), and
   the legend says "allowed route; trails = the app's own traffic". The policies
@@ -293,28 +300,50 @@ every 60 s, fetched only while the view is drawing):
 
 **Agents layer (drones).** Claude Code sessions on the Mac mini fly over the
 apps they work on as small low-poly quadcopters: a flat body, four arms in an
-X, four translucent spinning rotor discs and a glowing LED underneath
+X, four translucent spinning rotor discs and a small LED dome on top
 (`utils/map3dAgents.ts` lays them out, `utils/map3dAgentsLayer.ts` draws them;
 data from `/api/agents3d` every 5 s, only while the view is drawing).
 
-- *Where*: a little above the tallest column of the session's app (its repo
-  mapped to a namespace in `backend/app/agents3d.py` `REPO_APP`, else a
-  namespace with the repo's name). Several drones on one app share a slow
-  orbit ring; sessions in a repo with no app (homelab-k8s, 83rr-poweredge,
-  mac-mini-collector, …) circle over the middle of the slab. They always ease
-  between places.
-- *LED* = state: running blue (the map's accent), waiting amber, blinking
-  slowly (waiting on Mark), blocked red, blinking faster (it ended its turn
-  blocked and needs attention until its Tasks follow-up is done; it idles in
-  the air), finished green, stopped, ended or resolved gray. *Tint* of
+- *Where*: over the session's app (its repo mapped to a namespace in
+  `backend/app/agents3d.py` `REPO_APP`, else a namespace with the repo's
+  name). Several drones on one app share a slow orbit ring; sessions in a repo
+  with no app (homelab-k8s, 83rr-poweredge, mac-mini-collector, …) circle over
+  the middle of the slab. *Height*: a fixed clearance (1.6 units) between the
+  drone's lowest point, bob included, and the top of the tallest column under
+  any part of it (rotor rims included) anywhere round its orbit, so a
+  neighbour's taller columns count too. It is worked out every frame from the
+  columns' live heights (the drawn one and the one it is easing to), so when a
+  refresh makes a column grow the drone rises before the column gets to it; on
+  the way to another app or the pad it climbs over what is in its path. They
+  always ease between places.
+- *LED* (a small dome on top of the canopy, with a small halo that stays a
+  few pixels wide from across the room) = state: running blue (the map's
+  accent) with a gentle blink, waiting amber blinking slowly (waiting on
+  Mark), blocked red blinking faster (it ended its turn blocked and needs
+  attention until its Tasks follow-up is done; it idles in the air); landed
+  dim and steady (finished green, stopped, ended or resolved gray). *Tint* of
   the hull and rotor rims = where it runs: Mac mini silver, k3s teal (a
   session-dispatch Job, its `where`), cloud violet, a local model on the Mac
   mini orange. *Size* = total tokens (log, 0.7–1.4×; 1×
   without). *Spin and bob* = how busy: tool calls a minute (8 or more is flat
-  out), else running steady and waiting slow. A short *beam* drops onto the
-  app when its tool-call count went up since the last poll. Finished,
-  resolved, stopped and ended drones *land* on a column top, stop their rotors
-  and fade out over 15 minutes.
+  out), else running steady and waiting slow. *Beam*: while a running session
+  is making tool calls a bright beam (a white core in a soft glow of its LED
+  colour, a light packet running down it) goes from the drone to its app's
+  nearest column top, with a splash ring there, for 2.6 s: every 6 s at one
+  call a minute down to every 2 s at 8 or more, and also when its tool-call
+  count went up since the last poll. At most 6 beams at once (3 on a phone).
+- *Landing pad.* A session that finished, was resolved, stopped or ended
+  today flies to the landing pad, a deck against the slab's right edge at its
+  front (outside the slab, so it covers no namespace; the LAN devices have the
+  left side), sets down on a spot,
+  stops its rotors and dims its LED. It takes the next free spot, in reading
+  order from the front corner by the slab (marked with a dot), so the ones
+  already down stay put: 24 spots (18 on a phone). When it is full the newest
+  are shown and the oldest give way; the caption reads `LANDED TODAY · n`, with
+  `+N` for the ones not shown.
+  The pad keeps the day's sessions (local day, America/New_York) and empties
+  at midnight. Their names show only on hover or when picked (never in
+  privacy mode); the tour doesn't visit them.
 - *Activity numbers.* session-dispatch's session list has no tool calls or
   tokens, so a small background worker in the backend reads them from its
   existing per-session detail call (the transcript summary the Sessions page
@@ -323,7 +352,7 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
   off after an error, and a request never waits for it. It keeps only last
   activity, tool calls, tokens (input + output), refused and failed calls, and
   works out tool calls a minute between reads; a finished session keeps its
-  last numbers for the fade-out. Numbers on session-dispatch's own rows, should
+  last numbers while it is on the pad. Numbers on session-dispatch's own rows, should
   it ever add them, win. A blocked session (idle, but a tour stop) is read
   once, for its caption.
 - *Caption (`about`).* From the same read: a title or summary if
@@ -334,18 +363,19 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
   credential-masked. Never more of the prompt than that, and never reports or
   logs. Like the rest of `/api/agents3d` it is public on the LAN; the map
   hides it on screen in privacy mode (the ambient display's kiosk).
-- Name tags over the drones (none in privacy mode; on a phone only the tapped
-  one). Click or tap a drone (or let the tour land on it) for its panel: a
+- Name tags over the flying drones (none in privacy mode; on a phone only the
+  tapped one; on the pad only on hover or when picked). Click or tap a drone (or let the tour land on it) for its panel: a
   **Working on** caption in larger type under the name (the session's
   `about` line; at most three lines on a phone), phase, repo, app, where it
   runs, model, started, last activity, tool calls, tokens, and, signed in, a
   link to its session page. In privacy mode the panel shows neither the name
   nor the caption, only "Details hidden in privacy mode". The legend has an AGENTS part with its own toggle (remembered; the
   kiosk always shows it). Reduced motion (not on the kiosk): no orbit, bob,
-  blink, spin or beams.
+  blink, spin or beams (drones still fly to the pad).
 - At most 48 drones (16 on a phone); each part is one instanced draw over
-  fixed buffers, so all of them cost four draws and no allocation per poll or
-  frame. Screenshots (synthetic sessions):
+  fixed buffers (hull, rotors, LED halo, a pool of 8 beams and their splash
+  rings, the pad), so they cost a handful of draws and no GPU allocation per
+  poll or frame. Screenshots (synthetic sessions):
   [`docs/screenshots/agents3d/`](docs/screenshots/agents3d/), made with
   `node tests/e2e/agents3d-shots.mjs` in `frontend/`.
 
@@ -496,7 +526,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
 | `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
 | `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
-| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`, and `about` (one line of at most 140 characters on what it is working on: the first sentence of its task, no file paths, masked; hidden on screen in privacy mode). Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, more of the prompt than that one line, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus ones that ended in the last 15 min, at most 48, live first, no `perm-check-*`; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
+| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`, and `about` (one line of at most 140 characters on what it is working on: the first sentence of its task, no file paths, masked; hidden on screen in privacy mode). Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, more of the prompt than that one line, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus the ones that finished (finished, resolved, stopped, ended) today, local day in `CONTROL_TZ` (America/New_York), by last activity else start; at most 48, every live one first, then at most 24 finished ones, newest first; no `perm-check-*`. It can only list what session-dispatch's `/api/state` still lists; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |

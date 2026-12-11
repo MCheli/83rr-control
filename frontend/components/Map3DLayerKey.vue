@@ -36,17 +36,18 @@ const emit = defineEmits<{ toggle: [layer: 'host' | 'net' | 'agents'] }>()
       <span v-else><i style="color: #73f2ff">┗</i>edge → app: configured routes</span>
       <span><i style="color: #9d8cff">┅</i>allowed route; trails = the app's own traffic</span>
       <span><i style="color: #4f8fa0">╋</i>streets between namespaces: drawn, not wiring</span>
-      <span><i style="color: #7a6fd6">⬡</i>floor ring: home network devices</span>
+      <span><i style="color: #7a6fd6">⬡</i>left side: home network devices</span>
     </template>
     <div class="hd">
       <span>AGENTS<template v-if="showAgents && agentCount"> · {{ agentCount }}</template></span>
       <button v-if="!kiosk" :class="{ on: showAgents }" :aria-pressed="!!showAgents" @click="emit('toggle', 'agents')">{{ showAgents ? 'on' : 'off' }}</button>
     </div>
     <template v-if="showAgents">
-      <span><i style="color: #4db8ff">●</i>LED = state: <b style="color: #4db8ff">running</b> · <b style="color: #fbbf24">waiting</b> · <b style="color: #ff6b5a">blocked</b> · <b style="color: #34d399">done</b></span>
+      <span><i style="color: #4db8ff">●</i>LED on top, blinking: <b style="color: #4db8ff">running</b> · <b style="color: #fbbf24">waiting</b> · <b style="color: #ff6b5a">blocked</b></span>
       <span><i style="color: #c7d1db">✣</i>tint = where it runs: <b style="color: #c7d1db">Mac</b> · <b style="color: #2fd9bf">k3s</b> · <b style="color: #a68cff">cloud</b> · <b style="color: #ff944a">local</b></span>
       <span><i style="color: #a9eefc">◇</i>size = tokens · spin = busy</span>
-      <span><i style="color: #4db8ff">┃</i>beam = a tool call · landed, fading = done</span>
+      <span><i style="color: #4db8ff">┃</i>beam onto its app = making tool calls</span>
+      <span><i style="color: #34d399">▭</i>landing pad (front right) = finished today</span>
     </template>
   </div>
 </template>

@@ -1,16 +1,21 @@
 // The 3D map's agents layer: Claude Code sessions on the Mac mini as small quadcopter drones hovering over the
 // app each one works on (/api/agents3d, backend app/agents3d.py). Pure layout and encoding functions, so
 // node --test can check them (tests/map3dAgents.test.ts); utils/map3dAgentsLayer.ts draws them.
-//   position   over the app's namespace, a little above its tallest column; several drones on one app share a
-//              slow orbit ring; a session with no app (an infrastructure repo) circles over the host slab's centre
-//   LED        phase: running blue, waiting amber (blinking slowly: waiting on Mark), blocked red (blinking: needs
-//              attention, hovering low and slow), finished green, stopped / ended / resolved gray
+//   position   over the app's namespace on a slow orbit ring (several drones on one app share it); a session with
+//              no app (an infrastructure repo) circles over the host slab's centre. Its height is CLEARANCE above
+//              the tallest column anywhere under its whole orbit (its rotors included, bob included), worked out
+//              every frame from the columns' live heights, so a column that grows never reaches it
+//   LED        a small dome on top of the canopy, blinking by phase: running blue (a gentle blink), waiting amber
+//              (slow: waiting on Mark), blocked red (quicker: needs attention, idling); landed dim and steady
 //   tint       where it runs (hull and rotor rims): Mac mini silver, k3s teal, cloud violet, local model orange
 //   size       total tokens, log scale 0.7..1.4x (1x without them)
 //   spin, bob  how busy it is: tool calls a minute (recent_tools), else running = steady, waiting = slow
-//   beam       a short light beam down onto the app when its tool-call count went up since the last poll
-//   landed     finished, resolved, stopped or ended: it sets down on a column top, rotors stop, and it fades out
-//              over 15 min
+//   beam       a bright beam from the drone onto its app's nearest column, with a splash ring where it hits: every
+//              2-6 s while it is making tool calls (busier = more often), and when its tool-call count went up
+//   landed     finished, resolved, stopped or ended today: it flies to the landing pad by the slab's front right
+//              corner and sets down on the next free spot (in the order they finished, reading order from the front
+//              corner by the slab), rotors stopped, LED dim; when it is full the oldest give way and count as "+N";
+//              it empties at local midnight (the backend only lists the sessions that finished today)
 
 export interface Agent {
   name: string
@@ -33,12 +38,22 @@ export interface Agent {
 export const AGENT_CAP = 48
 export const AGENT_CAP_LITE = 16
 export const AGENTS_POLL_MS = 5000
-/** A landed drone fades out over this long after its last activity, then it is gone. */
-export const FADE_S = 15 * 60
-/** How high over its app's tallest column a drone hovers. */
-export const HOVER_ABOVE = 3
-/** Where drones with no app circle: over the slab's centre, above the tallest column anywhere. */
+/** Drones with no app circle over the slab's centre at least this high (columns are at most HEIGHT_MAX = 6). */
 export const HUB_Y = 10
+
+// The drone's own size (utils/map3dAgentsLayer.ts builds it in these units): drawn DRONE_SIZE x its token scale.
+/** Drones are drawn this much bigger than their unit model, so they read from the tour's distance. */
+export const DRONE_SIZE = 1.5
+/** From the drone's centre to the outer edge of a rotor disc (arm end at 0.56, 0.56 plus the rotor's 0.3). */
+export const DRONE_REACH = 0.56 * Math.SQRT2 + 0.3
+/** From the drone's centre down to its lowest point (the body's underside). */
+export const DRONE_BELOW = 0.07
+/** The most a drone bobs up or down (motion() at full activity). */
+export const BOB_MAX = 0.3
+/** A column's hexagon radius (its corners). */
+export const CELL_R = 0.86
+/** The gap kept between a drone's lowest point (bob included) and the top of any column under any part of it. */
+export const CLEARANCE = 1.6
 
 /** The 3D map's selection blue (its accent), the page's warn amber and ok green, and the muted gray. */
 export const PHASE_RGB: Record<string, [number, number, number]> = {
@@ -98,8 +113,7 @@ export function agentScale(tokens?: number | null): number {
 export function activity(a: Pick<Agent, 'phase' | 'recent_tools'>): number {
   if (isLanded(a)) return 0
   if (a.phase === 'blocked') return 0.05
-  const rt = a.recent_tools
-  const n = Array.isArray(rt) ? rt.length : typeof rt === 'number' ? rt : null
+  const n = toolRate(a)
   if (n != null) return Math.max(a.phase === 'waiting' ? 0.05 : 0.15, Math.min(1, n / 8))
   return a.phase === 'waiting' ? 0.15 : 0.6
 }
@@ -113,19 +127,49 @@ export function motion(act: number, landed: boolean, out = { spin: 0, bobAmp: 0,
   return out
 }
 
-/** 1 while live; a landed drone fades from 1 to 0 over FADE_S from its last activity (or start). */
-export function fadeOf(a: Pick<Agent, 'phase' | 'last_at' | 'started_at'>, nowMs: number): number {
-  if (!isLanded(a)) return 1
-  const t = ms(a.last_at) ?? ms(a.started_at)
-  if (t == null) return 0.5
-  return Math.max(0, Math.min(1, 1 - (nowMs - t) / 1000 / FADE_S))
+/** When it finished (its last activity, else its start), ms; null without either. */
+export const finishedAt = (a: Pick<Agent, 'last_at' | 'started_at'>) => ms(a.last_at) ?? ms(a.started_at)
+
+/** A landed drone's LED: dim and steady. */
+export const LED_LANDED = 0.22
+/**
+ * The LED's brightness, 0..1, at time t: running a gentle blink (period ~2.4 s, never dark), waiting a slow amber
+ * blink (~3.1 s, nearly off between), blocked a quicker red one (~1.1 s); landed dim and steady. With calm motion
+ * steady (landed still dim). A blink is a short bright flash, not a sine, so it reads as a status light.
+ */
+export function ledLevel(phase: string, t: number, calm = false): number {
+  if (LANDED.has(phase)) return LED_LANDED
+  if (calm) return 1
+  const period = phase === 'blocked' ? 1.1 : phase === 'waiting' ? 3.1 : 2.4
+  const lo = phase === 'blocked' || phase === 'waiting' ? 0.12 : 0.5
+  const f = (t / period) % 1
+  // On for the first ~40 % of the period (soft edges), off the rest.
+  const on = Math.min(1, Math.max(0, (0.42 - f) / 0.06)) * Math.min(1, f / 0.04)
+  return lo + (1 - lo) * on
 }
 
-/** The waiting LED's slow blink (period ~2.9 s) and the blocked one's quicker one (~1.6 s), 0.3..1; steady 1
- *  otherwise or with calm motion. */
-export function ledLevel(phase: string, t: number, calm = false): number {
-  if (calm || (phase !== 'waiting' && phase !== 'blocked')) return 1
-  return 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(t * (phase === 'blocked' ? 4 : 2.2)))
+// ------------------------------------------------------------------ beams
+/** How long one beam lasts, s. */
+export const BEAM_LIFE = 2.6
+/** At most this many beams at once (a phone: BEAM_MAX_LITE), so many busy drones don't turn the map into clutter. */
+export const BEAM_MAX = 6
+export const BEAM_MAX_LITE = 3
+
+/** Tool calls a minute from recent_tools (a count, or a list of the last few tool names); null if unknown. */
+export function toolRate(a: Pick<Agent, 'recent_tools'>): number | null {
+  const rt = a.recent_tools
+  return Array.isArray(rt) ? rt.length : typeof rt === 'number' ? rt : null
+}
+
+/**
+ * Seconds between beams while a drone is working: a running session making tool calls (recent_tools above 0)
+ * beams every 6 s at one a minute down to every 2 s at 8 or more; null (no regular beam) otherwise.
+ */
+export function beamEvery(a: Pick<Agent, 'phase' | 'recent_tools'>): number | null {
+  if (a.phase !== 'running') return null
+  const n = toolRate(a)
+  if (n == null || n <= 0) return null
+  return 6 - 4 * Math.min(1, (n - 1) / 7)
 }
 
 // ------------------------------------------------------------------ layout
@@ -135,8 +179,6 @@ export interface AppAnchor {
   z: number
   /** The cluster's radius on the floor. */
   radius: number
-  /** The top of its tallest column. */
-  top: number
 }
 export interface Spot {
   /** Ring centre and radius, and this drone's angle on it. */
@@ -144,15 +186,13 @@ export interface Spot {
   cz: number
   r: number
   angle: number
-  /** Hover height. */
-  y: number
   /** The app it hovers over (null = the hub over the slab). */
   app: string | null
 }
 
 /**
  * Each agent's place: grouped by app (apps not on the map go to the hub), spread evenly round one ring per group.
- * One drone alone hovers just off the app's centre; more widen the ring.
+ * One drone alone hovers just off the app's centre; more widen the ring. The height is hoverY's, per frame.
  */
 export function hoverSpots(agents: Pick<Agent, 'app' | 'name'>[], anchors: Map<string, AppAnchor>, hub: { x: number; z: number }): Spot[] {
   const groups = new Map<string, number[]>()
@@ -176,7 +216,6 @@ export function hoverSpots(agents: Pick<Agent, 'app' | 'name'>[], anchors: Map<s
         cz: an ? an.z : hub.z,
         r,
         angle: a0 + (k / n) * Math.PI * 2,
-        y: an ? an.top + HOVER_ABOVE : HUB_Y,
         app: an ? key : null,
       }
     })
@@ -187,20 +226,138 @@ export function hoverSpots(agents: Pick<Agent, 'app' | 'name'>[], anchors: Map<s
 /** Orbit rate (radians a second) of a ring: slow, and slower the wider it is. */
 export const orbitRate = (r: number) => 0.18 / Math.max(1, r)
 
-/** Where a landed drone sets down: on top of the column nearest (x, z), else on the slab (y = 0). */
-export function landingSpot(x: number, z: number, cells: { x: number; z: number; h: number }[]): { x: number; y: number; z: number } {
+/**
+ * The map's columns as the agents layer reads them: centres (fixed per layout) and two live height arrays,
+ * the height drawn now (eases) and the one it is easing to (the latest data). The layer passes the map's own
+ * arrays, so a refresh that changes heights in place is seen on the next frame.
+ */
+export interface Columns {
+  n: number
+  x: ArrayLike<number>
+  z: ArrayLike<number>
+  h: ArrayLike<number>
+  hTarget?: ArrayLike<number>
+}
+
+/** A drone's horizontal reach (centre to rotor rim), world units, at token scale `scale`. */
+export const droneReach = (scale: number) => DRONE_REACH * DRONE_SIZE * scale
+
+/**
+ * The top of the tallest column any part of which is within `reach` of (x, z) (its hexagon's corners count), at the
+ * higher of its drawn and target height, so a drone rises before a growing column gets to it. 0 with none near.
+ */
+export function topWithin(x: number, z: number, reach: number, cols: Columns | null): number {
+  if (!cols) return 0
+  let top = 0
+  const lim = (reach + CELL_R) ** 2
+  for (let i = 0; i < cols.n; i++) {
+    const dx = cols.x[i] - x
+    const dz = cols.z[i] - z
+    if (dx * dx + dz * dz > lim) continue
+    const h = cols.hTarget ? Math.max(cols.h[i], cols.hTarget[i]) : cols.h[i]
+    if (h > top) top = h
+  }
+  return top
+}
+
+/** The centre height that keeps a drone's lowest point (bobbing down its most) CLEARANCE above `top`. */
+export const clearY = (top: number, scale: number) => top + CLEARANCE + BOB_MAX + DRONE_BELOW * DRONE_SIZE * scale
+
+/**
+ * A drone's hover height on its ring: CLEARANCE above the tallest column under any point of its orbit (ring radius
+ * plus its own reach round the ring's centre: the app's columns and any taller neighbour's the ring passes over).
+ * The hub's drones (no app) at least HUB_Y.
+ */
+export function hoverY(cx: number, cz: number, r: number, onApp: boolean, scale: number, cols: Columns | null): number {
+  const y = clearY(topWithin(cx, cz, r + droneReach(scale), cols), scale)
+  return onApp ? y : Math.max(HUB_Y, y)
+}
+
+/**
+ * Where a beam lands: on top of the nearest column of the drone's app (its cluster index in `cluster`), else the
+ * nearest column within 4 units, else the slab straight below. Writes x, y, z into `out` (no allocation).
+ */
+export function beamFoot(x: number, z: number, app: number, cols: Columns | null, cluster: ArrayLike<number> | null, out: { x: number; y: number; z: number }) {
   let best = -1
   let bd = Infinity
-  for (let i = 0; i < cells.length; i++) {
-    const d = (cells[i].x - x) ** 2 + (cells[i].z - z) ** 2
-    if (d < bd) {
+  let bestAny = -1
+  let bdAny = 16
+  for (let i = 0; cols && i < cols.n; i++) {
+    const d = (cols.x[i] - x) ** 2 + (cols.z[i] - z) ** 2
+    if (app >= 0 && cluster && cluster[i] === app && d < bd) {
       bd = d
       best = i
     }
+    if (d < bdAny) {
+      bdAny = d
+      bestAny = i
+    }
   }
-  if (best < 0 || bd > 25) return { x, y: 0.15, z }
-  const c = cells[best]
-  return { x: c.x, y: c.h + 0.15, z: c.z }
+  const i = best >= 0 ? best : bestAny
+  if (i < 0 || !cols) {
+    out.x = x
+    out.y = 0
+    out.z = z
+  } else {
+    out.x = cols.x[i]
+    out.y = cols.h[i]
+    out.z = cols.z[i]
+  }
+  return out
+}
+
+// ------------------------------------------------------------------ the landing pad
+/** Landed drones are drawn this size (not by tokens), so the pad's spots fit them. */
+export const PAD_SCALE = 0.6
+/** Spot spacing on the pad: a landed drone's span (2 x reach) plus a little. */
+export const PAD_PITCH = 2.1
+/** The pad's border round its spots, and its gap from the slab's edge. */
+export const PAD_MARGIN = 0.5
+export const PAD_GAP = 0.4
+
+export interface Pad {
+  /** Its rectangle on the floor (x0..x1, z0..z1); the top is level with the slab's (y = 0). */
+  x0: number
+  x1: number
+  z0: number
+  z1: number
+  cols: number
+  rows: number
+  /** The spots' centres in order (spot 0 first: the front row, nearest the slab, then outwards, then the next row
+   *  back). */
+  spots: { x: number; z: number }[]
+}
+
+/**
+ * The landing pad: a deck against the host slab's right edge (+x), flush with its front (z1), outside it, so it never
+ * covers a namespace, a column or the slab's CPU and memory. cols x rows spots (4 x 6 = 24; a phone 3 x 6).
+ */
+export function padLayout(slab: { x1: number; z1: number }, lite = false): Pad {
+  const cols = lite ? 3 : 4
+  const rows = 6
+  const x0 = slab.x1 + PAD_GAP
+  const x1 = x0 + cols * PAD_PITCH + 2 * PAD_MARGIN
+  const z1 = slab.z1
+  const z0 = z1 - rows * PAD_PITCH - 2 * PAD_MARGIN
+  const spots: { x: number; z: number }[] = []
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) spots.push({ x: x0 + PAD_MARGIN + (c + 0.5) * PAD_PITCH, z: z1 - PAD_MARGIN - (r + 0.5) * PAD_PITCH })
+  }
+  return { x0, x1, z0, z1, cols, rows, spots }
+}
+
+/**
+ * Which landed drone sets down on which spot: in the order they finished (by when: last activity, else start; then
+ * by name, so the order is stable), spot k for the k-th, so a new one takes the next free spot and the rest stay
+ * put. Past the spots the newest are shown and the oldest only counted (`extra`, the pad's "+N"). Names not in
+ * `spot` don't land (they aren't drawn).
+ */
+export function padOrder(agents: Pick<Agent, 'name' | 'phase' | 'last_at' | 'started_at'>[], spots: number): { spot: Map<string, number>; landed: number; extra: number } {
+  const landed = agents.filter(isLanded)
+  landed.sort((a, b) => (finishedAt(a) ?? 0) - (finishedAt(b) ?? 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  const spot = new Map<string, number>()
+  landed.slice(Math.max(0, landed.length - spots)).forEach((a, k) => spot.set(a.name, k))
+  return { spot, landed: landed.length, extra: Math.max(0, landed.length - spots) }
 }
 
 /** The names whose tool-call count went up since the last poll (a beam each). First sight doesn't count. */

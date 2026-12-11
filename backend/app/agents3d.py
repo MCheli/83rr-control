@@ -17,12 +17,17 @@ name) on screen in privacy mode, but the answer itself is public on the LAN like
 It reads session-dispatch's /api/state (without view=1: a kiosk looking at drones shouldn't make
 the Mac mini poll faster), cached ~5 s. The activity numbers come from a background worker
 (Activity, below) that reads each live session's transcript summary. Shown: the live and blocked
-sessions, plus finished, resolved, stopped and ended ones whose last activity (or start) was within
-the last 15 minutes; at most 48, live first. Permission-check sessions (perm-check-*) are left out.
+sessions, plus the finished, resolved, stopped and ended ones whose last activity (or start) was
+today (since local midnight, CONTROL_TZ, America/New_York by default): the map lands those on its
+landing pad, which so empties at midnight. At most CAP rows: every live one first (newest first),
+then the newest finished ones, at most LANDED_CAP of them. session-dispatch's /api/state only lists
+the sessions it still keeps, so a finished session it has already dropped is simply not on the pad.
+Permission-check sessions (perm-check-*) are left out.
 When session-dispatch is down the answer is {"available": false, "agents": []} with 200, so the map
 just shows no drones.
 """
 
+import os
 import re
 import threading
 import time
@@ -30,6 +35,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import Request
@@ -38,8 +44,9 @@ from .cache import SourceCache
 from .sessions_api import DETAIL_TIMEOUT, SESSION_NAME, SessionsClient, mask
 
 TTL_S = 5.0
-RECENT_S = 15 * 60
 CAP = 48
+# Finished sessions on the landing pad at most (the newest; the map shows "+N" past its spots).
+LANDED_CAP = 24
 RECENT_TOOLS_MAX = 8
 ABOUT_MAX = 140
 
@@ -79,7 +86,7 @@ FAMILIES = ("opus", "sonnet", "haiku", "fable")
 RUNNING = {"working", "running", "busy", "starting", "active", "spawning", "thinking"}
 WAITING = {"waiting", "needs_input", "needs-input", "paused"}
 FINISHED = {"done", "idle", "finished", "completed", "reported", "success"}
-# Always shown, however long ago they last did anything; the rest only for RECENT_S.
+# Always shown, however long ago they last did anything; the rest only when they finished today.
 LIVE = ("running", "waiting", "blocked")
 # Sessions the activity worker reads the transcript of: the running ones and unknown states.
 ACTIVE = ("running", "waiting", "other")
@@ -239,20 +246,44 @@ def session_rows(state: Any) -> list[dict]:
     ]
 
 
+def local_tz() -> ZoneInfo:
+    try:
+        return ZoneInfo(os.environ.get("CONTROL_TZ") or "America/New_York")
+    except Exception:  # noqa: BLE001 - a bad CONTROL_TZ falls back to Mark's
+        return ZoneInfo("America/New_York")
+
+
+def local_midnight(now: float, tz: ZoneInfo | None = None) -> float:
+    """The epoch of the start of `now`'s local day (DST-safe: midnight is built in the zone)."""
+    tz = tz or local_tz()
+    d = datetime.fromtimestamp(now, tz)
+    return d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
 def agents_from_state(
-    state: Any, namespaces: set[str], now: float, extra: dict[str, dict] | None = None
+    state: Any,
+    namespaces: set[str],
+    now: float,
+    extra: dict[str, dict] | None = None,
+    tz: ZoneInfo | None = None,
 ) -> list[dict]:
-    """The rows the map draws, from session-dispatch's /api/state (and the worker's numbers)."""
-    out = []
+    """The rows the map draws, from session-dispatch's /api/state (and the worker's numbers): the
+    live ones, then the ones that finished today (the landing pad), each newest first."""
+    since = local_midnight(now, tz)
+    live: list[tuple[float, dict]] = []
+    landed: list[tuple[float, dict]] = []
     for row in session_rows(state):
         a = agent(row, namespaces, (extra or {}).get(str(row["name"])))
         when = _epoch(a.get("last_at")) or _epoch(a.get("started_at"))
-        live = a["phase"] in LIVE
-        if not live and (when is None or now - when > RECENT_S):
-            continue
-        out.append((live, when or 0.0, a))
-    out.sort(key=lambda t: (not t[0], -t[1]))
-    return [a for _, _, a in out[:CAP]]
+        if a["phase"] in LIVE:
+            live.append((when or 0.0, a))
+        elif when is not None and since <= when <= now + 60:
+            landed.append((when, a))
+    live.sort(key=lambda t: -t[0])
+    landed.sort(key=lambda t: -t[0])
+    out = [a for _, a in live[:CAP]]
+    out += [a for _, a in landed[: min(LANDED_CAP, CAP - len(out))]]
+    return out
 
 
 # ---- about: one line on what the session is doing ------------------------------------------------

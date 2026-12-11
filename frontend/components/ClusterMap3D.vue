@@ -719,8 +719,10 @@ function advance(dt: number) {
     }
     if (tourDrone.value) {
       const p = layers?.agents.position(tourDrone.value)
-      // Gone mid-stop (it finished and faded, or the layer went off): on to the next stop.
-      if (!p || !layerShow.value.agents) tourClock = (stopIdx + 1) * FOCUS_S
+      // Gone mid-stop (it finished and is flying to the landing pad, or the layer went off): on to the next stop.
+      let live = false
+      for (const a of agentsData.value) if (a.name === tourDrone.value) live = isLiveDrone(a)
+      if (!p || !layerShow.value.agents || !live) tourClock = (stopIdx + 1) * FOCUS_S
       else {
         goal.x = p.x
         goal.z = p.z
@@ -859,6 +861,8 @@ const pointers = new Map<number, { x: number; y: number }>()
 let dragMoved = 0
 let pinch: { d: number; mx: number; my: number } | null = null
 let hoverUid: string | null = null
+// The drone under the mouse: a landed drone's name tag shows only then (or when it is picked).
+let hoverAgent: string | null = null
 let panMode = false
 
 function onPointerDown(e: PointerEvent) {
@@ -892,6 +896,7 @@ function onPointerMove(e: PointerEvent) {
     const hit = pickAny(e.clientX, e.clientY)
     const pod = hit?.pod ?? null
     hoverUid = pod?.uid ?? null
+    hoverAgent = hit?.agent ?? null
     emit('hover', pod, e.clientX, e.clientY)
     if (renderer) renderer.domElement.style.cursor = hit ? 'pointer' : 'grab'
     return
@@ -944,6 +949,7 @@ function onWheel(e: WheelEvent) {
 }
 function onLeave() {
   hoverUid = null
+  hoverAgent = null
   emit('hover', null, 0, 0)
 }
 
@@ -1140,6 +1146,7 @@ onMounted(() => {
     calm,
     privacy: () => !!props.privacy,
     selectedAgent: () => agentSel.value,
+    hoveredAgent: () => hoverAgent,
     onAgents: (a) => (agentsData.value = a),
   })
   layers.setVisible(layerShow.value.host, layerShow.value.net, layerShow.value.agents)
@@ -1207,7 +1214,8 @@ onBeforeUnmount(() => {
 })
 
 // A refresh with the same pods updates heights and colours in place; new or gone pods rebuild the scene
-// (columns keep their heights, so nothing regrows).
+// (columns keep their heights, so nothing regrows). The drones read hTarget and aH themselves every frame, so they
+// rise over a column that grows here without a rebuild.
 watch(
   () => props.namespaces,
   () => {
