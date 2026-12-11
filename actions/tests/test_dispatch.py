@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app import signing
 from app.audit import AuditLog
 from app.config import Settings
-from app.dispatch import HEADER, Dispatcher, DispatchSettings, build_text
+from app.dispatch import BUS_URL_DEFAULT, HEADER, Dispatcher, DispatchSettings, build_text
 from app.main import create_app
 
 # Triage records carry the wall-clock set_at, so the fake clock starts at the real now.
@@ -744,7 +744,7 @@ def test_fire_target_from_the_environment(monkeypatch):
     monkeypatch.setenv("FIRE_TARGET", "bus")
     cfg = DispatchSettings()
     assert cfg.target == "bus" and cfg.dry_run
-    assert cfg.bus_url.startswith("http://session-dispatch-responder.session-dispatch.svc")
+    assert cfg.bus_url == BUS_URL_DEFAULT
     monkeypatch.setenv("ALERT_BUS_TOKEN", BUS_TOKEN)
     assert DispatchSettings().dry_run is False
     monkeypatch.setenv("FIRE_TARGET", "routine")
