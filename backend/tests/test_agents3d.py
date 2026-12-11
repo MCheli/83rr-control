@@ -212,6 +212,18 @@ def test_helpers():
     assert model_family("claude-sonnet-5-5") == "sonnet" and model_family("llama3") == "local"
     assert model_family(None) == "other"
     assert place_of({"place": "k3s"}) == "k3s" and place_of({"place": "mars"}) == "mac-mini"
+    # session-dispatch's own fields: where=k3s for a server Job, backend=local for a local model.
+    assert place_of({"where": "k3s", "backend": "local"}) == "k3s"
+    assert place_of({"where": "mac-mini", "backend": "local"}) == "local"
+    k3s = agents_from_state(
+        state(
+            [{"name": "j", "state": "working", "where": "k3s", "backend": "local", "at": iso(1)}]
+        ),
+        set(),
+        NOW.timestamp(),
+    )[0]
+    assert k3s["place"] == "k3s" and k3s["model"] == "local"
+    assert "backend" not in k3s and "where" not in k3s
     assert tokens_total({"input": 1, "output": 2, "x": "no"}) == 3 and tokens_total(True) is None
 
 
