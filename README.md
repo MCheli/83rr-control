@@ -601,7 +601,7 @@ say (`uv sync --frozen --no-dev`, `pnpm install --frozen-lockfile`).
   the action service (:8001) and the edge on 192.168.1.179:443.
 - The page is LAN only. The one public route is control.markcheli.com, where
   the edge passes only the MCP connector's paths (see "MCP connector" below);
-  every `/mcp` call needs a token from the Google sign-in or the agent key.
+  every `/mcp` call needs a token from the Google sign-in, the agent key or the k3s pod key.
 - v2 sources are read-only too: OpenSearch gets only `_search` (its
   security plugin is off in this cluster, so the client code is the guard;
   `tests/test_data.py` fails on any other request), Kuma only its public
@@ -678,7 +678,7 @@ So Mark can see what each alert actually was. `backend/app/incidents.py`.
   accepted wherever an incident id is.
 - **Triage**: status `open` (default), `investigating`, `resolved`, `ignored`,
   a note (up to 1,000 characters; required for resolved and ignored), set_by,
-  via (web, `MCP agent key`, `MCP (<client>)`), set_at and the history of
+  via (web, `MCP agent key`, `agent-pod`, `MCP (<client>)`), set_at and the history of
   changes. "Auto-recovered" is shown as a fact beside it; an untriaged
   incident whose recovery arrived is "recovered, not reviewed". A resolved
   incident that fires again counts as needing attention. The status pill,
@@ -736,7 +736,8 @@ the page itself stays LAN-only on server.ops.
   Each signs its request with the caller's email
   and goes through the action service exactly like the page's buttons, so its
   allowlist, protected list, admission policies and audit log all apply; the
-  audit reason starts with `[MCP (<client>)]` or `[MCP agent key]`.
+  audit reason starts with `[MCP (<client>)]`, `[MCP agent key]` or `[agent-pod]`
+  (the k3s pod key).
 
 | Variable | Default |
 |---|---|
@@ -744,6 +745,7 @@ the page itself stays LAN-only on server.ops.
 | `CONTROL_MCP_GOOGLE_REDIRECT_URI` | `<public URL>/auth/callback` (registered on the Google client) |
 | `CONTROL_MCP_DB` | `/var/lib/control/mcp_oauth.db` |
 | `CONTROL_MCP_AGENT_KEY_SHA256` | empty → no agent key |
+| `CONTROL_MCP_POD_KEY_SHA256` | empty → no pod key. SHA-256 hex of a second key for the Claude Code pods on the home k3s cluster; acts as `CONTROL_MCP_AGENT_EMAIL` with the same read and write tools, audited as `agent-pod` |
 | `CONTROL_MCP_AGENT_EMAIL` | the first `CONTROL_ALLOWED_EMAILS` address |
 | `CONTROL_MCP_ENABLED` | `true`; `/mcp` is mounted only when Google sign-in is configured |
 | `CONTROL_TZ` | `America/New_York` (alerts_recent times) |
