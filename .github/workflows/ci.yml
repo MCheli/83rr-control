@@ -78,6 +78,12 @@ jobs:
         working-directory: frontend
       - run: pnpm build:check
         working-directory: frontend
+      # Phone layout: no Sessions page (or /mobile, /alerts, /apps) wider than a 390/375 px screen, in
+      # Chromium and WebKit (iOS), with synthetic worst-case data (tests/e2e/mobile-layout.mjs).
+      - run: pnpm exec playwright install --with-deps chromium webkit
+        working-directory: frontend
+      - run: pnpm test:mobile
+        working-directory: frontend
 
   docker:
     runs-on: ubuntu-latest

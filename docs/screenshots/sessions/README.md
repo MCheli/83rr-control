@@ -14,4 +14,22 @@ backend has no cluster.
 | `mac-mini-1440x900.png` | `/sessions/mac-mini`: gateway, self-check, Claude Code, gateway and dispatcher calls |
 | `how-it-works-1440x900.png` | `/sessions/how-it-works` |
 | `signed-out-1440x900.png` | signed out: the sign-in card, nothing fetched |
-| `mobile-overview-390x844.png`, `mobile-session-detail-390x844.png`, `mobile-checks-390x844.png`, `mobile-signed-out-390x844.png` | the same at 390 px |
+
+## Phone (390 px)
+
+The `mobile-*-390x844.png` shots come from the phone layout check, `pnpm test:mobile` in `frontend/`
+(`tests/e2e/mobile-layout.mjs`), which serves the built app and answers every `/api` call with the
+synthetic worst-case data in `tests/fixtures/sessions-stress.mjs` (made-up names, very long session names,
+paths, hashes, prompts and log lines). Regenerate them with
+`pnpm build && pnpm test:mobile BROWSERS=chromium WIDTHS=390x844 SHOTS=../docs/screenshots/sessions` and
+`pnpm test:mobile SIGNED_OUT=1 PAGES=/sessions=signed-out BROWSERS=chromium WIDTHS=390x844 SHOTS=../docs/screenshots/sessions`.
+
+| File | What |
+|---|---|
+| `mobile-overview-390x844.png` | `/sessions` |
+| `mobile-session-detail-390x844.png` | `/sessions/<name>`, Activity tab |
+| `mobile-session-detail-{prompt,report,files,logs}-390x844.png` | the same session's other tabs |
+| `mobile-checks-390x844.png` | `/sessions/checks`, with a history grid wider than the screen (it scrolls inside its card) |
+| `mobile-mac-mini-390x844.png` | `/sessions/mac-mini` |
+| `mobile-how-it-works-390x844.png` | `/sessions/how-it-works` |
+| `mobile-signed-out-390x844.png` | signed out |

@@ -12,6 +12,7 @@
     "build": "nuxt generate",
     "build:check": "node scripts/check-build.mjs",
     "test": "node --test \"tests/**/*.test.ts\"",
+    "test:mobile": "node tests/e2e/mobile-layout.mjs",
     "postinstall": "nuxt prepare"
   },
   "dependencies": {
@@ -31,5 +32,8 @@
     "onlyBuiltDependencies": [
       "esbuild"
     ]
+  },
+  "devDependencies": {
+    "playwright": "1.66.0"
   }
 }
