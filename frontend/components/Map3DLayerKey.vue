@@ -43,7 +43,7 @@ const emit = defineEmits<{ toggle: [layer: 'host' | 'net' | 'agents'] }>()
       <button v-if="!kiosk" :class="{ on: showAgents }" :aria-pressed="!!showAgents" @click="emit('toggle', 'agents')">{{ showAgents ? 'on' : 'off' }}</button>
     </div>
     <template v-if="showAgents">
-      <span><i style="color: #4db8ff">●</i>LED = state: <b style="color: #4db8ff">running</b> · <b style="color: #fbbf24">waiting</b> · <b style="color: #34d399">done</b></span>
+      <span><i style="color: #4db8ff">●</i>LED = state: <b style="color: #4db8ff">running</b> · <b style="color: #fbbf24">waiting</b> · <b style="color: #ff6b5a">blocked</b> · <b style="color: #34d399">done</b></span>
       <span><i style="color: #c7d1db">✣</i>tint = where it runs: <b style="color: #c7d1db">Mac</b> · <b style="color: #2fd9bf">k3s</b> · <b style="color: #a68cff">cloud</b> · <b style="color: #ff944a">local</b></span>
       <span><i style="color: #a9eefc">◇</i>size = tokens · spin = busy</span>
       <span><i style="color: #4db8ff">┃</i>beam = a tool call · landed, fading = done</span>

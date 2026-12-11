@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from app.agents3d import (
     CAP,
+    Activity,
     Agents3D,
     agents_from_state,
     app_for,
@@ -20,6 +21,7 @@ from app.agents3d import (
     place_of,
     repo_name,
     tokens_total,
+    transcript_numbers,
 )
 from app.main import create_app
 from app.sessions_api import SessionsClient
@@ -146,7 +148,11 @@ def test_shape_and_privacy():
     assert local["tokens"] == 12345
     infra = next(x for x in out if x["name"] == "infra")
     assert infra["app"] is None and infra["phase"] == "finished" and "tokens" not in infra
-    assert next(x for x in out if x["name"] == "cook")["phase"] == "waiting"
+    # A blocked session needs attention (shown however old); resolved once its follow-up is done.
+    assert next(x for x in out if x["name"] == "cook")["phase"] == "blocked"
+    assert phase("blocked", {"item": 3, "status": "done"}) == "resolved"
+    assert phase("blocked", {"item": 3, "status": "open"}) == "blocked"
+    assert phase("paused") == "waiting"
 
 
 def test_only_name_state_workdir_model_at_is_enough():
@@ -227,17 +233,58 @@ def test_helpers():
     assert tokens_total({"input": 1, "output": 2, "x": "no"}) == 3 and tokens_total(True) is None
 
 
+def detail(tool_counts, last_at=None, tokens=None):
+    """session-dispatch's GET /api/session/{name}, with private text the answer must drop."""
+    return {
+        "status": {"name": "x", "state": "working"},
+        "detail": {
+            "brief": {"text": "PRIVATE PROMPT do the thing"},
+            "transcript": {
+                "first_at": iso(30),
+                "last_at": last_at or iso(0.5),
+                "tool_counts": tool_counts,
+                "tokens": tokens or {"input": 1200, "output": 300, "cache_read": 999999},
+                "denied": 1,
+                "errors": 2,
+                "model": "claude-opus-5-5",
+                "events": [{"kind": "tool", "tool": "Bash", "input": "cat SECRET_FILE"}],
+            },
+            "git": [{"branch": "session-bus/private-branch"}],
+        },
+        "logs": {"lines": [{"text": "PRIVATE LOG LINE"}]},
+    }
+
+
 class Fake:
     def __init__(self, rows):
         self.rows = rows
         self.calls = []
         self.down = False
+        self.details = {}
+        self.detail_fails = set()
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if self.down:
             raise httpx.ConnectError("refused")
-        self.calls.append((request.url.path, dict(request.url.params)))
+        path = request.url.path
+        self.calls.append((path, dict(request.url.params)))
+        if path.startswith("/api/session/"):
+            name = path.rsplit("/", 1)[-1]
+            if name in self.detail_fails:
+                return httpx.Response(502, json={"detail": "ssh failed"})
+            return httpx.Response(200, json=self.details.get(name, detail({"Bash": 1})))
         return httpx.Response(200, json=state(self.rows))
+
+    def state_calls(self):
+        return [c for c in self.calls if c[0] == "/api/state"]
+
+    def detail_calls(self):
+        return [c[0].rsplit("/", 1)[-1] for c in self.calls if c[0].startswith("/api/session/")]
+
+
+def sync_activity(app_state_client, clock):
+    """An Activity that runs each fetch at once (no threads), for deterministic tests."""
+    return Activity(app_state_client, clock=clock, submit=lambda fn: fn())
 
 
 @pytest.fixture
@@ -245,12 +292,15 @@ def setup():
     fake = Fake(
         [*ROWS, {"name": "leaky", "state": "working", "workdir": f"/r/repos/{GH}", "at": iso(1)}]
     )
+    fake.details["drones-a"] = detail({"Bash": 5, "Edit": 3})
     app = create_app(make_dashboard(), mcp=False)
     app.state.sessions_client = SessionsClient(
         "http://dispatch.test", httpx.Client(transport=httpx.MockTransport(fake.handler))
     )
-    app.state.agents3d.clock = lambda: NOW.timestamp()
-    app.state.agents3d.cache.clock = lambda: NOW.timestamp()
+    clock = lambda: NOW.timestamp()  # noqa: E731
+    app.state.agents3d.clock = clock
+    app.state.agents3d.cache.clock = clock
+    app.state.agents3d.activity = sync_activity(lambda: app.state.sessions_client, clock)
     return TestClient(app, base_url="https://server.test"), fake
 
 
@@ -265,17 +315,171 @@ def test_endpoint_is_public_cached_and_masked(setup):
         "do the thing",
         "20261211-0828-6237",
         "session-bus/x",
+        "session-bus/private-branch",
         "/Users/",
         "dontAsk",
         "secret log line",
+        "PRIVATE",
+        "SECRET_FILE",
         GH,
     ):
         assert word not in r.text
     assert "[masked]" in r.text
     # Not view=1: the drones don't make session-dispatch poll the Mac mini faster.
-    assert fake.calls == [("/api/state", {})]
+    assert fake.state_calls() == [("/api/state", {})]
     client.get("/api/agents3d")
-    assert len(fake.calls) == 1, "cached"
+    assert len(fake.state_calls()) == 1, "cached"
+
+
+def test_the_row_s_own_numbers_win_over_the_transcript(setup):
+    client, fake = setup
+    a = next(x for x in client.get("/api/agents3d").json()["agents"] if x["name"] == "drones-a")
+    # The row carries tool_calls 42 and tokens 3500 itself; denied/errors too.
+    assert (
+        a["tool_calls"] == 42
+        and a["tokens"] == 3500
+        and a["recent_tools"] == ["Bash", "Edit", "Read"]
+    )
+
+
+def test_transcript_numbers():
+    n = transcript_numbers(detail({"Bash": 5, "Edit": 3, "odd": "x"}, last_at=iso(2)))
+    assert n == {"last_at": iso(2), "tool_calls": 8, "tokens": 1500, "denied": 1, "errors": 2}
+    assert transcript_numbers({"detail": {"transcript": None}}) is None
+    assert transcript_numbers(None) is None and transcript_numbers({"detail": "x"}) is None
+    assert transcript_numbers({"detail": {"transcript": {"last_at": "not a time"}}}) == {}
+
+
+class Clock:
+    def __init__(self, t=1_000_000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def activity_with(fake, clock, submit=None, **kw):
+    client = SessionsClient("http://d", httpx.Client(transport=httpx.MockTransport(fake.handler)))
+    return Activity(lambda: client, clock=clock, submit=submit or (lambda fn: fn()), **kw)
+
+
+def test_activity_rate_limit_per_session_and_recent_tools():
+    fake = Fake([])
+    clock = Clock()
+    act = activity_with(fake, clock)
+    fake.details["a"] = detail({"Bash": 10})
+    act.schedule(["a"], {"a"})
+    assert fake.detail_calls() == ["a"]
+    assert act.snapshot()["a"]["tool_calls"] == 10 and "recent_tools" not in act.snapshot()["a"]
+    clock.t += 10
+    act.schedule(["a"], {"a"})
+    assert fake.detail_calls() == ["a"], "not again within 30 s"
+    clock.t += 20
+    fake.details["a"] = detail({"Bash": 25})
+    act.schedule(["a"], {"a"})
+    assert fake.detail_calls() == ["a", "a"]
+    # 15 more tool calls over 30 s = 30 a minute.
+    assert act.snapshot()["a"]["recent_tools"] == 30
+
+
+def test_activity_concurrency_cap_and_names():
+    fake = Fake([])
+    clock = Clock()
+    held = []
+    act = activity_with(fake, clock, submit=held.append)
+    act.schedule(["a", "BAD_NAME", "b", "c", "d"], {"a", "b", "c", "d", "BAD_NAME"})
+    assert len(held) == 2, "at most 2 in flight"
+    act.schedule(["a", "b", "c", "d"], {"a", "b", "c", "d"})
+    assert len(held) == 2, "still 2 in flight: nothing more starts"
+    held.pop(0)()
+    act.schedule(["a", "b", "c", "d"], {"a", "b", "c", "d"})
+    assert len(held) == 2, "one finished, one more started"
+    for fn in held:
+        fn()
+    # a ran first; then b (in flight all along) and c (started once a finished).
+    assert fake.detail_calls() == ["a", "b", "c"]
+    assert "BAD_NAME" not in str(fake.calls)
+
+
+def test_activity_backoff_after_an_error_and_never_raises():
+    fake = Fake([])
+    fake.detail_fails.add("a")
+    clock = Clock()
+    act = activity_with(fake, clock)
+    act.schedule(["a"], {"a"})
+    assert act.snapshot() == {}
+    clock.t += 60
+    act.schedule(["a"], {"a"})
+    assert fake.detail_calls() == ["a"], "backs off 120 s after an error"
+    clock.t += 61
+    fake.detail_fails.clear()
+    act.schedule(["a"], {"a"})
+    assert fake.detail_calls() == ["a", "a"] and act.snapshot()["a"]["tool_calls"] == 1
+    # The Mac mini unreachable: an error like any other, the request carries on.
+    fake.down = True
+    clock.t += 31
+    act.schedule(["a"], {"a"})
+    assert act.snapshot()["a"]["tool_calls"] == 1, "keeps its last numbers"
+
+
+def test_activity_keeps_numbers_after_finish_and_drops_gone_sessions():
+    fake = Fake([])
+    clock = Clock()
+    act = activity_with(fake, clock)
+    act.schedule(["a", "b"], {"a", "b"})
+    assert set(act.snapshot()) == {"a", "b"}
+    clock.t += 60
+    # a finished (no longer active, still listed); b is gone from the list.
+    act.schedule([], {"a"})
+    assert set(act.snapshot()) == {"a"}
+    assert fake.detail_calls() == ["a", "b"], "a finished session isn't fetched again"
+
+
+def test_a_request_never_waits_for_the_worker():
+    import threading
+
+    gate = threading.Event()
+    fake = Fake([{"name": "slow", "state": "working", "workdir": "/r/repos/tasks", "at": iso(1)}])
+    orig = fake.handler
+
+    def slow(request):
+        if request.url.path.startswith("/api/session/"):
+            gate.wait(5)
+        return orig(request)
+
+    client = SessionsClient("http://d", httpx.Client(transport=httpx.MockTransport(slow)))
+    a = Agents3D(lambda: client, clock=lambda: NOW.timestamp())
+    a.cache.clock = lambda: NOW.timestamp()
+    t0 = __import__("time").monotonic()
+    out = a.agents3d()
+    assert __import__("time").monotonic() - t0 < 1, "served at once"
+    assert out["agents"][0]["name"] == "slow" and "tool_calls" not in out["agents"][0]
+    gate.set()
+    a.activity._pool.shutdown(wait=True)
+    assert a.agents3d()["agents"][0]["tool_calls"] == 1, "the next request has the numbers"
+
+
+def test_enrichment_in_the_answer():
+    fake = Fake([{"name": "busy", "state": "working", "workdir": "/r/repos/tasks", "at": iso(5)}])
+    fake.details["busy"] = detail({"Bash": 7}, last_at=iso(0.2))
+    client = SessionsClient("http://d", httpx.Client(transport=httpx.MockTransport(fake.handler)))
+    clock = lambda: NOW.timestamp()  # noqa: E731
+    a = Agents3D(lambda: client, clock=clock, activity=sync_activity(lambda: client, clock))
+    row = a.agents3d()["agents"][0]
+    assert row == {
+        "name": "busy",
+        "phase": "running",
+        "place": "mac-mini",
+        "repo": "tasks",
+        "app": "tasks",
+        "model": "other",
+        "started_at": iso(5),
+        "last_at": iso(0.2),
+        "tool_calls": 7,
+        "tokens": 1500,
+        "denied": 1,
+        "errors": 2,
+    }
 
 
 def test_dispatch_down_is_empty_200():
@@ -293,9 +497,13 @@ def test_ttl():
     t = [1000.0]
     fake = Fake(ROWS)
     client = SessionsClient("http://d", httpx.Client(transport=httpx.MockTransport(fake.handler)))
-    a = Agents3D(lambda: client, clock=lambda: t[0])
+    a = Agents3D(
+        lambda: client,
+        clock=lambda: t[0],
+        activity=Activity(lambda: client, submit=lambda fn: None),
+    )
     a.agents3d()
     a.agents3d()
     t[0] += 6
     a.agents3d()
-    assert len(fake.calls) == 2
+    assert len(fake.state_calls()) == 2

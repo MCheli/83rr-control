@@ -53,6 +53,13 @@ test('activity: recent tools when there, else running steady and waiting slow; l
   assert.equal(activity(agent({ recent_tools: 20 })), 1)
   assert.equal(activity(agent({ recent_tools: [] })), 0.15)
   assert.equal(activity(agent({ phase: 'finished', recent_tools: ['Bash'] })), 0)
+  // Tool calls a minute from the backend: 8 or more is flat out, 4 half; a blocked session idles.
+  assert.equal(activity(agent({ recent_tools: 4 })), 0.5)
+  assert.equal(activity(agent({ recent_tools: 0 })), 0.15)
+  assert.equal(activity(agent({ phase: 'blocked', recent_tools: 9 })), 0.05)
+  assert.ok(!isLanded({ phase: 'blocked' }) && isLanded({ phase: 'resolved' }))
+  assert.ok(ledLevel('blocked', 0.4) !== ledLevel('blocked', 1.2), 'blocked blinks')
+  assert.deepEqual(ledRgb({ phase: 'blocked' }), PHASE_RGB.blocked)
   const m = motion(1, false)
   assert.ok(m.spin > motion(0.2, false).spin && m.bobAmp > 0)
   assert.deepEqual(motion(1, true), { spin: 0, bobAmp: 0, bobRate: 0 })

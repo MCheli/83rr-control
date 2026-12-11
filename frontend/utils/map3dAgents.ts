@@ -3,16 +3,18 @@
 // node --test can check them (tests/map3dAgents.test.ts); utils/map3dAgentsLayer.ts draws them.
 //   position   over the app's namespace, a little above its tallest column; several drones on one app share a
 //              slow orbit ring; a session with no app (an infrastructure repo) circles over the host slab's centre
-//   LED        phase: running blue, waiting amber (blinking slowly: waiting on Mark), finished green, stopped gray
+//   LED        phase: running blue, waiting amber (blinking slowly: waiting on Mark), blocked red (blinking: needs
+//              attention, hovering low and slow), finished green, stopped / ended / resolved gray
 //   tint       where it runs (hull and rotor rims): Mac mini silver, k3s teal, cloud violet, local model orange
 //   size       total tokens, log scale 0.7..1.4x (1x without them)
-//   spin, bob  how busy it is: recent tools, else running = steady, waiting = slow
+//   spin, bob  how busy it is: tool calls a minute (recent_tools), else running = steady, waiting = slow
 //   beam       a short light beam down onto the app when its tool-call count went up since the last poll
-//   landed     finished, stopped or ended: it sets down on a column top, rotors stop, and it fades out over 15 min
+//   landed     finished, resolved, stopped or ended: it sets down on a column top, rotors stop, and it fades out
+//              over 15 min
 
 export interface Agent {
   name: string
-  phase: 'running' | 'waiting' | 'finished' | 'stopped' | 'ended' | 'other' | 'unknown' | string
+  phase: 'running' | 'waiting' | 'blocked' | 'resolved' | 'finished' | 'stopped' | 'ended' | 'other' | 'unknown' | string
   place: 'mac-mini' | 'k3s' | 'cloud' | 'local' | string
   repo: string | null
   app: string | null
@@ -40,14 +42,18 @@ export const HUB_Y = 10
 export const PHASE_RGB: Record<string, [number, number, number]> = {
   running: [0.3, 0.72, 1.0],
   waiting: [0.98, 0.75, 0.14],
+  blocked: [1.0, 0.36, 0.3],
   finished: [0.2, 0.83, 0.6],
+  resolved: [0.49, 0.52, 0.58],
   stopped: [0.49, 0.52, 0.58],
   ended: [0.49, 0.52, 0.58],
 }
 export const PHASE_CSS: Record<string, string> = {
   running: '#4db8ff',
   waiting: '#fbbf24',
+  blocked: '#ff6b5a',
   finished: '#34d399',
+  resolved: '#7d8494',
   stopped: '#7d8494',
   ended: '#7d8494',
 }
@@ -64,7 +70,8 @@ export const PLACE_WORD: Record<string, string> = {
   local: 'Mac mini, local model',
 }
 
-export const isLanded = (a: { phase?: string }) => a.phase === 'finished' || a.phase === 'stopped' || a.phase === 'ended'
+const LANDED = new Set(['finished', 'resolved', 'stopped', 'ended'])
+export const isLanded = (a: { phase?: string }) => LANDED.has(a.phase ?? '')
 export const isAirborne = (a: { phase?: string }) => !isLanded(a)
 export const ledRgb = (a: { phase?: string }) => PHASE_RGB[a.phase ?? ''] ?? PHASE_RGB.running
 export const tintRgb = (a: { place?: string }) => PLACE_RGB[a.place ?? ''] ?? PLACE_RGB['mac-mini']
@@ -81,9 +88,14 @@ export function agentScale(tokens?: number | null): number {
   return 0.7 + 0.7 * t
 }
 
-/** How busy, 0..1: from recent_tools (a list of the last few tool names, or a count), else from the phase. */
+/**
+ * How busy, 0..1: from recent_tools (tool calls a minute, which the backend works out between its reads of the
+ * transcript; or a list of the last few tool names), else from the phase. 8 a minute or more is flat out. A blocked
+ * session isn't running anything: it idles.
+ */
 export function activity(a: Pick<Agent, 'phase' | 'recent_tools'>): number {
   if (isLanded(a)) return 0
+  if (a.phase === 'blocked') return 0.05
   const rt = a.recent_tools
   const n = Array.isArray(rt) ? rt.length : typeof rt === 'number' ? rt : null
   if (n != null) return Math.max(a.phase === 'waiting' ? 0.05 : 0.15, Math.min(1, n / 8))
@@ -107,10 +119,11 @@ export function fadeOf(a: Pick<Agent, 'phase' | 'last_at' | 'started_at'>, nowMs
   return Math.max(0, Math.min(1, 1 - (nowMs - t) / 1000 / FADE_S))
 }
 
-/** The waiting LED's slow blink (period ~2.9 s), 0.3..1; steady 1 otherwise or with calm motion. */
+/** The waiting LED's slow blink (period ~2.9 s) and the blocked one's quicker one (~1.6 s), 0.3..1; steady 1
+ *  otherwise or with calm motion. */
 export function ledLevel(phase: string, t: number, calm = false): number {
-  if (phase !== 'waiting' || calm) return 1
-  return 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(t * 2.2))
+  if (calm || (phase !== 'waiting' && phase !== 'blocked')) return 1
+  return 0.3 + 0.7 * (0.5 + 0.5 * Math.sin(t * (phase === 'blocked' ? 4 : 2.2)))
 }
 
 // ------------------------------------------------------------------ layout
@@ -245,6 +258,8 @@ export function raySphere(o: [number, number, number], d: [number, number, numbe
 export const PHASE_WORD: Record<string, string> = {
   running: 'Running',
   waiting: 'Waiting on Mark',
+  blocked: 'Blocked: needs attention',
+  resolved: 'Resolved',
   finished: 'Finished',
   stopped: 'Stopped',
   ended: 'Ended',
@@ -263,6 +278,7 @@ export function agentFacts(a: Agent, ago: (iso: string) => string): [string, str
     ['Started', a.started_at ? ago(a.started_at) : null],
     ['Last activity', a.last_at ? ago(a.last_at) : null],
     ['Tool calls', num(a.tool_calls)],
+    ['Tool calls a minute', typeof a.recent_tools === 'number' ? num(a.recent_tools) : null],
     ['Tokens', num(a.tokens)],
     ['Refused · failed', a.denied != null || a.errors != null ? `${a.denied ?? 0} · ${a.errors ?? 0}` : null],
   ]
