@@ -5,9 +5,14 @@
 The Sessions section (sessions_api.py) needs sign-in because prompts, reports and logs are private.
 The 3D map is public on the LAN and the ambient display's kiosk is not signed in, so this answer is
 public but minimal: per session only its name, phase, where it runs, its repo's name and the map
-namespace it works on, the model family, when it started and its activity numbers (last activity,
-tool calls, tool calls a minute, total tokens, refused and failed calls). Never workdir paths,
-prompts, reports, task ids, branches, tool names or logs; mask() runs over the answer anyway.
+namespace it works on, the model family, when it started, its activity numbers (last activity,
+tool calls, tool calls a minute, total tokens, refused and failed calls) and `about`: one line
+(at most ABOUT_MAX characters) saying what it is working on, which the tour's caption shows. `about`
+is the first sentence of its task brief's Task section (about_from_detail below: boilerplate like
+"Task:" dropped, anything that looks like a file path removed, cut on a word boundary); a session
+with no brief has none. Never more of the prompt than that, never workdir paths, reports, task ids,
+branches, tool names or logs; mask() runs over the answer anyway. The map hides `about` (and the
+name) on screen in privacy mode, but the answer itself is public on the LAN like the rest.
 
 It reads session-dispatch's /api/state (without view=1: a kiosk looking at drones shouldn't make
 the Mac mini poll faster), cached ~5 s. The activity numbers come from a background worker
@@ -36,6 +41,7 @@ TTL_S = 5.0
 RECENT_S = 15 * 60
 CAP = 48
 RECENT_TOOLS_MAX = 8
+ABOUT_MAX = 140
 
 # A repo (the workdir's folder under ~/repos) -> the namespace it runs as on the map. Repos with no
 # app of their own (83rr-poweredge, homelab-k8s, mac-mini-collector, ambient-display, dotfiles,
@@ -249,6 +255,77 @@ def agents_from_state(
     return [a for _, _, a in out[:CAP]]
 
 
+# ---- about: one line on what the session is doing ------------------------------------------------
+# session-dispatch's detail (bus_session_detail) has no title or summary today, so the line comes
+# from the task brief: the "## Task" section of the session-bus brief when there is one, else the
+# text without its headings and "- key: value" lines. A title/summary field, if one appears, wins.
+_PATH = re.compile(r"(?<![\w:/.])(?:~|\.{1,2})?/(?:[\w.@+-]+/)*[\w.@+-]*")
+_HEADING = re.compile(r"^\s*#{1,6}\s")
+_META = re.compile(r"^\s*[-*]\s+[\w ]{1,40}:\s")
+_PREFIX = re.compile(r"^(?:task|goal|prompt|request|todo|context|summary)\s*[:\-–—]\s*", re.I)
+_SENTENCE = re.compile(r"^(.{12,}?[.!?])(?=\s|$)")
+
+
+def _task_section(text: str) -> str:
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^\s*#{1,6}\s*task\b", line, re.I):
+            body = []
+            for nxt in lines[i + 1 :]:
+                if _HEADING.match(nxt):
+                    break
+                body.append(nxt)
+            return "\n".join(body)
+    return "\n".join(ln for ln in lines if not _HEADING.match(ln) and not _META.match(ln))
+
+
+def about_line(text: Any) -> str | None:
+    """One short line from a task's text: its first sentence (or line), no paths, at most
+    ABOUT_MAX characters cut on a word boundary with an ellipsis, masked."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    body = _task_section(text)
+    para = next((p for p in re.split(r"\n\s*\n", body) if p.strip()), "")
+    line = next((ln for ln in para.splitlines() if ln.strip()), "")
+    # A paragraph wrapped over several lines reads as one; a list item stops at its line.
+    if not re.match(r"^\s*([-*]|\d+[.)])\s", line):
+        line = para
+    line = _PATH.sub(" ", line)
+    line = re.sub(r"[`*_]{1,3}", "", line)
+    line = re.sub(r"^\s*(?:[-*>]|\d+[.)])\s*", "", line)
+    line = " ".join(line.split())
+    prev = None
+    while prev != line:
+        prev, line = line, _PREFIX.sub("", line).strip()
+    m = _SENTENCE.match(line)
+    if m:
+        line = m.group(1)
+    line = re.sub(r"\s+([,.;:!?)])", r"\1", line).strip(" ,;:-")
+    if not line:
+        return None
+    if len(line) > ABOUT_MAX:
+        cut = line[: ABOUT_MAX - 1]
+        if " " in cut:
+            cut = cut[: cut.rindex(" ")]
+        line = cut.rstrip(" ,;:-(") + "…"
+    line = line[0].upper() + line[1:]
+    return mask(line)
+
+
+def about_from_detail(detail: Any) -> str | None:
+    """`about` from session-dispatch's GET /api/session/{name}: a title or summary if the detail
+    has one, else the task brief's first sentence; None without either."""
+    det = detail.get("detail") if isinstance(detail, dict) else None
+    if not isinstance(det, dict):
+        return None
+    for k in ("title", "summary"):
+        if isinstance(det.get(k), str) and det[k].strip():
+            return about_line(det[k])
+    brief = det.get("brief")
+    text = brief.get("text") if isinstance(brief, dict) else brief
+    return about_line(text)
+
+
 # ---- activity: tool calls, tokens and last activity from each session's transcript ---------------
 # session-dispatch's bus_sessions rows carry none of these, so a background worker reads them from
 # its existing per-session detail call (GET /api/session/{name}, the one the Sessions page uses:
@@ -311,6 +388,7 @@ class Activity:
         self._prev: dict[str, tuple[float, int]] = {}
         self._next: dict[str, float] = {}
         self._inflight: set[str] = set()
+        self._once_done: set[str] = set()
 
     def _pool_submit(self, fn: Callable[[], None]) -> Any:
         if self._pool is None:
@@ -321,19 +399,25 @@ class Activity:
         with self._lock:
             return {k: dict(v) for k, v in self.numbers.items()}
 
-    def schedule(self, active: list[str], known: set[str]) -> None:
+    def schedule(self, active: list[str], known: set[str], once: list[str] = ()) -> None:
         """Start the fetches that are due, without waiting for them. `active`: the live sessions to
-        read, most wanted first; `known`: every session in the list now (the rest are forgotten)."""
+        read, most wanted first; `known`: every session in the list now (the rest are forgotten);
+        `once`: sessions to read a single time (blocked ones: idle, but the tour visits them and
+        wants their `about`), after the active ones."""
         now = self.clock()
         due: list[str] = []
         with self._lock:
             for d in (self.numbers, self._prev, self._next):
                 for name in [n for n in d if n not in known]:
                     del d[name]
-            for name in active:
+            self._once_done &= known
+            wanted = [(n, False) for n in active] + [(n, True) for n in once]
+            for name, single in wanted:
                 if len(self._inflight) + len(due) >= self.max_inflight:
                     break
                 if not SESSION_NAME.match(name) or name in self._inflight or name in due:
+                    continue
+                if single and (name in self._once_done or name in self.numbers):
                     continue
                 if self._next.get(name, 0.0) > now:
                     continue
@@ -353,13 +437,18 @@ class Activity:
             status, data = self.client().call("GET", f"/api/session/{name}", timeout=DETAIL_TIMEOUT)
             if status == 200:
                 ok = True
-                nums = transcript_numbers(data)
+                nums = transcript_numbers(data) or {}
+                about = about_from_detail(data)
+                if about:
+                    nums["about"] = about
         except Exception:  # noqa: BLE001 - an unreachable Mac mini is an error like any other
             ok = False
         now = self.clock()
         with self._lock:
             self._inflight.discard(name)
             self._next[name] = now + (self.every if ok else self.backoff)
+            if ok:
+                self._once_done.add(name)
             if not nums:
                 return
             calls = nums.get("tool_calls")
@@ -409,7 +498,10 @@ class Agents3D:
         active = [
             str(r["name"]) for r in rows if phase(r.get("state"), r.get("followup")) in ACTIVE
         ]
-        self.activity.schedule(active, {str(r["name"]) for r in rows})
+        blocked = [
+            str(r["name"]) for r in rows if phase(r.get("state"), r.get("followup")) == "blocked"
+        ]
+        self.activity.schedule(active, {str(r["name"]) for r in rows}, blocked)
         extra = self.activity.snapshot()
         agents = agents_from_state(res.data, ns, self.clock(), extra)
         return mask({"available": True, "agents": agents})

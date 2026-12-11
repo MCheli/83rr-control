@@ -149,8 +149,8 @@ over a namespace that alerts named in the last 24 h. Nothing else in the scene
 moves on its own (no floor sweep or scan bands), so motion always means one of
 these. Drag to turn (right- or shift-drag to
 pan), scroll or pinch to zoom, click or tap a column for the same details
-panel. **Auto tour** drifts the camera between the namespaces that most need
-a look, as on the ambient display; any drag stops it. The choice is
+panel. **Auto tour** drifts the camera between what is active right now; any
+drag stops it (see *How the tour picks stops* below). The choice is
 remembered on the device; `?view=3d` links straight to it. three.js r170 is
 vendored in `frontend/vendor/three` (MIT) and only loads when 3D is picked;
 the render loop stops when the map is off screen or the tab is hidden. With
@@ -185,6 +185,28 @@ the panel leaves free. It uses what the page already fetches (`/api/map`,
 descriptions live in `frontend/utils/namespaceDescriptions.ts` (every
 namespace on the server; a new one gets a generic line until it is added
 there) and also show in the pod details panel.
+
+**How the tour picks stops** (`frontend/utils/tour.ts`, unit tested in
+`tests/tour.test.ts`; more in [`docs/map-3d-tour.md`](docs/map-3d-tour.md)). Every fifth stop is the overview, and every other
+overview the host stop, as before. The other stops go mostly to what is
+active: namespaces with failing or not-ready pods, alerts in the last 24 h,
+or an Argo CD deploy or rollout in the last 6 h (newer counts more), and each
+live Claude Code session (running, waiting or blocked) as a stop of its own.
+At a session stop the camera glides to its drone and follows it round its
+orbit for the whole stop, the HUD reads `AUTO TOUR ▸ SESSION <name>` (`A
+SESSION` in privacy mode) and the drone's panel shows what it is working on
+(below); if the drone lands or goes away mid-stop the tour moves on. Blocked
+and waiting sessions rank above running ones, busier running ones a little
+higher; at most every other stop is a drone, so a dozen sessions can't crowd
+out alerts and deploys. One stop in four goes to a quiet namespace, rotating
+through the rest of the cluster (all of them rotate when nothing is active,
+no longer biggest-memory first). Within each group the pick is weighted
+round robin (weight × stops since its last visit, new ones first), so urgent
+things come round more often and everything comes round. The plan is worked
+out once per stop, so the 5 s polls in between never reshuffle it. A live
+session usually comes up within the first 30 s of the tour. No drone stops
+while the agents layer is switched off; phones get the drone stops too (the
+agent panel is the one panel they show).
 
 ![Kiosk info panel at a namespace with alerts](docs/screenshots/kiosk/kiosk-info-alerts-1920x1080.png)
 ![Kiosk info panel at an overview stop](docs/screenshots/kiosk/kiosk-info-cluster-1920x1080.png)
@@ -302,12 +324,23 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
   activity, tool calls, tokens (input + output), refused and failed calls, and
   works out tool calls a minute between reads; a finished session keeps its
   last numbers for the fade-out. Numbers on session-dispatch's own rows, should
-  it ever add them, win.
+  it ever add them, win. A blocked session (idle, but a tour stop) is read
+  once, for its caption.
+- *Caption (`about`).* From the same read: a title or summary if
+  session-dispatch's detail ever carries one, else the first sentence of the
+  task brief's Task section, with "Task:" style prefixes dropped, anything
+  that looks like a file path (`/Users/...`, `~/...`) removed, whitespace
+  collapsed, cut to 140 characters on a word boundary with an ellipsis and
+  credential-masked. Never more of the prompt than that, and never reports or
+  logs. Like the rest of `/api/agents3d` it is public on the LAN; the map
+  hides it on screen in privacy mode (the ambient display's kiosk).
 - Name tags over the drones (none in privacy mode; on a phone only the tapped
-  one). Click or tap a drone for its panel: phase, repo, app, where it runs,
-  model, started, last activity, tool calls, tokens, and, signed in, a link to
-  its session page. One kiosk tour stop in five goes to the app with the most
-  drones. The legend has an AGENTS part with its own toggle (remembered; the
+  one). Click or tap a drone (or let the tour land on it) for its panel: a
+  **Working on** caption in larger type under the name (the session's
+  `about` line; at most three lines on a phone), phase, repo, app, where it
+  runs, model, started, last activity, tool calls, tokens, and, signed in, a
+  link to its session page. In privacy mode the panel shows neither the name
+  nor the caption, only "Details hidden in privacy mode". The legend has an AGENTS part with its own toggle (remembered; the
   kiosk always shows it). Reduced motion (not on the kiosk): no orbit, bob,
   blink, spin or beams.
 - At most 48 drones (16 on a phone); each part is one instanced draw over
@@ -463,7 +496,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
 | `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
 | `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
-| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`. Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, prompts, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus ones that ended in the last 15 min, at most 48, live first, no `perm-check-*`; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
+| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`, and `about` (one line of at most 140 characters on what it is working on: the first sentence of its task, no file paths, masked; hidden on screen in privacy mode). Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, more of the prompt than that one line, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus ones that ended in the last 15 min, at most 48, live first, no `perm-check-*`; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |
