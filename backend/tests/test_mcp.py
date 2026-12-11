@@ -117,6 +117,7 @@ def _env(pod_key: str | None):
         agent_key_sha256=hashlib.sha256(AGENT_KEY.encode()).hexdigest(), agent_email=EMAIL,
         incidents=app.state.incidents,
         pod_key_sha256=hashlib.sha256(pod_key.encode()).hexdigest() if pod_key else "",
+        responder_key_sha256=hashlib.sha256(RESPONDER_KEY.encode()).hexdigest(),
     )
     assert mount is not None
     with TestClient(app, base_url=BASE, follow_redirects=False) as client:
@@ -256,6 +257,39 @@ def test_pod_key_reads_and_writes_audited_as_agent_pod(env):
     # The agent key still says so.
     payload(call(client, "control_sync", app="tasks-demo", reason="t"))
     assert actions.calls[-1][3] == {"reason": "[MCP agent key] t"}
+
+
+RESPONDER_KEY = "responder-key-" + "r" * 30
+
+
+def test_responder_key_restart_sync_marked_and_nothing_else(env):
+    client, actions = env
+    out = payload(call(client, "control_summary", token=RESPONDER_KEY))
+    assert {"apps", "pods"} <= set(out)
+    payload(call(client, "control_restart", app="server-site", reason="crash loop",
+                 token=RESPONDER_KEY))
+    method, path, user, body = actions.calls[-1]
+    assert (method, path, user) == ("POST", "/v1/actions/server-site/restart", EMAIL)
+    assert body == {"reason": "[alert-responder] crash loop", "agent": "alert-responder"}
+    payload(call(client, "control_sync", app="tasks-demo", reason="stuck", token=RESPONDER_KEY))
+    assert actions.calls[-1][3]["agent"] == "alert-responder"
+    n = len(actions.calls)
+    for tool, args in (("control_rollback", {"app": "tasks-demo", "revision_id": 1}),
+                       ("control_resume_autosync", {"app": "tasks-demo"}),
+                       ("unifi_change_preview", {"resource": "device", "operation": "restart",
+                                                 "id": "ap-1"})):
+        r = call(client, tool, token=RESPONDER_KEY, reason="x", **args)
+        text = json.dumps(r)
+        assert r.get("isError") and "Alert responder may only" in text, (tool, text)
+    assert len(actions.calls) == n  # nothing reached the action service
+    payload(call(client, "alerts_triage_set", token=RESPONDER_KEY, incident_id="a1",
+                 status="resolved", note="FIX: restart server-site, audit 1, reason: x, "
+                 "result: healthy"))
+    body = [c for c in actions.calls if c[0] == "POST"][-1][3]
+    assert body["via"] == "alert-responder"
+    # The pod key's calls stay unmarked.
+    payload(call(client, "control_restart", app="server-site", reason="p", token=POD_KEY))
+    assert actions.calls[-1][3] == {"reason": "[agent-pod] p"}
 
 
 def test_wrong_pod_key_refused(env):

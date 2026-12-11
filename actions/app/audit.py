@@ -80,6 +80,10 @@ class AuditLog:
             if self.path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
             self._db.executescript(SCHEMA)
+            cols = {r[1] for r in self._db.execute("PRAGMA table_info(audit)").fetchall()}
+            if "agent" not in cols:
+                # Which agent the backend says made the call (alert-responder); '' for others.
+                self._db.execute("ALTER TABLE audit ADD COLUMN agent TEXT NOT NULL DEFAULT ''")
 
     def use_nonce(self, nonce: str, ts: float | None = None) -> bool:
         """Record a nonce; False if it was seen before (a replay)."""
@@ -94,15 +98,15 @@ class AuditLog:
         return True
 
     def record(self, user: str, app: str, action: str, params: dict, reason: str,
-               result: str, detail: str = "") -> int:
+               result: str, detail: str = "", agent: str = "") -> int:
         with self._lock:
             cur = self._db.execute(
                 "INSERT INTO audit (at, user, app, action, params, reason, result, detail,"
-                " finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " finished_at, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     _iso(), user[:200], app[:100], action[:50],
                     json.dumps(params, sort_keys=True)[:2000], reason[:500], result,
-                    detail[:2000], None if result == "pending" else _iso(),
+                    detail[:2000], None if result == "pending" else _iso(), agent[:50],
                 ),
             )
             return int(cur.lastrowid)
@@ -128,6 +132,20 @@ class AuditLog:
                 (app, action, _iso(since), *results),
             ).fetchone()
         return int(row[0])
+
+    def agent_actions(self, agent: str, since: float, app: str | None = None,
+                      actions: tuple[str, ...] = ("restart", "sync")) -> list[dict]:
+        """`agent`'s actions at or after `since` that went out (pending, ok or error; not refused),
+        newest first; one app's only when `app` is given."""
+        sql = (f"SELECT * FROM audit WHERE agent = ? AND at >= ? AND result != 'refused'"
+               f" AND action IN ({','.join('?' * len(actions))})")
+        args: list = [agent, _iso(since), *actions]
+        if app is not None:
+            sql += " AND app = ?"
+            args.append(app)
+        with self._lock:
+            rows = self._db.execute(sql + " ORDER BY id DESC LIMIT 200", args).fetchall()
+        return [_row(r) for r in rows]
 
     def recent(self, limit: int = 50) -> list[dict]:
         limit = max(1, min(int(limit), 500))
@@ -251,4 +269,5 @@ def _row(row: sqlite3.Row) -> dict:
         "result": row["result"],
         "detail": row["detail"],
         "finished_at": row["finished_at"],
+        "agent": row["agent"] if "agent" in row.keys() else "",
     }

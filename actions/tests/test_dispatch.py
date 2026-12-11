@@ -751,3 +751,39 @@ def test_fire_target_from_the_environment(monkeypatch):
     assert DispatchSettings().target == "routine" and DispatchSettings().dry_run
     monkeypatch.setenv("FIRE_TARGET", "nonsense")
     assert DispatchSettings().target == "bus"
+
+
+# ---- Eastern time in the text, the responder's fixes in the status ---------------
+
+def test_clock_line_is_eastern_across_dst():
+    from app.dispatch import clock_line
+    tz = ZoneInfo("America/New_York")
+    winter = clock_line(1797015895.0, tz)  # 2026-12-11 19:04:55 UTC
+    assert winter == ("Dispatched at: 2026-12-11 14:04:55 EST (Eastern time now is UTC-05:00; "
+                      "2026-12-11 19:04:55 UTC)")
+    summer = clock_line(1783800000.0, tz)  # 2026-07-11 UTC
+    assert "EDT" in summer and "UTC-04:00" in summer
+
+
+def test_fire_text_carries_the_clock(make, clock, api):
+    d = make()
+    d.offer([inc()])
+    clock.advance(91)
+    d.tick()
+    text = json.loads(api.requests[0].content)["text"]
+    lines = text.split("\n")
+    assert lines[0] == HEADER.format(n=1) and lines[1].startswith("Dispatched at: ")
+    assert "Eastern time now is UTC-0" in lines[1]
+
+
+def test_status_lists_the_responders_fixes(make):
+    d = make()
+    a1 = d.audit.record("mark@example.com", "server-site", "restart", {},
+                        "[alert-responder] crash loop", "ok", "healthy", agent="alert-responder")
+    d.audit.record("mark@example.com", "tasks", "restart", {}, "mark", "ok", "x")
+    d.audit.record("mark@example.com", "plex", "restart", {}, "[alert-responder] x", "refused",
+                   "deny", agent="alert-responder")
+    fixes = d.status()["responder_fixes"]
+    assert [f["audit_id"] for f in fixes] == [a1]
+    assert fixes[0]["app"] == "server-site" and fixes[0]["result"] == "ok"
+    assert fixes[0]["reason"] == "[alert-responder] crash loop"

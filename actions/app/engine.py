@@ -19,13 +19,20 @@ completed) or the timeout passes, and writes the outcome to the audit row.
 """
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 from .audit import AuditLog
-from .config import ACTIONS, Settings
+from .config import (
+    ACTIONS,
+    RESPONDER_ACTIONS,
+    RESPONDER_AGENT,
+    RESPONDER_DB_PATTERN,
+    Settings,
+)
 from .kube import api_error
 
 log = logging.getLogger(__name__)
@@ -146,13 +153,36 @@ class Engine:
             }
         return {"apps": apps, "protected": list(self.settings.protected)}
 
+    # ---- the Alert responder's limits ------------------------------------
+    def responder_refusal(self, app_name: str, action: str) -> tuple[int, str] | None:
+        """Why the Alert responder may not do this now (http, detail), or None."""
+        s = self.settings
+        if action not in RESPONDER_ACTIONS:
+            return 403, f"the alert responder may only {' or '.join(RESPONDER_ACTIONS)}"
+        if app_name in s.responder_deny or re.search(RESPONDER_DB_PATTERN, app_name):
+            return 403, f"the alert responder may not act on {app_name} (deny list)"
+        since = self.clock() - s.responder_app_gap_s
+        prior = self.audit.agent_actions(RESPONDER_AGENT, since, app=app_name)
+        if prior:
+            p = prior[0]
+            return 429, (f"the alert responder already did {p['action']} {app_name} at {p['at']} "
+                         f"(audit {p['id']}); not again within {int(s.responder_app_gap_s // 60)} "
+                         "min")
+        n = len(self.audit.agent_actions(RESPONDER_AGENT, self.clock() - 3600))
+        if n >= s.responder_per_hour:
+            return 429, f"the alert responder already made {n} fixes in the last hour"
+        return None
+
     # ---- actions -------------------------------------------------------
     def run(self, user: str, app_name: str, action: str, params: dict) -> Result:
         reason = str(params.get("reason") or "")[:500]
         clean = {k: v for k, v in params.items() if k == "revision_id"}
+        # Set by the control-page backend (signed body) for the Alert responder's MCP key only.
+        agent = RESPONDER_AGENT if params.get("agent") == RESPONDER_AGENT else ""
 
         def refuse(http: int, detail: str) -> Result:
-            aid = self.audit.record(user, app_name, action, clean, reason, "refused", detail)
+            aid = self.audit.record(user, app_name, action, clean, reason, "refused", detail,
+                                    agent=agent)
             return Result(http, aid, "error", detail)
 
         if action not in ACTIONS:
@@ -161,6 +191,8 @@ class Engine:
             return refuse(403, f"{app_name} is protected")
         if not self.settings.allowed(app_name):
             return refuse(403, f"{app_name} is not in the allowlist")
+        if agent and (why := self.responder_refusal(app_name, action)):
+            return refuse(why[0], why[1])
 
         with self._busy_lock:
             if app_name in self._busy:
@@ -176,6 +208,11 @@ class Engine:
             if operation_running(app):
                 return refuse(409, "an Argo CD operation is already running on this app")
 
+            if agent and action == "restart" and any(
+                    k == "StatefulSet" for k, _ns, _n in workloads(app)):
+                return refuse(403, f"the alert responder may not restart {app_name}: it has a "
+                                   "StatefulSet (stateful workloads and databases are Mark's)")
+
             started = self.clock()
             handler = getattr(self, f"_do_{action}")
             try:
@@ -184,10 +221,12 @@ class Engine:
                 return refuse(400, str(exc))
             except Exception as exc:  # noqa: BLE001
                 text = getattr(exc, "detail_text", None) or api_error(exc)[1]
-                aid = self.audit.record(user, app_name, action, clean, reason, "error", text)
+                aid = self.audit.record(user, app_name, action, clean, reason, "error", text,
+                                        agent=agent)
                 return Result(502, aid, "error", text)
 
-            aid = self.audit.record(user, app_name, action, clean, reason, "pending", detail)
+            aid = self.audit.record(user, app_name, action, clean, reason, "pending", detail,
+                                    agent=agent)
 
             def watch() -> None:
                 try:

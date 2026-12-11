@@ -13,7 +13,11 @@ sign-ins to it first (auth.py). One agent key (CONTROL_MCP_AGENT_KEY_SHA256, the
 key itself is in 1Password) lets scripts call /mcp as CONTROL_MCP_AGENT_EMAIL. A
 second key (CONTROL_MCP_POD_KEY_SHA256) is for the Claude Code pods on the home
 k3s cluster: same email and tools, but the audit trail names the caller
-"agent-pod" instead of "MCP agent key". Either hash unset = that key is off.
+"agent-pod" instead of "MCP agent key". A third (CONTROL_MCP_RESPONDER_KEY_SHA256) is
+the Alert responder's (alert-* pod sessions the alert dispatcher starts): same email, but
+named "alert-responder", allowed only reads, triage and restart/sync, and its restarts and
+syncs carry "agent": "alert-responder" so the action service applies the responder's limits.
+Any hash unset = that key is off.
 
 Configuration: CONTROL_MCP_PUBLIC_URL (https://control.markcheli.com),
 CONTROL_MCP_GOOGLE_REDIRECT_URI (<public>/auth/callback), CONTROL_MCP_DB
@@ -28,6 +32,7 @@ import hmac
 import json
 import logging
 import os
+import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -95,6 +100,9 @@ def _env(name: str, default: str = "") -> str:
 
 
 POD_VIA = "agent-pod"
+RESPONDER_VIA = "alert-responder"
+# The only writes the Alert responder's key may make through the action service.
+RESPONDER_WRITE = re.compile(r"/v1/actions/[a-z0-9][a-z0-9-]{0,62}/(restart|sync)")
 
 
 def _sha256_matches(token: str, want: str) -> bool:
@@ -104,7 +112,8 @@ def _sha256_matches(token: str, want: str) -> bool:
     return hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), want)
 
 
-def agent_key_verifier(key_sha256: str, email: str, pod_key_sha256: str = ""):
+def agent_key_verifier(key_sha256: str, email: str, pod_key_sha256: str = "",
+                       responder_key_sha256: str = ""):
     """api_key_verifier for the agent key and the k3s pod key (SHA-256 hex each) -> email.
 
     Both keys act as the same email; _via tells them apart in the audit trail. An empty
@@ -116,18 +125,21 @@ def agent_key_verifier(key_sha256: str, email: str, pod_key_sha256: str = ""):
             return None
         agent = _sha256_matches(token, key_sha256)
         pod = _sha256_matches(token, pod_key_sha256)
-        return email if (agent | pod) else None
+        responder = _sha256_matches(token, responder_key_sha256)
+        return email if (agent | pod | responder) else None
 
     return verify
 
 
-def _via(pod_key_sha256: str = "") -> str:
-    """How the caller is connected, for the audit trail: agent-pod, MCP agent key or
-    MCP (<client>)."""
+def _via(pod_key_sha256: str = "", responder_key_sha256: str = "") -> str:
+    """How the caller is connected, for the audit trail: alert-responder, agent-pod, MCP
+    agent key or MCP (<client>)."""
     tok = current_token()
     if tok is None:
         return "MCP"
     if tok.via == "api_key":
+        if _sha256_matches(tok.token, responder_key_sha256):
+            return RESPONDER_VIA
         return POD_VIA if _sha256_matches(tok.token, pod_key_sha256) else "MCP agent key"
     return f"MCP ({tok.client_name or tok.client_id or 'connector'})"[:80]
 
@@ -135,11 +147,11 @@ def _via(pod_key_sha256: str = "") -> str:
 def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
                  ntfy: NtfyReader | None, tz: ZoneInfo,
                  incidents: IncidentBoard | None = None, pod_key_sha256: str = "",
-                 dispatch=None) -> MCPServer:
+                 dispatch=None, responder_key_sha256: str = "") -> MCPServer:
     server = MCPServer(name="83rr-control", instructions=INSTRUCTIONS)
 
     def via() -> str:
-        return _via(pod_key_sha256)
+        return _via(pod_key_sha256, responder_key_sha256)
 
     async def read(fn, *args) -> dict:
         try:
@@ -293,8 +305,10 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
             "blocked (the target refused with 400/401/403/404), last_error, pending and held "
             "incident ids, last_fire (with its full text), recent_fires, recent_decisions "
             "(newest first: pending, would fire, fired, held, skipped, each with its reason; "
-            "decisions: how many, default 30) and handled (incident id -> sent / would_send / "
-            "held). intake shows the live ntfy stream and the last offer. Read-only."))
+            "decisions: how many, default 30), responder_fixes (the Alert responder's restarts "
+            "and syncs in the last 24 h from the audit log: audit_id, app, action, result, "
+            "reason; check each against its incident's FIX: note and the app's health) and "
+            "handled (incident id -> sent / would_send / held). intake shows the live ntfy stream and the last offer. Read-only."))
 
     # ---- alert triage ---------------------------------------------------------
 
@@ -385,6 +399,8 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
     async def call(method: str, path: str, body: dict | None = None,
                    params: dict | None = None) -> tuple[int, Any]:
         email = current_email()
+        if method != "GET" and via() == RESPONDER_VIA and not RESPONDER_WRITE.fullmatch(path):
+            raise ToolError("the Alert responder may only read, triage, restart or sync")
         raw = json.dumps(body, sort_keys=True).encode() if body is not None else b""
         try:
             return await anyio.to_thread.run_sync(
@@ -397,7 +413,13 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
                   ) -> dict[str, Any]:
         if not NAME.match(app or "") or action not in ACTIONS:
             raise ToolError("unknown app or action")
-        body: dict = {"reason": f"[{via()}] {reason or ''}".strip()[:500]}
+        who = via()
+        if who == RESPONDER_VIA and action not in ("restart", "sync"):
+            raise ToolError("the Alert responder may only restart or sync")
+        body: dict = {"reason": f"[{who}] {reason or ''}".strip()[:500]}
+        if who == RESPONDER_VIA:
+            # Signed with the body: control-actions applies the responder's limits to it.
+            body["agent"] = RESPONDER_VIA
         if revision_id is not None:
             body["revision_id"] = revision_id
         status, data_ = await call("POST", f"/v1/actions/{app}/{action}", body)
@@ -478,7 +500,8 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
           actions: ActionsClient, *, engine=None, identity_fetcher=None,
           ntfy: NtfyReader | None = None, agent_key_sha256: str | None = None,
           agent_email: str | None = None, incidents: IncidentBoard | None = None,
-          pod_key_sha256: str | None = None, dispatch=None):
+          pod_key_sha256: str | None = None, dispatch=None,
+          responder_key_sha256: str | None = None):
     """Mount /mcp and its authorization server on `app`; None when sign-in isn't configured."""
     if not cfg.configured or _env("CONTROL_MCP_ENABLED", "true").lower() == "false":
         log.info("MCP connector off (Google sign-in not configured)")
@@ -492,6 +515,8 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         "CONTROL_MCP_AGENT_KEY_SHA256")
     pod_hash = pod_key_sha256 if pod_key_sha256 is not None else _env(
         "CONTROL_MCP_POD_KEY_SHA256")
+    responder_hash = responder_key_sha256 if responder_key_sha256 is not None else _env(
+        "CONTROL_MCP_RESPONDER_KEY_SHA256")
     email = (agent_email or _env("CONTROL_MCP_AGENT_EMAIL")
              or (cfg.allowed_emails[0] if cfg.allowed_emails else "")).lower()
     config = OAuthConfig(
@@ -502,8 +527,8 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         google_redirect_uri=_env("CONTROL_MCP_GOOGLE_REDIRECT_URI", f"{public}/auth/callback"),
         state_secret=cfg.session_secret.decode(),
         is_allowed=cfg.email_allowed,
-        api_key_verifier=(agent_key_verifier(key_hash, email, pod_hash)
-                          if key_hash or pod_hash else None),
+        api_key_verifier=(agent_key_verifier(key_hash, email, pod_hash, responder_hash)
+                          if key_hash or pod_hash or responder_hash else None),
         scope="control",
         token_prefix="ctl",
         identity_fetcher=identity_fetcher,
@@ -513,5 +538,5 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         engine = create_engine(f"sqlite:///{db}")
     store = OAuthStore(engine, table_prefix="mcp_oauth_")
     server = build_server(dashboard, data, actions, ntfy, tz, incidents, pod_hash,
-                          dispatch=dispatch)
+                          dispatch=dispatch, responder_key_sha256=responder_hash)
     return mount_mcp(app, server, config, store)

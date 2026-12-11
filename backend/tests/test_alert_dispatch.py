@@ -53,6 +53,7 @@ def rec(*a, **kw):
     # the end-to-end test marker always counts
     (rec("a", 10, "[dispatch-test] Alert dispatcher dry run", 4), True),
     (rec("a", 10, "[dispatch-test] low priority", 2, ["deploy-noise"]), True),
+    (rec("a", 10, "[dispatch-test-fix] Alert responder fix path", 4), True),
 ])
 def test_candidate_filter(alert, want):
     assert is_candidate(alert) is want
