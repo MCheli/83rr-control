@@ -77,6 +77,10 @@ for (const [label, vp, path, act] of shots) {
   const file = join(OUT, process.env[`NAME_${label.replace(/-/g, '_')}`] || `${PREFIX}-${label}.png`)
   await page.screenshot({ path: file })
   console.log(label, JSON.stringify(state), errors.length ? `ERRORS: ${errors.slice(0, 3).join(' | ')}` : 'no errors', file)
+  if (errors.some((e) => !e.startsWith('Failed to load resource'))) {
+    console.log('FAIL: errors on the page')
+    failed = true
+  }
   if (label === 'kiosk-privacy' && state.names.length) {
     console.log('FAIL: names shown in privacy mode')
     failed = true
