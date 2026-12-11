@@ -26,10 +26,12 @@ const active = (to: string) => (to === '/sessions' ? route.path === '/sessions' 
         <h1 class="text-[22px] font-semibold tracking-tight">{{ title }}</h1>
         <p v-if="intro" class="max-w-3xl text-[13px] text-muted">{{ intro }}</p>
       </div>
-      <div v-if="signedIn" class="ml-auto flex items-center gap-2">
+      <!-- min-w-0 on both: on a phone this row wraps under the title and the headline truncates to the
+           screen instead of pushing the page wider than it (which let iOS pan and zoom the whole page). -->
+      <div v-if="signedIn" class="ml-auto flex min-w-0 max-w-full items-center gap-2">
         <NuxtLink
           to="/sessions"
-          class="flex max-w-[360px] items-center gap-2 rounded-full border px-3 py-1 text-[12px] font-medium"
+          class="flex min-w-0 max-w-[360px] items-center gap-2 rounded-full border px-3 py-1 text-[12px] font-medium"
           :class="`tone-${status === 'error' && !state ? 'bad' : levelTone(head.level)}`"
           style="border-color: color-mix(in srgb, var(--tone) 35%, transparent); background: color-mix(in srgb, var(--tone) 10%, transparent); color: var(--tone)"
           :title="head.text"
