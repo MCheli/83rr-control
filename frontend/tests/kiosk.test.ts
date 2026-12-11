@@ -1,7 +1,7 @@
 // Unit tests for the kiosk URL and view (node --test; Node strips the TypeScript types). Rings: tests/rings.test.ts.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { initialView, isKiosk } from '../utils/mapView.ts'
+import { initialView, isKiosk } from '../app/utils/mapView.ts'
 
 test('?kiosk=1 (or true) turns the kiosk page on, anything else leaves it off', () => {
   assert.equal(isKiosk('1'), true)

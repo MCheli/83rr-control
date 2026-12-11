@@ -27,10 +27,13 @@ if (!buildId) fail('index.html has no app.buildId')
 if (!existsSync(latestFile)) fail('missing _nuxt/builds/latest.json (Nuxt app manifest)')
 if (JSON.parse(readFileSync(latestFile, 'utf8')).id !== buildId) fail('builds/latest.json id differs from index.html buildId')
 
-// Route paths live in the router chunk; each tab must be routable for deep links.
+// Route paths live in the router chunk (`path:"/apps"`); each tab must be routable for deep links. The
+// minifier picks the quote: Vite 8 / Rolldown (Nuxt 4) writes template literals (path:`/apps`), older
+// builds double quotes.
 const js = assets.filter((f) => f.endsWith('.js')).map((f) => readFileSync(new URL(f, assetDir), 'utf8')).join('\n')
 const routes = ['/overview', '/apps', '/apps/:name()', '/deploys', '/alerts', '/infrastructure', '/uptime', '/security', '/backups', '/logs', '/activity', '/mobile']
-const missing = routes.filter((r) => !js.includes(`"${r}"`))
+const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+const missing = routes.filter((r) => !new RegExp('path:\\s*(["\'`])' + escape(r) + '\\1').test(js))
 if (missing.length) fail(`routes missing from the bundle: ${missing.join(', ')}`)
 
 // Home Screen web app: index.html links the manifest and touch icon; the manifest opens the phone

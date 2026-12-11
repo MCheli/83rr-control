@@ -182,11 +182,11 @@ healthy, and the namespaces alerts named). It fades between stops (12 s
 each), and the camera keeps the namespace centred in the part of the screen
 the panel leaves free. It uses what the page already fetches (`/api/map`,
 `/api/deploys`, `/api/alerts/incidents`); phones don't show it. The
-descriptions live in `frontend/utils/namespaceDescriptions.ts` (every
+descriptions live in `frontend/app/utils/namespaceDescriptions.ts` (every
 namespace on the server; a new one gets a generic line until it is added
 there) and also show in the pod details panel.
 
-**How the tour picks stops** (`frontend/utils/tour.ts`, unit tested in
+**How the tour picks stops** (`frontend/app/utils/tour.ts`, unit tested in
 `tests/tour.test.ts`; more in [`docs/map-3d-tour.md`](docs/map-3d-tour.md)). Every fifth stop is the overview, and every other
 overview the host stop, as before. The other stops go mostly to what is
 active: namespaces with failing or not-ready pods, alerts in the last 24 h,
@@ -426,7 +426,7 @@ cold boot doesn't stop on an error page:
 
 ### Frontend layout
 
-Nuxt 3 pages in `frontend/pages/`, the shell in `layouts/default.vue`,
+Nuxt 4 pages in `frontend/app/pages/` (paths below are under `frontend/app/`), the shell in `layouts/default.vue`,
 Tailwind v4 design tokens in `assets/main.css` (Inter and JetBrains Mono are
 bundled; no font CDN), uPlot for time series, Lucide icons.
 
@@ -476,7 +476,7 @@ browser ──▶ NodePort 30220 ──▶ control-page pod (FastAPI, uvicorn, u
 - `backend/app/views.py`: pure transforms from raw JSON to API payloads.
 - `backend/app/dashboard.py`: combines them; `backend/app/main.py`: routes,
   and serves the generated Nuxt site.
-- `frontend/`: Nuxt 3, `ssr: false`, `nuxt generate` → `.output/public`,
+- `frontend/`: Nuxt 4 (source in `frontend/app/`), `ssr: false`, `nuxt generate` → `.output/public`,
   copied into the image as `/app/static`.
 
 One container image, `ghcr.io/mcheli/83rr-control`, published by GitHub
@@ -684,7 +684,7 @@ button, and the Mac mini's own health. It replaced the separate dispatch.ops sit
 - **Masked twice.** session-dispatch redacts credentials; the backend masks again (tokens, keys,
   auth headers, `password=`-style assignments, URL passwords) before anything reaches the browser.
 - Polls every 5 s while a Sessions page is open and visible; one session's detail every 5 s while
-  it runs. Logic: `frontend/utils/sessions.ts` (tests in `frontend/tests/sessions.test.ts`,
+  it runs. Logic: `frontend/app/utils/sessions.ts` (tests in `frontend/tests/sessions.test.ts`,
   `backend/tests/test_sessions.py`). Screenshots with synthetic data:
   [docs/screenshots/sessions](docs/screenshots/sessions/README.md).
 

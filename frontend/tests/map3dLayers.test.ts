@@ -1,9 +1,9 @@
 // Unit tests for the 3D map's host and network layers (utils/map3dHost.ts, utils/map3dNetwork.ts; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { CPU_SOCKETS, FRONT_BAY, SLAB_MARGIN, bayLights, cpuLayout, diskTone, edacErrors, hostLines, logLevel, memorySplit, slabLayout, stickFill, upsState } from '../utils/map3dHost.ts'
-import { CLOUD_UNDER, CLOUD_Y, LAN_MAX_GAP, LAN_MIN_GAP, LAN_PAD_R, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, lanSide, lanSpan, netScene, onRing, particleCounts, ringAt } from '../utils/map3dNetwork.ts'
-import { padLayout } from '../utils/map3dAgents.ts'
+import { CPU_SOCKETS, FRONT_BAY, SLAB_MARGIN, bayLights, cpuLayout, diskTone, edacErrors, hostLines, logLevel, memorySplit, slabLayout, stickFill, upsState } from '../app/utils/map3dHost.ts'
+import { CLOUD_UNDER, CLOUD_Y, LAN_MAX_GAP, LAN_MIN_GAP, LAN_PAD_R, PARTICLE_CAP, PARTICLE_CAP_LITE, busiestRoutes, lanSide, lanSpan, netScene, onRing, particleCounts, ringAt } from '../app/utils/map3dNetwork.ts'
+import { padLayout } from '../app/utils/map3dAgents.ts'
 
 const slab = slabLayout(40, 30)
 

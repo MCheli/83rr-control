@@ -1,7 +1,7 @@
 // Unit tests for the Front door panel helpers (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { bars, countryName, flag, frontDoorUnavailable, share } from '../utils/frontDoor.ts'
+import { bars, countryName, flag, frontDoorUnavailable, share } from '../app/utils/frontDoor.ts'
 
 test('flags and country names, including Cloudflare special codes', () => {
   assert.equal(flag('us'), '🇺🇸')

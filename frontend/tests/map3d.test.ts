@@ -1,7 +1,7 @@
 // Unit tests for the cluster map's 2D/3D view choice and the 3D layout helpers (node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { initialView, isPhone, viewQuery } from '../utils/mapView.ts'
+import { initialView, isPhone, viewQuery } from '../app/utils/mapView.ts'
 import {
   HEIGHT_MAX,
   HEIGHT_MIN,
@@ -12,7 +12,7 @@ import {
   rayColumn,
   sortNamespaces,
   worldLayout,
-} from '../utils/map3d.ts'
+} from '../app/utils/map3d.ts'
 
 const pod = (name: string, extra: Record<string, unknown> = {}) => ({ uid: name, name, health: 'ok', memory_bytes: 1e8, ...extra })
 const ns = (name: string, n: number, extra: Record<string, unknown> = {}) => ({

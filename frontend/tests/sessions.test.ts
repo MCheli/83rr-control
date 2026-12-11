@@ -24,7 +24,7 @@ import {
   sessionsPath,
   verdict,
   type SessionsState,
-} from '../utils/sessions.ts'
+} from '../app/utils/sessions.ts'
 
 const S: SessionsState = JSON.parse(readFileSync(new URL('./fixtures/sessions-state.json', import.meta.url), 'utf8'))
 

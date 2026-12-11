@@ -40,7 +40,7 @@ import {
   topWithin,
   type Agent,
   type Columns,
-} from '../utils/map3dAgents.ts'
+} from '../app/utils/map3dAgents.ts'
 
 const NOW = Date.parse('2026-12-11T12:00:00Z')
 const iso = (minAgo: number) => new Date(NOW - minAgo * 60_000).toISOString()
