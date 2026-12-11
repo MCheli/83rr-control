@@ -10,13 +10,17 @@ Sign-in is the shared mcp_oauth module (app/vendor/mcp_oauth, MCheli/mcp-oauth
 v0.1.1): Google, the same allowlist as the page (CONTROL_ALLOWED_EMAILS), tokens
 in SQLite on the history volume. The page's own /auth/callback hands MCP
 sign-ins to it first (auth.py). One agent key (CONTROL_MCP_AGENT_KEY_SHA256, the
-key itself is in 1Password) lets scripts call /mcp as CONTROL_MCP_AGENT_EMAIL.
+key itself is in 1Password) lets scripts call /mcp as CONTROL_MCP_AGENT_EMAIL. A
+second key (CONTROL_MCP_POD_KEY_SHA256) is for the Claude Code pods on the home
+k3s cluster: same email and tools, but the audit trail names the caller
+"agent-pod" instead of "MCP agent key". Either hash unset = that key is off.
 
 Configuration: CONTROL_MCP_PUBLIC_URL (https://control.markcheli.com),
 CONTROL_MCP_GOOGLE_REDIRECT_URI (<public>/auth/callback), CONTROL_MCP_DB
 (/var/lib/control/mcp_oauth.db), CONTROL_MCP_AGENT_KEY_SHA256,
-CONTROL_MCP_AGENT_EMAIL, CONTROL_TZ (America/New_York). /mcp is mounted only
-when Google sign-in is configured (auth.py AuthSettings.configured).
+CONTROL_MCP_POD_KEY_SHA256 (SHA-256 hex of the pod key), CONTROL_MCP_AGENT_EMAIL,
+CONTROL_TZ (America/New_York). /mcp is mounted only when Google sign-in
+is configured (auth.py AuthSettings.configured).
 """
 
 import hashlib
@@ -88,32 +92,52 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
-def agent_key_verifier(key_sha256: str, email: str):
-    """api_key_verifier for the one agent key: its SHA-256 hex -> email."""
-    want = key_sha256.strip().lower()
+POD_VIA = "agent-pod"
+
+
+def _sha256_matches(token: str, want: str) -> bool:
+    want = (want or "").strip().lower()
+    if not want or not token:
+        return False
+    return hmac.compare_digest(hashlib.sha256(token.encode()).hexdigest(), want)
+
+
+def agent_key_verifier(key_sha256: str, email: str, pod_key_sha256: str = ""):
+    """api_key_verifier for the agent key and the k3s pod key (SHA-256 hex each) -> email.
+
+    Both keys act as the same email; _via tells them apart in the audit trail. An empty
+    hash turns that key off. Both comparisons always run (constant time).
+    """
 
     def verify(token: str) -> str | None:
-        if not want or not email or not token:
+        if not email or not token:
             return None
-        got = hashlib.sha256(token.encode()).hexdigest()
-        return email if hmac.compare_digest(got, want) else None
+        agent = _sha256_matches(token, key_sha256)
+        pod = _sha256_matches(token, pod_key_sha256)
+        return email if (agent | pod) else None
 
     return verify
 
 
-def _via() -> str:
+def _via(pod_key_sha256: str = "") -> str:
+    """How the caller is connected, for the audit trail: agent-pod, MCP agent key or
+    MCP (<client>)."""
     tok = current_token()
     if tok is None:
         return "MCP"
     if tok.via == "api_key":
-        return "MCP agent key"
+        return POD_VIA if _sha256_matches(tok.token, pod_key_sha256) else "MCP agent key"
     return f"MCP ({tok.client_name or tok.client_id or 'connector'})"[:80]
 
 
 def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
                  ntfy: NtfyReader | None, tz: ZoneInfo,
-                 incidents: IncidentBoard | None = None) -> MCPServer:
+                 incidents: IncidentBoard | None = None, pod_key_sha256: str = ""
+                 ) -> MCPServer:
     server = MCPServer(name="83rr-control", instructions=INSTRUCTIONS)
+
+    def via() -> str:
+        return _via(pod_key_sha256)
 
     async def read(fn, *args) -> dict:
         try:
@@ -290,10 +314,10 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
         async def alerts_triage_set(incident_id: str, status: str, note: str | None = None
                                     ) -> dict[str, Any]:
             email = current_email()
-            via = _via()
+            via_ = via()
             try:
                 return await anyio.to_thread.run_sync(
-                    lambda: incidents.set(email, incident_id, status, note, via, max_days))
+                    lambda: incidents.set(email, incident_id, status, note, via_, max_days))
             except TriageError as exc:
                 raise ToolError(f"{exc.detail} (HTTP {exc.http})") from exc
 
@@ -346,7 +370,7 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
                   ) -> dict[str, Any]:
         if not NAME.match(app or "") or action not in ACTIONS:
             raise ToolError("unknown app or action")
-        body: dict = {"reason": f"[{_via()}] {reason or ''}".strip()[:500]}
+        body: dict = {"reason": f"[{via()}] {reason or ''}".strip()[:500]}
         if revision_id is not None:
             body["revision_id"] = revision_id
         status, data_ = await call("POST", f"/v1/actions/{app}/{action}", body)
@@ -355,7 +379,7 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
 
     # UniFi (unifi_*) and Cloudflare (cloudflare_*): reads, previews and applies, all
     # through the action service, which alone holds their credentials (mcp_net.py).
-    mcp_net.register(server, call, _via)
+    mcp_net.register(server, call, via)
 
     @server.tool(annotations=READ)
     async def control_actions_catalog() -> dict[str, Any]:
@@ -426,7 +450,8 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
 def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings,
           actions: ActionsClient, *, engine=None, identity_fetcher=None,
           ntfy: NtfyReader | None = None, agent_key_sha256: str | None = None,
-          agent_email: str | None = None, incidents: IncidentBoard | None = None):
+          agent_email: str | None = None, incidents: IncidentBoard | None = None,
+          pod_key_sha256: str | None = None):
     """Mount /mcp and its authorization server on `app`; None when sign-in isn't configured."""
     if not cfg.configured or _env("CONTROL_MCP_ENABLED", "true").lower() == "false":
         log.info("MCP connector off (Google sign-in not configured)")
@@ -438,6 +463,8 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
                           token=dashboard.settings.ntfy_token)
     key_hash = agent_key_sha256 if agent_key_sha256 is not None else _env(
         "CONTROL_MCP_AGENT_KEY_SHA256")
+    pod_hash = pod_key_sha256 if pod_key_sha256 is not None else _env(
+        "CONTROL_MCP_POD_KEY_SHA256")
     email = (agent_email or _env("CONTROL_MCP_AGENT_EMAIL")
              or (cfg.allowed_emails[0] if cfg.allowed_emails else "")).lower()
     config = OAuthConfig(
@@ -448,7 +475,8 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         google_redirect_uri=_env("CONTROL_MCP_GOOGLE_REDIRECT_URI", f"{public}/auth/callback"),
         state_secret=cfg.session_secret.decode(),
         is_allowed=cfg.email_allowed,
-        api_key_verifier=agent_key_verifier(key_hash, email) if key_hash else None,
+        api_key_verifier=(agent_key_verifier(key_hash, email, pod_hash)
+                          if key_hash or pod_hash else None),
         scope="control",
         token_prefix="ctl",
         identity_fetcher=identity_fetcher,
@@ -457,5 +485,5 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         db = _env("CONTROL_MCP_DB", "/var/lib/control/mcp_oauth.db")
         engine = create_engine(f"sqlite:///{db}")
     store = OAuthStore(engine, table_prefix="mcp_oauth_")
-    server = build_server(dashboard, data, actions, ntfy, tz, incidents)
+    server = build_server(dashboard, data, actions, ntfy, tz, incidents, pod_hash)
     return mount_mcp(app, server, config, store)

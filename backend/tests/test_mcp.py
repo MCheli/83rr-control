@@ -25,6 +25,7 @@ CLAUDE = "https://claude.ai/api/mcp/auth_callback"
 EMAIL = "mark@example.com"
 SIGNING = b"actions-signing-secret"
 AGENT_KEY = "ctl_agent_" + "k" * 40
+POD_KEY = "ctl_pod_" + "p" * 40
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 
 READ_TOOLS = {
@@ -97,8 +98,7 @@ async def fake_google(code, _config):
             "g-other": {"sub": "2", "email": "x@example.com", "email_verified": True}}[code]
 
 
-@pytest.fixture
-def env():
+def _env(pod_key: str | None):
     cfg = AuthSettings(client_id="cid", client_secret="cs", allowed_emails=(EMAIL,),
                        session_secret=b"s" * 40, redirect_uri="https://server.test/auth/callback",
                        cookie_secure=False)
@@ -116,10 +116,21 @@ def env():
         engine=engine, identity_fetcher=fake_google, ntfy=ntfy,
         agent_key_sha256=hashlib.sha256(AGENT_KEY.encode()).hexdigest(), agent_email=EMAIL,
         incidents=app.state.incidents,
+        pod_key_sha256=hashlib.sha256(pod_key.encode()).hexdigest() if pod_key else "",
     )
     assert mount is not None
     with TestClient(app, base_url=BASE, follow_redirects=False) as client:
         yield client, actions
+
+
+@pytest.fixture
+def env():
+    yield from _env(POD_KEY)
+
+
+@pytest.fixture
+def env_no_pod():
+    yield from _env(None)
 
 
 def rpc(client, method, params=None, token=AGENT_KEY):
@@ -225,6 +236,38 @@ def test_wrong_key_refused(env):
     client, _ = env
     r = rpc(client, "tools/list", token="nope")
     assert r.status_code == 401
+
+
+def test_pod_key_reads_and_writes_audited_as_agent_pod(env):
+    client, actions = env
+    out = payload(call(client, "control_summary", token=POD_KEY))
+    assert {"apps", "pods", "host", "alerts"} <= set(out)
+    payload(call(client, "control_sync", app="tasks-demo", reason="pod test", token=POD_KEY))
+    method, path, user, body = actions.calls[-1]
+    assert (method, path, user) == ("POST", "/v1/actions/tasks-demo/sync", EMAIL)
+    assert body == {"reason": "[agent-pod] pod test"}
+    payload(call(client, "alerts_triage_set", token=POD_KEY, incident_id="a1",
+                 status="investigating", note="checking from a pod"))
+    body = [c for c in actions.calls if c[0] == "POST"][-1][3]
+    assert body["via"] == "agent-pod" and body["reason"].startswith("[agent-pod] ")
+    payload(call(client, "unifi_change_preview", token=POD_KEY, resource="device",
+                 operation="restart", id="ap-1", reason="AP stuck"))
+    assert actions.calls[-1][3]["reason"] == "[agent-pod] AP stuck"
+    # The agent key still says so.
+    payload(call(client, "control_sync", app="tasks-demo", reason="t"))
+    assert actions.calls[-1][3] == {"reason": "[MCP agent key] t"}
+
+
+def test_wrong_pod_key_refused(env):
+    client, _ = env
+    assert rpc(client, "tools/list", token=POD_KEY + "x").status_code == 401
+    assert rpc(client, "tools/list", token=POD_KEY[:-1]).status_code == 401
+
+
+def test_pod_key_off_when_unset(env_no_pod):
+    client, _ = env_no_pod
+    assert rpc(client, "tools/list", token=POD_KEY).status_code == 401
+    assert rpc(client, "tools/list").status_code == 200
 
 
 def test_metadata_points_at_public_host(env):
@@ -431,6 +474,11 @@ def test_agent_key_verifier():
     assert verify("abc") == EMAIL
     assert verify("abd") is None
     assert mcp_server.agent_key_verifier("", EMAIL)("abc") is None
+    both = mcp_server.agent_key_verifier(hashlib.sha256(b"abc").hexdigest(), EMAIL,
+                                         hashlib.sha256(b"pod").hexdigest())
+    assert both("abc") == EMAIL and both("pod") == EMAIL and both("pox") is None
+    pod_only = mcp_server.agent_key_verifier("", EMAIL, hashlib.sha256(b"pod").hexdigest())
+    assert pod_only("pod") == EMAIL and pod_only("abc") is None and pod_only("") is None
 
 
 def test_ntfy_since_formats():
