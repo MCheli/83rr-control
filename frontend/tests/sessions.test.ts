@@ -9,8 +9,10 @@ import {
   checkScore,
   filterEvents,
   filterSessions,
+  followupText,
   isK3s,
   latestRun,
+  needsAttention,
   phaseBadge,
   problems,
   runOutcome,
@@ -42,13 +44,19 @@ test('signed in: the overview and a checked session name', () => {
 
 test('sessions: live first, then newest first', () => {
   const names = sessionRows(S).map((r) => r.name)
-  assert.deepEqual(names, ['demo-working-1211', 'demo-blocked-1211', 'demo-done-1211', 'perm-check-20261211-110000', 'demo-old-1210', 'demo-stopped-1210'])
+  // live, then blocked ones that need someone, then newest first (a resolved blocked session sorts by time)
+  assert.deepEqual(names, ['demo-working-1211', 'demo-blocked-1211', 'demo-done-1211', 'perm-check-20261211-110000', 'demo-resolved-1210', 'demo-old-1210', 'demo-stopped-1210'])
   assert.deepEqual(sessionRows(null), [])
 })
 
 test('state words and badges', () => {
   assert.equal(sessionPhase({ state: 'working' }), 'running')
-  assert.equal(sessionPhase({ state: 'blocked' }), 'waiting')
+  assert.equal(sessionPhase({ state: 'blocked' }), 'blocked')
+  assert.equal(sessionPhase({ state: 'blocked', followup: { item: 1, status: 'open' } }), 'blocked')
+  assert.equal(sessionPhase({ state: 'blocked', followup: { item: 1, status: 'done' } }), 'resolved')
+  assert.equal(sessionPhase({ state: 'waiting' }), 'waiting')
+  assert.deepEqual(phaseBadge({ state: 'blocked' }), { label: 'Blocked', tone: 'bad', live: false })
+  assert.deepEqual(phaseBadge({ state: 'blocked', followup: { item: 1, status: 'done' } }), { label: 'Resolved', tone: 'muted', live: false })
   assert.equal(sessionPhase({ state: 'done' }), 'finished')
   assert.equal(sessionPhase({ state: 'gone' }), 'ended')
   assert.equal(sessionPhase({}), 'unknown')
@@ -59,8 +67,9 @@ test('state words and badges', () => {
 test('filters and search', () => {
   const rows = sessionRows(S)
   assert.equal(filterSessions(rows, 'running', '').length, 1)
-  assert.equal(filterSessions(rows, 'waiting', '').length, 1)
-  assert.equal(filterSessions(rows, 'finished', '').length, 3)
+  assert.equal(filterSessions(rows, 'waiting', '').length, 0)
+  assert.deepEqual(filterSessions(rows, 'blocked', '').map((r) => r.name), ['demo-blocked-1211'])
+  assert.equal(filterSessions(rows, 'finished', '').length, 4)
   assert.equal(filterSessions(rows, 'checks', '').length, 1)
   assert.deepEqual(filterSessions(rows, 'all', 'demo-api').map((r) => r.name), ['demo-working-1211'])
   assert.deepEqual(filterSessions(rows, 'all', 'T-0001').map((r) => r.name), ['demo-working-1211'])
@@ -145,4 +154,16 @@ test('one session: facts merged from the row, status and detail; activity filter
   assert.equal(filterEvents(ev, 'said').length, 1)
   // Before the detail arrives the list row alone still gives the basics.
   assert.equal(Object.fromEntries(sessionFacts(row, null, { stamp: () => 'T', ago: () => 'A' }).facts).Repo, 'demo-api')
+})
+
+test('blocked sessions: not running, counted as needing someone until their follow-up is done', () => {
+  const rows = sessionRows(S)
+  assert.deepEqual(rows.filter(needsAttention).map((r) => r.name), ['demo-blocked-1211'])
+  assert.equal(rows.filter((r) => sessionPhase(r) === 'running').length, 1)
+  const byName = Object.fromEntries(rows.map((r) => [r.name, r]))
+  assert.equal(followupText(byName['demo-blocked-1211']), 'Tasks #901, open')
+  assert.equal(followupText(byName['demo-resolved-1210']), 'Tasks #900, done: Superseded by demo-done-1211')
+  assert.equal(followupText({ state: 'blocked' }), 'No follow-up filed yet')
+  assert.equal(followupText({ state: 'working', followup: { item: 3, status: 'open' } }), '')
+  assert.equal(followupText({ state: 'blocked', followup: { item: 4, status: 'in_progress' } }), 'Tasks #4, in progress')
 })
