@@ -723,8 +723,8 @@ So Mark can see what each alert actually was. `backend/app/incidents.py`.
 
 ## Alert dispatcher (alerts → Claude)
 
-Real alerts reach Claude's "Alert responder" routine within about two minutes, not
-only Mark's phone (Dec 11 2026). Two halves, so the routine token lives only where
+Real alerts reach a Claude "Alert responder" within about two minutes, not only
+Mark's phone (Dec 11 2026). Two halves, so the fire target's token lives only where
 the one outbound call is made:
 
 ```
@@ -734,11 +734,24 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
                           ▼   (HMAC-signed as "alert-dispatcher", accepted on that path only)
                          control-actions (actions/app/dispatch.py, SQLite next to the audit log)
                           triage check, debounce, recovery skip, caps, batching
-                          ├─ POST api.anthropic.com/v1/claude_code/routines/{id}/fire  {"text": …}
-                          ├─ triage → investigating ("Sent to Claude (Alert responder) at …, run …")
+                          ├─ FIRE_TARGET=bus: POST session-dispatch-responder.session-dispatch:8002
+                          │    /v1/alert-responder {"key", "alerts"} → one k3s pod session (agents)
+                          │  FIRE_TARGET=routine: POST api.anthropic.com/v1/claude_code/routines/{id}/fire
+                          ├─ triage → investigating ("Sent to Claude (Alert responder) at …, run: k3s pod session alert-…")
                           └─ ntfy notice (priority 3, tag alert-dispatch) when held or failing
 ```
 
+- **Fire target** (`FIRE_TARGET`, `bus` in the cluster): Session dispatch's alert
+  responder trigger (MCheli/session-dispatch `app/responder.py`, README "Alert
+  responder trigger") starts one Claude Code session as a k3s Job in `agents`. The
+  prompt, backend (claude), model, no repo, no browser and a 30-minute deadline are
+  fixed there; this service sends only the fire text and a 16-hex idempotency key,
+  with a dedicated token (Secret `control-actions-alert-bus`, key `ALERT_BUS_TOKEN`;
+  the same value is `session-dispatch/alert-responder`), and only control-actions
+  reaches that port (NetworkPolicies on both sides). control-actions has no
+  Kubernetes RBAC for it. The session is `alert-<key>`; the triage note and the
+  Alerts tab link name it (`/sessions/alert-<key>`). `routine` (the Claude routine
+  fire API) stays as the alternative.
 - **Intake**: one long-lived ntfy JSON stream (`/homelab/json?since=<last id>`, the
   claude-reader token), reconnecting with backoff; each push is written to the
   history store at once.
@@ -760,11 +773,15 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
 - **Errors**: 5xx and connection failures retried 3 times (2 s, 6 s); 429 waits for
   `Retry-After`; 400/401/403/404 stop firing (incidents stay open) until the
   routine credentials change or 6 h pass, with one "Alert dispatch failing: HTTP
-  <code>" notice per 6 h. A timeout after the request went out (or a restart in the
-  middle of a fire) counts as sent: the API has no idempotency, so it never resends.
-- **Dry run**: without the Secret `control-actions-alert-routine` (keys
-  `ROUTINE_ID`, `ROUTINE_TOKEN`, optional) the same decisions are recorded as
-  "would fire" and nothing is called; triage is left alone.
+  <code>" notice per 6 h. For the bus a 429 means the Claude session cap is full.
+  A bus start that timed out is retried with the same key (the trigger returns the
+  session it already started); after the last try it counts as sent. The routine API
+  has no idempotency, so a timeout after its request went out (or, for both, a
+  restart in the middle of a fire) counts as sent and is never resent.
+- **Dry run**: without the chosen target's token (bus: `ALERT_BUS_TOKEN` from the
+  optional Secret `control-actions-alert-bus`; routine: `ROUTINE_ID` and
+  `ROUTINE_TOKEN` from `control-actions-alert-routine`) the same decisions are
+  recorded as "would fire" and nothing is called; triage is left alone.
 - **Visibility**: `/api/alerts/dispatch` (no sign-in, like the other alert reads) and
   the MCP tool `alerts_dispatch_status`: enabled, dry_run, caps, fires used this
   hour/day, can_fire_now, blocked, last_error, pending/held ids, the last fire with
@@ -774,7 +791,10 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
 | Variable (control-actions) | Default |
 |---|---|
 | `ALERT_DISPATCH_ENABLED` | `false` (the kill switch; the Deployment sets `true`) |
-| `ROUTINE_ID` / `ROUTINE_TOKEN` | from the optional Secret; empty → dry run |
+| `FIRE_TARGET` | `bus` (`routine` is the alternative) |
+| `ALERT_BUS_TOKEN` / `ALERT_BUS_URL` | from the optional Secret; empty → dry run / the trigger's in-cluster URL |
+| `ALERT_DISPATCH_SESSIONS_URL` | `https://server.ops.markcheli.com/sessions` (links to the session) |
+| `ROUTINE_ID` / `ROUTINE_TOKEN` | routine target; from the optional Secret; empty → dry run |
 | `ALERT_DISPATCH_DEBOUNCE_S` / `_PER_INCIDENT_H` | `90` / `6` |
 | `ALERT_DISPATCH_MAX_PER_HOUR` / `_MAX_PER_DAY` / `_MIN_INTERVAL_S` | `4` / `12` / `120` |
 | `ALERT_DISPATCH_MAX_AGE_S` / `_HOLD_NOTICE_S` / `_FAIL_NOTICE_H` | `900` / `1800` / `6` |

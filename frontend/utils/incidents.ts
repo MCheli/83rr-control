@@ -71,8 +71,8 @@ export function dispatchMark(i: Incident): { label: string; tone: string; title:
   const d = i.dispatch
   if (!d) return null
   const when = d.at ? ` at ${d.at}` : ''
-  if (d.state === 'sent') return { label: 'Sent to Claude', tone: 'accent', title: `Sent to the Alert responder routine${when}`, href: d.session_url || null }
-  if (d.state === 'would_send') return { label: 'Would send', tone: 'muted', title: `Dry run: would have gone to Claude${when} (no routine configured yet)`, href: null }
+  if (d.state === 'sent') return { label: 'Sent to Claude', tone: 'accent', title: `Sent to the Alert responder${when}`, href: d.session_url || null }
+  if (d.state === 'would_send') return { label: 'Would send', tone: 'muted', title: `Dry run: would have gone to Claude${when} (no fire target configured yet)`, href: null }
   if (d.state === 'held') return { label: 'Held for Claude', tone: 'warn', title: `Waiting to go to Claude: ${d.reason || 'cap reached'}`, href: null }
   return null
 }
