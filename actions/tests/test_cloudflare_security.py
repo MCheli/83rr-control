@@ -200,6 +200,7 @@ def test_rules_when_permitted(cf, fake_cf):
     assert out["bots"]["bot_fight_mode"] is True
     s = out["settings"]
     assert s["security_level"] == "medium" and s["under_attack_mode"] is False
+    assert s["privacy_pass_support"] == "on"  # not swallowed by the secret redactor
     assert fake_cf.writes == []
 
 

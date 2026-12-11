@@ -602,7 +602,8 @@ class CloudflareSecurity:
                 "under_attack_mode": v.get("security_level") == "under_attack",
                 "browser_integrity_check": v.get("browser_check"),
                 "challenge_passage_seconds": v.get("challenge_ttl"),
-                "privacy_pass": v.get("privacy_pass"),
+                # not "privacy_pass": the redactor treats names ending in "pass" as secrets
+                "privacy_pass_support": v.get("privacy_pass"),
                 "legacy_waf": v.get("waf"), "advanced_ddos": v.get("advanced_ddos"),
                 "ssl": v.get("ssl"), "min_tls_version": v.get("min_tls_version"),
                 "always_use_https": v.get("always_use_https"),
