@@ -28,7 +28,7 @@
 import * as THREE from '../vendor/three/three.module.min.js'
 import { ago, bytes, cores, duration } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
-import { alertCounts, alertLists, alertWhen, columnHeight, cssRgb, rayColumn, recentlyDeployed, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
+import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, recentlyDeployed, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
 import { deployTimes, isLiveDrone, newTour, nextStop } from '~/utils/tour'
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
@@ -799,7 +799,8 @@ function placeLabels() {
   if (!built || !root.value) return
   const w = root.value.clientWidth
   const h = root.value.clientHeight
-  const rank = new Map(stops().map((c, i) => [c, i]))
+  // Most interesting first (failing, not ready, alerted, biggest): the order the old tour used.
+  const rank = new Map(cameraStops(built.clusters, alertsByNs.value).map((c, i) => [c, i]))
   const sel = props.selectedUid ? built.cells.find((c) => c.pod.uid === props.selectedUid)?.cluster : null
   const focusName = trackName.value ?? sel?.ns.name ?? null
   const isFocus = (a: Built['anchors'][number]) => a.c.ns.name === focusName
