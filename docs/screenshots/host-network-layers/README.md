@@ -127,3 +127,56 @@ sample every 5 minutes after a forced GC (26 samples):
 | JS listeners | 52 | 52 | 52 | 52 | 52 | 52 |
 
 Nothing grows over the two hours.
+
+## Capacity-sized drums, live (2026-12-11)
+
+Taken from the deployed site (build `bcf564a6`, origin/main at the time contained #43's merge `9a3e3ac`) on
+2026-12-11 00:52–00:56 UTC with headless Chrome 1920×1080 (Playwright 1.66, Chrome 159, ANGLE/Metal on the Apple
+M6), against live `/api/host3d`. Camera moves after the host stop use `window.__map3dLook`.
+
+| File | What |
+|---|---|
+| `live-host-stop-1920x1080.png` | The tour's own host stop (reached 61 s into the tour) with the R630 info panel and its storage table |
+| `live-host-panel-crop.png` | The info panel alone |
+| `live-drums-closeup-1920x1080.png` | The three drums from behind: `/storage` largest, `/data` mid, `/` smallest, each labelled; UPS and RAID 6/6 |
+| `live-cpu-memory-1920x1080.png` | The front bay: the two CPU chips (56 tiles) and the memory DIMM banks with their labels |
+| `live-overview-1920x1080.png` | A wide overview: slab, drums, the cloud over `edge` with its LAN PORT label, the floor ring |
+| `live-uplink-crop.png` | A crop of the overview around the cloud uplink |
+
+Live labels against `/api/host3d` at the time (decimal units, used = size − available):
+
+| Volume | API size / avail | Label | Panel row |
+|---|---|---|---|
+| `/` | 105.09 GB / 78.20 GB | `/ · 105 GB` · `26.9 GB used · 78.2 GB free · 26 %` | 105 GB · 26.9 GB · 78.2 GB · 26 % |
+| `/data` | 1006.3 GB / 762.6 GB | `/data · 1.01 TB` · `244 GB used · 763 GB free · 24 %` | 1.01 TB · 244 GB · 763 GB · 24 % |
+| `/storage` | 4959.8 GB / 841.8 GB | `/storage · 4.96 TB` · `4.12 TB used · 842 GB free · 83 %` | 4.96 TB · 4.12 TB · 842 GB · 83 % |
+| Total | | | 6.07 TB · 4.39 TB · 1.68 TB · 72 % |
+
+CPU label `56 CORES` (API: 56 cores), memory label `128 GiB` (4 × 32 GiB), `RAID 6/6` (md0 6 of 6 active), `UPS 100 %`.
+No two host/network labels overlap on screen at the host stop, the drum close-up, the front bay or the overview
+(bounding boxes of the labels at opacity > 0.3). They can still cross namespace names and the floor ring's labels
+(e.g. THERMAL PRINTER drawn across the `/data` drum from behind); only the drum, UPS and RAID labels are nudged.
+
+Frame rate: 60 fps (3601 frames in 60 s) at 1920×1080 in this headless Chrome, with a real Metal GPU this time. The
+headless cap is 60, so this says the scene keeps up, not what it costs; headed Chrome on the 100 Hz display measured
+100 fps earlier (above).
+
+## Kiosk soak (2 hours, live, 2026-12-11)
+
+`/?view=3d&kiosk=1` on the live site, headless Chrome 1920×1080, the normal kiosk cycle and auto tour, no mocks,
+00:56–02:57 UTC, one sample every 5 minutes after a forced GC (25 samples):
+
+| | start | +15 min | +30 min | +60 min | +90 min | +120 min | range over the run |
+|---|---|---|---|---|---|---|---|
+| JS heap (MB, CDP) | 8.2 | 9.5 | 9.4 | 8.6 | 9.8 | 9.1 | 8.1–10.1 |
+| live geometries | 26 | 26 | 26 | 26 | 26 | 25 | 25–27 (rings come and go) |
+| shader programs | 20 | 21 | 21 | 21 | 21 | 21 | 20–21 (one more variant at +5 min, then flat) |
+| textures | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| canvases | 1 | 1 | 1 | 1 | 1 | 1 | 1 |
+| DOM nodes (CDP) | 753 | 728 | 777 | 767 | 776 | 775 | 725–785 (varies with the stop) |
+| JS listeners | 49 | 43 | 49 | 49 | 49 | 49 | 43–49 |
+| status line | 6s ago | 5s ago | 5s ago | 5s ago | 0s ago | 1s ago | always fresh, never stale |
+
+No page errors or console errors. One reload: at 02:06:29 UTC the update check picked up a new build (`db1f22a0`,
+manifest 02:04:28 UTC) and reloaded the page; it came back on its own and the samples after it match the ones
+before. No daily reload in the window. Nothing grows over the two hours.
