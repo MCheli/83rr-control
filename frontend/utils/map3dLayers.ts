@@ -35,6 +35,8 @@ import { bytes, rate } from './format.ts'
 import { RIPPLE_REACH } from './ripple.ts'
 import { CLOUD_UNDER, CLOUD_Y, netScene, particleCounts, PARTICLE_CAP, PARTICLE_CAP_LITE, type Arc, type NetScene, type Vec3 } from './map3dNetwork.ts'
 import { PATH_POINTS, laneOf, pathLengths, streetGrid, streetPath } from './map3dStreets.ts'
+import { AgentsLayer } from './map3dAgentsLayer.ts'
+import type { Agent } from './map3dAgents.ts'
 
 const SLAB_VS = `
 varying vec3 vW; varying vec3 vN;
@@ -278,6 +280,12 @@ export interface LayerOptions {
   onData?: (d: LayerData) => void
   /** The floor's ripple uniform (origin x, z and radius), so the ripple shows on the slab too. */
   ripple?: { value: any }
+  /** The agents layer (utils/map3dAgentsLayer.ts): little motion (reduced-motion), privacy mode (no names), the
+   *  picked drone, and its data. */
+  calm?: boolean
+  privacy?: () => boolean
+  selectedAgent?: () => string | null
+  onAgents?: (agents: Agent[], available: boolean) => void
 }
 
 const ease = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))
@@ -285,6 +293,8 @@ const ease = (cur: number, target: number, rate: number, dt: number) => cur + (t
 export class SceneLayers {
   readonly host: any
   readonly net: any
+  /** The drones: Claude Code sessions over the apps they work on. */
+  readonly agents: AgentsLayer
   data: LayerData = { host: null, net: null }
   private T: any
   private scene: any
@@ -547,6 +557,16 @@ export class SceneLayers {
     this.net.add(this.cloud)
     this.mast.visible = this.cloud.visible = false
 
+    this.agents = new AgentsLayer(T, scene, common, root, {
+      lite: opts.lite,
+      calm: !!opts.calm,
+      active: opts.active,
+      privacy: opts.privacy ?? (() => false),
+      selected: opts.selectedAgent ?? (() => null),
+      onData: opts.onAgents,
+      px: this.px,
+    })
+
     if (!opts.lite) {
       this.labelBox = document.createElement('div')
       this.labelBox.className = 'm3-host-labels'
@@ -581,9 +601,11 @@ export class SceneLayers {
   setWorld(world: any) {
     if (world === this.world) return
     this.world = world
-    this.setVisible(this.show.host, this.show.net)
-    if (!world) return
+    this.setVisible(this.show.host, this.show.net, this.show.agents)
+    if (!world) return this.agents.setWorld(null, { x: 0, z: 0 })
     this.slab = slabLayout(world.width, world.height, this.dims)
+    // Drones with no app of their own circle over the slab's centre.
+    this.agents.setWorld(world, { x: 0, z: this.slab.zMid })
     this.layoutHost()
     this.applyHost()
     this.applyNet()
@@ -936,11 +958,12 @@ export class SceneLayers {
   }
 
   // ------------------------------------------------------------------ per frame
-  private show = { host: true, net: true }
-  setVisible(host: boolean, net: boolean) {
-    this.show = { host, net }
+  private show = { host: true, net: true, agents: true }
+  setVisible(host: boolean, net: boolean, agents = this.show.agents) {
+    this.show = { host, net, agents }
     this.host.visible = host && !!this.world
     this.net.visible = net && !!this.world
+    this.agents.setVisible(agents && !!this.world)
   }
 
   /** Ease the values towards the data and place the labels. No allocations. */
@@ -981,6 +1004,7 @@ export class SceneLayers {
       this.cloud.position.y = CLOUD_Y + 0.25 * Math.sin(t * 0.6)
     }
     this.placeLabels(camera, w, h, labelFar)
+    this.agents.update(dt, camera, w, h)
   }
 
   private placeLabels(camera: any, w: number, h: number, labelFar: number) {
@@ -1043,6 +1067,7 @@ export class SceneLayers {
     for (const g of this.geos) g.dispose()
     for (const m of this.mats) m.dispose()
     this.pathTex.dispose()
+    this.agents.dispose()
     this.labelBox?.remove()
     this.labels = []
   }

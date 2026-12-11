@@ -269,6 +269,41 @@ every 60 s, fetched only while the view is drawing):
 ![Kiosk with the host and network layers](docs/screenshots/host-network-layers/kiosk-overview-1920x1080.png)
 ![The tour's host stop](docs/screenshots/host-network-layers/kiosk-host-stop-1920x1080.png)
 
+**Agents layer (drones).** Claude Code sessions on the Mac mini fly over the
+apps they work on as small low-poly quadcopters: a flat body, four arms in an
+X, four translucent spinning rotor discs and a glowing LED underneath
+(`utils/map3dAgents.ts` lays them out, `utils/map3dAgentsLayer.ts` draws them;
+data from `/api/agents3d` every 5 s, only while the view is drawing).
+
+- *Where*: a little above the tallest column of the session's app (its repo
+  mapped to a namespace in `backend/app/agents3d.py` `REPO_APP`, else a
+  namespace with the repo's name). Several drones on one app share a slow
+  orbit ring; sessions in a repo with no app (homelab-k8s, 83rr-poweredge,
+  mac-mini-collector, …) circle over the middle of the slab. They always ease
+  between places.
+- *LED* = state: running blue (the map's accent), waiting amber, blinking
+  slowly (waiting on Mark), finished green, stopped or ended gray. *Tint* of
+  the hull and rotor rims = where it runs: Mac mini silver, k3s teal, cloud
+  violet, a local model orange. *Size* = total tokens (log, 0.7–1.4×; 1×
+  without). *Spin and bob* = how busy (its recent tools, else running steady
+  and waiting slow). A short *beam* drops onto the app when its tool-call count
+  went up since the last poll. Finished, stopped and ended drones *land* on a
+  column top, stop their rotors and fade out over 15 minutes.
+- Name tags over the drones (none in privacy mode; on a phone only the tapped
+  one). Click or tap a drone for its panel: phase, repo, app, where it runs,
+  model, started, last activity, tool calls, tokens, and, signed in, a link to
+  its session page. One kiosk tour stop in five goes to the app with the most
+  drones. The legend has an AGENTS part with its own toggle (remembered; the
+  kiosk always shows it). Reduced motion (not on the kiosk): no orbit, bob,
+  blink, spin or beams.
+- At most 48 drones (16 on a phone); each part is one instanced draw over
+  fixed buffers, so all of them cost four draws and no allocation per poll or
+  frame. Screenshots (synthetic sessions):
+  [`docs/screenshots/agents3d/`](docs/screenshots/agents3d/), made with
+  `node tests/e2e/agents3d-shots.mjs` in `frontend/`.
+
+![Drones in the kiosk view](docs/screenshots/agents3d/agents3d-kiosk-privacy.png)
+
 **Mode cycle.** Alongside the camera tour the kiosk steps through the colour
 modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
 Health, Network, Health, Restarts, Health, Since deploy), in 3D: about 4
@@ -414,6 +449,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
 | `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
 | `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
+| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, when session-dispatch has them, `last_at`, `tool_calls`, `recent_tools`, `tokens` (total), `denied`, `errors`. Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, prompts, reports, task ids, branches or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live sessions plus ones that ended in the last 15 min, at most 48, live first, no `perm-check-*`; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |

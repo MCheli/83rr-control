@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .agents3d import register as register_agents3d
 from .auth import register as register_auth
 from .config import settings
 from .dashboard import Dashboard
@@ -107,6 +108,9 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
 
     # The Sessions section: session-dispatch's status API, signed-in only (sessions_api.py).
     register_sessions(app)
+
+    # The 3D map's agents layer: those sessions as drones, public and minimal (agents3d.py).
+    register_agents3d(app, app.state.dashboard)
 
     # Alert incidents + triage (stored by the action service, so every change is audited).
     app.state.incidents = IncidentBoard(app.state.data, lambda: app.state.actions_client)
