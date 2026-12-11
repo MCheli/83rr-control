@@ -195,7 +195,8 @@ class FakeCloudflare:
                                                                "value": "1.2"},
                             {"id": "security_level", "value": "medium"},
                             {"id": "browser_check", "value": "on"},
-                            {"id": "challenge_ttl", "value": 1800}])
+                            {"id": "challenge_ttl", "value": 1800},
+                            {"id": "privacy_pass", "value": "on"}])
         m = re.match(rf"^/zones/{ZONE_ID}/dns_records(?:/([0-9a-f]{{32}}))?$", path)
         if not m:
             return self.fail(404, 7003, "no route")
