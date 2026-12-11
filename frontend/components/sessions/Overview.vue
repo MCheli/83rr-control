@@ -83,6 +83,7 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
                 <span class="rounded bg-surface-3 px-1.5 py-0.5">{{ basename(r.workdir) || '?' }}</span>
                 <span v-if="r.model" class="rounded bg-surface-3 px-1.5 py-0.5">{{ r.model }}</span>
                 <span v-if="r.permission_mode" class="rounded bg-surface-3 px-1.5 py-0.5">{{ r.permission_mode }}</span>
+                <span v-if="isK3s(r)" class="tone-accent rounded px-1.5 py-0.5 font-medium" style="color: var(--tone); background: color-mix(in srgb, var(--tone) 13%, transparent)">k3s</span>
                 <span v-if="isCheckSession(r)" class="rounded bg-surface-3 px-1.5 py-0.5">permission check</span>
                 <span v-if="r.parent" class="truncate">from {{ r.parent }}</span>
               </div>
@@ -91,7 +92,7 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
           <EmptyState v-else compact title="Nothing is running" :detail="rows.length ? `The last session started ${agoNow(rows[0].at)}.` : 'No sessions yet.'" />
         </Panel>
 
-        <Panel id="all" title="All sessions" :icon="SquareTerminal" :sub="rows.length ? `${rows.length} on the Mac mini, newest first` : null" :status="panelStatus" :error="error">
+        <Panel id="all" title="All sessions" :icon="SquareTerminal" :sub="rows.length ? `${rows.length} (${rows.filter(isK3s).length} on k3s), newest first` : null" :status="panelStatus" :error="error">
           <div class="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
             <button v-for="f in SESSION_FILTERS" :key="f.key" type="button" class="chip" :class="filter === f.key ? 'chip-on' : ''" @click="filter = f.key">
               {{ f.label }} <span class="tnum text-muted">{{ rows.filter(f.match).length }}</span>
@@ -113,6 +114,7 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
                     <NuxtLink :to="`/sessions/${r.name}`" class="block truncate font-mono text-[12.5px] font-medium hover:text-accent" @click.stop>{{ r.name }}</NuxtLink>
                     <div class="flex gap-1.5 text-[11px] text-muted">
                       <span class="sm:hidden">{{ basename(r.workdir) }}</span>
+                      <span v-if="isK3s(r)" class="tone-accent font-medium" style="color: var(--tone)">k3s</span>
                       <span v-if="isCheckSession(r)">check</span>
                       <span v-if="r.stale_state" class="text-warn" :title="`Claude Code's tracker still says ${r.stale_state}`">tracker lags</span>
                     </div>
