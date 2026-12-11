@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from app import signing
 from app.audit import AuditLog
 from app.config import Settings
-from app.dispatch import HEADER, Dispatcher, DispatchSettings, build_text
+from app.dispatch import BUS_URL_DEFAULT, HEADER, Dispatcher, DispatchSettings, build_text
 from app.main import create_app
 
 # Triage records carry the wall-clock set_at, so the fake clock starts at the real now.
@@ -72,7 +72,8 @@ class Ntfy:
 
 
 def settings(**kw) -> DispatchSettings:
-    base = dict(enabled=True, routine_id="trig_test", routine_token="sk-ant-oat01-test",
+    base = dict(enabled=True, fire_target="routine", routine_id="trig_test",
+                routine_token="sk-ant-oat01-test",
                 api_url="https://api.test", ntfy_url="http://ntfy.test", ntfy_token="tk",
                 control_url="https://server.ops.markcheli.com/alerts", tz="America/New_York")
     base.update(kw)
@@ -553,3 +554,200 @@ def test_status_never_shows_the_credentials(make):
     d = make()
     text = json.dumps(d.status())
     assert "sk-ant-oat01-test" not in text and "trig_test" not in text
+
+
+# ---- fire target "bus": Session dispatch's k3s alert responder -----------------
+
+BUS_URL = "http://responder.test:8002/v1/alert-responder"
+BUS_TOKEN = "bus-token-" + "x" * 30
+
+
+class BusAPI:
+    """Stands in for session-dispatch's alert responder trigger (idempotent by key)."""
+
+    def __init__(self, *answers) -> None:
+        self.answers = list(answers)
+        self.requests: list[httpx.Request] = []
+        self.started: set[str] = set()
+
+    def transport(self) -> httpx.MockTransport:
+        def handle(req: httpx.Request):
+            self.requests.append(req)
+            body = json.loads(req.content)
+            ans = self.answers[min(len(self.answers) - 1, len(self.requests) - 1)] \
+                if self.answers else 201
+            name = f"alert-{body['key']}"
+            if isinstance(ans, Exception):
+                self.started.add(name)  # it arrived; the answer was lost
+                raise ans
+            if ans == 201:
+                code = 200 if name in self.started else 201
+                self.started.add(name)
+                return httpx.Response(code, json={"ok": True, "name": name,
+                                                  "job": f"agent-{name}-1"})
+            if ans == 429:
+                return httpx.Response(429, headers={"retry-after": "60"},
+                                      json={"ok": False, "error": "Refused: cap"})
+            return httpx.Response(ans, json={"ok": False, "error": f"nope {ans}"})
+
+        return httpx.MockTransport(handle)
+
+
+@pytest.fixture
+def bus_api() -> BusAPI:
+    return BusAPI()
+
+
+@pytest.fixture
+def make_bus(clock, bus_api, ntfy, tmp_path):
+    sleeps: list[float] = []
+
+    def make(**kw) -> Dispatcher:
+        base = dict(fire_target="bus", bus_url=BUS_URL, bus_token=BUS_TOKEN, routine_id="",
+                    routine_token="")
+        base.update(kw)
+        d = Dispatcher(AuditLog(tmp_path / "audit.db"), settings(**base),
+                       transport=bus_api.transport(), ntfy_transport=ntfy.transport(),
+                       clock=clock, sleep=sleeps.append)
+        d.sleeps = sleeps
+        return d
+
+    return make
+
+
+def test_bus_fire_starts_one_pod_session_and_names_it_in_triage(make_bus, clock, bus_api):
+    d = make_bus()
+    st = d.status()
+    assert st["fire_target"] == "bus" and st["dry_run"] is False and st["target_configured"]
+    d.offer([inc(), inc("second12", title="tasks down")])
+    clock.advance(91)
+    out = d.tick()
+    assert out["result"] == "ok" and len(bus_api.requests) == 1
+    req = bus_api.requests[0]
+    assert str(req.url) == BUS_URL and req.headers["authorization"] == f"Bearer {BUS_TOKEN}"
+    body = json.loads(req.content)
+    assert set(body) == {"key", "alerts"}  # nothing else: the prompt and settings are fixed there
+    assert len(body["key"]) == 16 and all(c in "0123456789abcdef" for c in body["key"])
+    assert body["alerts"].startswith(HEADER.format(n=2)) and "Title: tasks down" in body["alerts"]
+    name = f"alert-{body['key']}"
+    for iid in ("abc123def456", "second12"):
+        rec = d.audit.triage_get(iid)
+        assert rec["status"] == "investigating" and rec["set_by"] == "alert-dispatcher"
+        assert rec["note"].startswith("Sent to Claude (Alert responder) at ")
+        assert rec["note"].endswith(f"run: k3s pod session {name}")
+    st = d.status()
+    assert st["last_fire"]["session_id"] == name
+    assert st["last_fire"]["session_url"] == f"https://server.ops.markcheli.com/sessions/{name}"
+    assert BUS_TOKEN not in json.dumps(st)
+
+
+def test_bus_caps_and_debounce_still_apply(make_bus, clock, bus_api):
+    d = make_bus()
+    d.offer([inc()])
+    clock.advance(89)
+    assert d.tick() is None and not bus_api.requests
+    clock.advance(2)
+    assert d.tick()["result"] == "ok"
+    d.offer([inc("other1", first=clock.t)])
+    clock.advance(91)
+    out = d.tick()  # 91 s since the last fire: under the 120 s gap
+    assert out["fired"] is False and "since the last fire" in out["reason"]
+    clock.advance(30)
+    assert d.tick()["result"] == "ok" and len(bus_api.requests) == 2
+    for i in range(2):
+        clock.advance(121)
+        d.offer([inc(f"more{i}", first=clock.t - 91)])
+        d.tick()
+    clock.advance(121)
+    d.offer([inc("fifth1", first=clock.t - 91)])
+    out = d.tick()
+    assert out["fired"] is False and "4 fires in the last hour" in out["reason"]
+    assert len(bus_api.requests) == 4
+
+
+def test_bus_timeout_is_retried_with_the_same_key(make_bus, clock, bus_api):
+    bus_api.answers = [httpx.ReadTimeout("slow"), 201]
+    d = make_bus()
+    d.offer([inc()])
+    clock.advance(91)
+    out = d.tick()
+    assert out["result"] == "ok" and len(bus_api.requests) == 2
+    k1, k2 = (json.loads(r.content)["key"] for r in bus_api.requests)
+    assert k1 == k2 and len(bus_api.started) == 1
+    assert d.status()["last_fire"]["detail"] == "pod session already started (same key)"
+
+
+def test_bus_timeouts_every_try_count_as_sent(make_bus, clock, bus_api):
+    bus_api.answers = [httpx.ReadTimeout("slow")]
+    d = make_bus()
+    d.offer([inc()])
+    clock.advance(91)
+    assert d.tick()["result"] == "unknown" and len(bus_api.requests) == 3
+    clock.advance(600)
+    d.offer([inc()])
+    d.tick()
+    assert len(bus_api.requests) == 3
+    assert d.audit.triage_get("abc123def456") is None
+
+
+def test_bus_cap_full_holds_and_waits(make_bus, clock, bus_api):
+    bus_api.answers = [429, 201]
+    d = make_bus()
+    d.offer([inc()])
+    clock.advance(91)
+    assert d.tick()["result"] == "rate_limited"
+    assert d.status()["held"] == ["abc123def456"]
+    clock.advance(30)
+    d.offer([inc()])
+    assert d.tick()["fired"] is False and len(bus_api.requests) == 1
+    clock.advance(31)
+    d.offer([inc()])
+    assert d.tick()["result"] == "ok" and len(bus_api.requests) == 2
+
+
+def test_bus_bad_token_blocks_and_notifies(make_bus, clock, bus_api, ntfy):
+    bus_api.answers = [401]
+    d = make_bus()
+    d.offer([inc()])
+    clock.advance(91)
+    assert d.tick()["result"] == "blocked"
+    assert len(ntfy.posts) == 1 and b"control-actions-alert-bus" in ntfy.posts[0].content
+    clock.advance(300)
+    d.offer([inc()])
+    d.tick()
+    assert len(bus_api.requests) == 1
+
+
+def test_bus_5xx_is_retried(make_bus, clock, bus_api):
+    bus_api.answers = [503, 201]
+    d = make_bus()
+    d.offer([inc()])
+    clock.advance(91)
+    assert d.tick()["result"] == "ok" and len(bus_api.requests) == 2
+
+
+def test_bus_dry_run_without_its_token(make_bus, clock, bus_api):
+    d = make_bus(bus_token="", routine_id="trig_x", routine_token="sk-ant-oat01-x")
+    st = d.status()
+    assert st["fire_target"] == "bus" and st["dry_run"] is True and st["mode"] == "dry"
+    d.offer([inc()])
+    clock.advance(91)
+    out = d.tick()
+    assert out["result"] == "would_fire" and not bus_api.requests
+    assert d.status()["last_fire"]["detail"] == "dry run: no bus fire target configured"
+    assert d.audit.triage_get("abc123def456") is None
+
+
+def test_fire_target_from_the_environment(monkeypatch):
+    for k in ("ROUTINE_ID", "ROUTINE_TOKEN", "ALERT_BUS_TOKEN", "ALERT_BUS_URL"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("FIRE_TARGET", "bus")
+    cfg = DispatchSettings()
+    assert cfg.target == "bus" and cfg.dry_run
+    assert cfg.bus_url == BUS_URL_DEFAULT
+    monkeypatch.setenv("ALERT_BUS_TOKEN", BUS_TOKEN)
+    assert DispatchSettings().dry_run is False
+    monkeypatch.setenv("FIRE_TARGET", "routine")
+    assert DispatchSettings().target == "routine" and DispatchSettings().dry_run
+    monkeypatch.setenv("FIRE_TARGET", "nonsense")
+    assert DispatchSettings().target == "bus"
