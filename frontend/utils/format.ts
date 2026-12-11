@@ -81,6 +81,7 @@ export function tone(status?: string | null): string {
     case 'Healthy':
     case 'Running':
     case 'Succeeded':
+    case 'Finished': // a finished agent run whose pod failed (its result is on the Sessions page)
     case 'True':
     case 'up':
     case 'ok':
