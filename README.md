@@ -282,14 +282,27 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
   mac-mini-collector, …) circle over the middle of the slab. They always ease
   between places.
 - *LED* = state: running blue (the map's accent), waiting amber, blinking
-  slowly (waiting on Mark), finished green, stopped or ended gray. *Tint* of
+  slowly (waiting on Mark), blocked red, blinking faster (it ended its turn
+  blocked and needs attention until its Tasks follow-up is done; it idles in
+  the air), finished green, stopped, ended or resolved gray. *Tint* of
   the hull and rotor rims = where it runs: Mac mini silver, k3s teal (a
   session-dispatch Job, its `where`), cloud violet, a local model on the Mac
   mini orange. *Size* = total tokens (log, 0.7–1.4×; 1×
-  without). *Spin and bob* = how busy (its recent tools, else running steady
-  and waiting slow). A short *beam* drops onto the app when its tool-call count
-  went up since the last poll. Finished, stopped and ended drones *land* on a
-  column top, stop their rotors and fade out over 15 minutes.
+  without). *Spin and bob* = how busy: tool calls a minute (8 or more is flat
+  out), else running steady and waiting slow. A short *beam* drops onto the
+  app when its tool-call count went up since the last poll. Finished,
+  resolved, stopped and ended drones *land* on a column top, stop their rotors
+  and fade out over 15 minutes.
+- *Activity numbers.* session-dispatch's session list has no tool calls or
+  tokens, so a small background worker in the backend reads them from its
+  existing per-session detail call (the transcript summary the Sessions page
+  shows), for live sessions only and gently (three ssh calls to the Mac mini
+  each): at most one read per session every 30 s, two at a time, 120 s back
+  off after an error, and a request never waits for it. It keeps only last
+  activity, tool calls, tokens (input + output), refused and failed calls, and
+  works out tool calls a minute between reads; a finished session keeps its
+  last numbers for the fade-out. Numbers on session-dispatch's own rows, should
+  it ever add them, win.
 - Name tags over the drones (none in privacy mode; on a phone only the tapped
   one). Click or tap a drone for its panel: phase, repo, app, where it runs,
   model, started, last activity, tool calls, tokens, and, signed in, a link to
@@ -450,7 +463,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
 | `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
 | `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
-| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, when session-dispatch has them, `last_at`, `tool_calls`, `recent_tools`, `tokens` (total), `denied`, `errors`. Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, prompts, reports, task ids, branches or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live sessions plus ones that ended in the last 15 min, at most 48, live first, no `perm-check-*`; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
+| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`. Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, prompts, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus ones that ended in the last 15 min, at most 48, live first, no `perm-check-*`; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |

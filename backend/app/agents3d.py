@@ -5,21 +5,24 @@
 The Sessions section (sessions_api.py) needs sign-in because prompts, reports and logs are private.
 The 3D map is public on the LAN and the ambient display's kiosk is not signed in, so this answer is
 public but minimal: per session only its name, phase, where it runs, its repo's name and the map
-namespace it works on, the model family, when it started and, when session-dispatch has them, its
-activity counters (last activity, tool calls, recent tool names, total tokens, refused and failed
-calls). Never workdir paths, prompts, reports, task ids, branches or logs; mask() runs over the
-answer anyway.
+namespace it works on, the model family, when it started and its activity numbers (last activity,
+tool calls, tool calls a minute, total tokens, refused and failed calls). Never workdir paths,
+prompts, reports, task ids, branches, tool names or logs; mask() runs over the answer anyway.
 
 It reads session-dispatch's /api/state (without view=1: a kiosk looking at drones shouldn't make
-the Mac mini poll faster), cached ~5 s. Shown: the live sessions, plus finished, stopped and ended
-ones whose last activity (or start) was within the last 15 minutes; at most 48, live first.
-Permission-check sessions (perm-check-*) are left out. When session-dispatch is down the answer is
-{"available": false, "agents": []} with 200, so the map just shows no drones.
+the Mac mini poll faster), cached ~5 s. The activity numbers come from a background worker
+(Activity, below) that reads each live session's transcript summary. Shown: the live and blocked
+sessions, plus finished, resolved, stopped and ended ones whose last activity (or start) was within
+the last 15 minutes; at most 48, live first. Permission-check sessions (perm-check-*) are left out.
+When session-dispatch is down the answer is {"available": false, "agents": []} with 200, so the map
+just shows no drones.
 """
 
 import re
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -27,7 +30,7 @@ import httpx
 from fastapi import Request
 
 from .cache import SourceCache
-from .sessions_api import SessionsClient, mask
+from .sessions_api import DETAIL_TIMEOUT, SESSION_NAME, SessionsClient, mask
 
 TTL_S = 5.0
 RECENT_S = 15 * 60
@@ -65,19 +68,26 @@ PLACES = ("mac-mini", "k3s", "cloud", "local")
 LOCAL_MODEL = re.compile(r"ollama|llama|qwen|mistral|gemma|deepseek|phi-?\d|lmstudio|gguf", re.I)
 FAMILIES = ("opus", "sonnet", "haiku", "fable")
 
-# The same rules as the frontend's utils/sessions.ts sessionPhase().
+# The same rules as the frontend's utils/sessions.ts sessionPhase(): a blocked session (its turn
+# ended with "STATUS: blocked") needs attention until its Tasks follow-up is done (then: resolved).
 RUNNING = {"working", "running", "busy", "starting", "active", "spawning", "thinking"}
-WAITING = {"blocked", "waiting", "needs_input", "needs-input", "paused"}
+WAITING = {"waiting", "needs_input", "needs-input", "paused"}
 FINISHED = {"done", "idle", "finished", "completed", "reported", "success"}
-LIVE = ("running", "waiting")
+# Always shown, however long ago they last did anything; the rest only for RECENT_S.
+LIVE = ("running", "waiting", "blocked")
+# Sessions the activity worker reads the transcript of: the running ones and unknown states.
+ACTIVE = ("running", "waiting", "other")
 
 
-def phase(state: Any) -> str:
+def phase(state: Any, followup: Any = None) -> str:
     st = str(state or "").lower()
     if st in RUNNING:
         return "running"
     if st in WAITING:
         return "waiting"
+    if st == "blocked":
+        done = isinstance(followup, dict) and str(followup.get("status")) in ("done", "completed")
+        return "resolved" if done else "blocked"
     if st in FINISHED:
         return "finished"
     if st == "stopped":
@@ -179,11 +189,13 @@ def recent_tools(v: Any) -> list[str] | int | None:
     return _int(v)
 
 
-def agent(row: dict, namespaces: set[str]) -> dict:
+def agent(row: dict, namespaces: set[str], extra: dict | None = None) -> dict:
+    """One drone's row. `extra`: the numbers the activity worker derived from the session's
+    transcript; the same fields on the row itself win."""
     repo = repo_name(row.get("workdir"))
     out: dict[str, Any] = {
         "name": str(row.get("name")),
-        "phase": phase(row.get("state")),
+        "phase": phase(row.get("state"), row.get("followup")),
         "place": place_of(row),
         "repo": repo,
         "app": app_for(repo, namespaces),
@@ -204,21 +216,30 @@ def agent(row: dict, namespaces: set[str]) -> dict:
     tok = tokens_total(row.get("tokens"))
     if tok is not None:
         out["tokens"] = tok
+    for k, v in (extra or {}).items():
+        out.setdefault(k, v)
     return out
 
 
-def agents_from_state(state: Any, namespaces: set[str], now: float) -> list[dict]:
-    """The rows the map draws, from session-dispatch's /api/state."""
+def session_rows(state: Any) -> list[dict]:
+    """bus_sessions' rows in session-dispatch's /api/state, without the permission checks."""
     cache = (state or {}).get("cache") if isinstance(state, dict) else None
     result = ((cache or {}).get("bus_sessions") or {}).get("result")
     rows = (result or {}).get("session_bus") if isinstance(result, dict) else None
+    return [
+        r
+        for r in (rows if isinstance(rows, list) else [])
+        if isinstance(r, dict) and r.get("name") and not str(r["name"]).startswith("perm-check-")
+    ]
+
+
+def agents_from_state(
+    state: Any, namespaces: set[str], now: float, extra: dict[str, dict] | None = None
+) -> list[dict]:
+    """The rows the map draws, from session-dispatch's /api/state (and the worker's numbers)."""
     out = []
-    for row in rows if isinstance(rows, list) else []:
-        if not isinstance(row, dict) or not row.get("name"):
-            continue
-        if str(row["name"]).startswith("perm-check-"):
-            continue
-        a = agent(row, namespaces)
+    for row in session_rows(state):
+        a = agent(row, namespaces, (extra or {}).get(str(row["name"])))
         when = _epoch(a.get("last_at")) or _epoch(a.get("started_at"))
         live = a["phase"] in LIVE
         if not live and (when is None or now - when > RECENT_S):
@@ -228,6 +249,131 @@ def agents_from_state(state: Any, namespaces: set[str], now: float) -> list[dict
     return [a for _, _, a in out[:CAP]]
 
 
+# ---- activity: tool calls, tokens and last activity from each session's transcript ---------------
+# session-dispatch's bus_sessions rows carry none of these, so a background worker reads them from
+# its existing per-session detail call (GET /api/session/{name}, the one the Sessions page uses:
+# three ssh calls to the Mac mini each), gently: only for live sessions, at most one fetch per
+# session every EVERY_S, at most MAX_INFLIGHT at a time, BACKOFF_S after an error for that name. A
+# request never waits for it: it serves whatever the worker has. Only numbers and a time are kept.
+EVERY_S = 30.0
+BACKOFF_S = 120.0
+MAX_INFLIGHT = 2
+
+
+def transcript_numbers(detail: Any) -> dict | None:
+    """last_at, tool_calls (sum of tool_counts), tokens (input + output), denied, errors from one
+    session's detail; None when it has no transcript summary."""
+    det = detail.get("detail") if isinstance(detail, dict) else None
+    tr = det.get("transcript") if isinstance(det, dict) else None
+    if not isinstance(tr, dict):
+        return None
+    out: dict[str, Any] = {}
+    if isinstance(tr.get("last_at"), str) and _epoch(tr["last_at"]) is not None:
+        out["last_at"] = tr["last_at"]
+    counts = tr.get("tool_counts")
+    if isinstance(counts, dict):
+        out["tool_calls"] = sum(n for n in (_int(v) for v in counts.values()) if n is not None)
+    tok = tr.get("tokens")
+    if isinstance(tok, dict):
+        io = [_int(tok.get(k)) for k in ("input", "output")]
+        if any(n is not None for n in io):
+            out["tokens"] = sum(n or 0 for n in io)
+    elif _int(tok) is not None:
+        out["tokens"] = _int(tok)
+    for k in ("denied", "errors"):
+        n = _int(tr.get(k))
+        if n is not None:
+            out[k] = n
+    return out
+
+
+class Activity:
+    """The derived numbers per session name, kept up to date by a small background pool."""
+
+    def __init__(
+        self,
+        client: Callable[[], SessionsClient],
+        clock: Callable[[], float] = time.time,
+        submit: Callable[[Callable[[], None]], Any] | None = None,
+        every: float = EVERY_S,
+        backoff: float = BACKOFF_S,
+        max_inflight: int = MAX_INFLIGHT,
+    ) -> None:
+        self.client = client
+        self.clock = clock
+        self.every = every
+        self.backoff = backoff
+        self.max_inflight = max_inflight
+        self._pool: ThreadPoolExecutor | None = None
+        self._submit = submit or self._pool_submit
+        self._lock = threading.Lock()
+        self.numbers: dict[str, dict] = {}
+        self._prev: dict[str, tuple[float, int]] = {}
+        self._next: dict[str, float] = {}
+        self._inflight: set[str] = set()
+
+    def _pool_submit(self, fn: Callable[[], None]) -> Any:
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(self.max_inflight, thread_name_prefix="agents3d")
+        return self._pool.submit(fn)
+
+    def snapshot(self) -> dict[str, dict]:
+        with self._lock:
+            return {k: dict(v) for k, v in self.numbers.items()}
+
+    def schedule(self, active: list[str], known: set[str]) -> None:
+        """Start the fetches that are due, without waiting for them. `active`: the live sessions to
+        read, most wanted first; `known`: every session in the list now (the rest are forgotten)."""
+        now = self.clock()
+        due: list[str] = []
+        with self._lock:
+            for d in (self.numbers, self._prev, self._next):
+                for name in [n for n in d if n not in known]:
+                    del d[name]
+            for name in active:
+                if len(self._inflight) + len(due) >= self.max_inflight:
+                    break
+                if not SESSION_NAME.match(name) or name in self._inflight or name in due:
+                    continue
+                if self._next.get(name, 0.0) > now:
+                    continue
+                due.append(name)
+            self._inflight.update(due)
+        for name in due:
+            try:
+                self._submit(lambda name=name: self._fetch(name))
+            except Exception:  # noqa: BLE001 - a pool that won't take work just means no numbers
+                with self._lock:
+                    self._inflight.discard(name)
+
+    def _fetch(self, name: str) -> None:
+        ok = False
+        nums = None
+        try:
+            status, data = self.client().call("GET", f"/api/session/{name}", timeout=DETAIL_TIMEOUT)
+            if status == 200:
+                ok = True
+                nums = transcript_numbers(data)
+        except Exception:  # noqa: BLE001 - an unreachable Mac mini is an error like any other
+            ok = False
+        now = self.clock()
+        with self._lock:
+            self._inflight.discard(name)
+            self._next[name] = now + (self.every if ok else self.backoff)
+            if not nums:
+                return
+            calls = nums.get("tool_calls")
+            if calls is not None:
+                prev = self._prev.get(name)
+                if prev and now > prev[0]:
+                    # Tool calls a minute since the last fetch: how busy it is now.
+                    nums["recent_tools"] = int(
+                        round(max(0, calls - prev[1]) * 60.0 / (now - prev[0]))
+                    )
+                self._prev[name] = (now, calls)
+            self.numbers[name] = nums
+
+
 class Agents3D:
     def __init__(
         self,
@@ -235,11 +381,13 @@ class Agents3D:
         namespaces: Callable[[], set[str]] = set,
         ttl: float = TTL_S,
         clock: Callable[[], float] = time.time,
+        activity: Activity | None = None,
     ) -> None:
         self.client = client
         self.namespaces = namespaces
         self.clock = clock
         self.cache = SourceCache(ttl, clock=clock)
+        self.activity = activity or Activity(client, clock=clock)
 
     def _fetch(self) -> Any:
         status, data = self.client().call("GET", "/api/state")
@@ -255,7 +403,16 @@ class Agents3D:
             ns = set(self.namespaces())
         except Exception:  # noqa: BLE001 - the namespace fallback is a nicety
             ns = set()
-        return mask({"available": True, "agents": agents_from_state(res.data, ns, self.clock())})
+        rows = session_rows(res.data)
+        # Newest first, so with many live sessions the latest get their numbers first.
+        rows.sort(key=lambda r: -(_epoch(r.get("at")) or 0.0))
+        active = [
+            str(r["name"]) for r in rows if phase(r.get("state"), r.get("followup")) in ACTIVE
+        ]
+        self.activity.schedule(active, {str(r["name"]) for r in rows})
+        extra = self.activity.snapshot()
+        agents = agents_from_state(res.data, ns, self.clock(), extra)
+        return mask({"available": True, "agents": agents})
 
 
 def namespaces_from(dashboard: Any) -> Callable[[], set[str]]:
