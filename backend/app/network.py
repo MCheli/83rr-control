@@ -4,10 +4,16 @@
                          their client counts, WANs, gateway load (no client names)
     GET /api/cloudflare  every zone's DNS records with proxied state and whether the
                          record is guarded
+    GET /api/cloudflare/front-door
+                         the last 24 hours at Cloudflare: requests, how many it blocked
+                         or challenged and why, where requests come from (aggregates only:
+                         no IPs, paths or user agents); {"available": false, "needs":
+                         "Analytics Read"} until the token may read analytics
 
 Read through the action service's small "summary" views, signed as the page itself
 (user "control-page", which may read nothing else and change nothing). Cached a
-minute. When the service has no UniFi key or Cloudflare token the answer is
+minute (the front door five, since it runs several GraphQL queries). When the
+service has no UniFi key or Cloudflare token the answer is
 {"available": false}, which the page shows as "not connected".
 """
 
@@ -30,12 +36,14 @@ class NotConnected(Exception):
 
 
 class NetBoard:
-    def __init__(self, actions: Callable[[], ActionsClient], ttl: float = 60.0):
+    def __init__(self, actions: Callable[[], ActionsClient], ttl: float = 60.0,
+                 front_door_ttl: float = 300.0):
         self.actions = actions
         self.cache = SourceCache(ttl)
+        self.slow_cache = SourceCache(front_door_ttl)
 
-    def _fetch(self, provider: str) -> dict:
-        status, out = self.actions().call("GET", f"/v1/net/{provider}/read/summary", PAGE_USER)
+    def _fetch(self, provider: str, view: str = "summary") -> dict:
+        status, out = self.actions().call("GET", f"/v1/net/{provider}/read/{view}", PAGE_USER)
         detail = out.get("detail") if isinstance(out, dict) else str(out)[:200]
         if status == 503:
             raise NotConnected(detail or "not configured")
@@ -43,9 +51,10 @@ class NetBoard:
             raise RuntimeError(f"action service HTTP {status}: {detail}")
         return out
 
-    def summary(self, provider: str) -> dict:
+    def summary(self, provider: str, view: str = "summary") -> dict:
+        cache = self.cache if view == "summary" else self.slow_cache
         try:
-            res = self.cache.get(provider, lambda: self._fetch(provider))
+            res = cache.get(f"{provider}/{view}", lambda: self._fetch(provider, view))
         except (httpx.HTTPError, signing.SignatureError) as exc:  # pragma: no cover - cache catches
             return {"available": False, "error": type(exc).__name__}
         if not res.ok and not res.stale and res.error and res.error.startswith("NotConnected"):
@@ -63,5 +72,9 @@ def network_router(board: NetBoard) -> APIRouter:
     @router.get("/cloudflare")
     def cloudflare() -> dict:
         return board.summary("cloudflare")
+
+    @router.get("/cloudflare/front-door")
+    def cloudflare_front_door() -> dict:
+        return board.summary("cloudflare", "front_door")
 
     return router

@@ -46,7 +46,7 @@ and works down to phone width. Full-page screenshots of every tab are in
 | App detail | `/apps/<name>` | Status header with Sync / Restart / Roll back (signed in only), the "pinned: auto-sync paused" banner with Resume, pods table, per-app CPU and memory charts (1h–7d), deploy history with image and revision, log error/warning counts, alerts that mention the app, links to Argo CD, Grafana, logs and manifests |
 | **Deploys** | `/deploys` | Timeline across apps grouped by day, deploys-per-day chart, filter by app, window up to 90 days (Argo CD's last 10 per app plus the stored history) |
 | **Alerts** | `/alerts` | ntfy alerts grouped into incidents (a failure and its recovery are one row; firing, auto-recovered or "no recovery seen" after 24 h), each with a review: status (open, investigating, resolved, ignored) and a note on what happened, set signed in and kept in the audit log. Incidents needing attention on top ("recovered, not reviewed" when one fixed itself but nobody said why), reviewed ones collapsed below with their note; alerts per day, filters, search, up to 90 days. See "Alert triage" below |
-| **Infrastructure** | `/infrastructure` | CPU, memory, load, network and disk I/O charts with a 1h/6h/24h/7d picker, filesystems with fill bars, RAID, ECC, UPS (charge, load, runtime), the **home network** (UniFi: gateway state and load, WAN throughput, devices, wired/Wi-Fi clients, clients per access point) and **Cloudflare DNS** (every record, proxied or DNS-only, guarded records marked with a lock), node conditions, top pods by memory, Warning events, pods needing attention |
+| **Infrastructure** | `/infrastructure` | CPU, memory, load, network and disk I/O charts with a 1h/6h/24h/7d picker, filesystems with fill bars, RAID, ECC, UPS (charge, load, runtime), the **home network** (UniFi: gateway state and load, WAN throughput, devices, wired/Wi-Fi clients, clients per access point) **Cloudflare DNS** (every record, proxied or DNS-only, guarded records marked with a lock) and the **Front door** (Cloudflare, last 24 hours: requests vs. what Cloudflare blocked or challenged, the top block reasons and the countries requests come from; "needs Analytics Read on the token" until that permission is granted), node conditions, top pods by memory, Warning events, pods needing attention |
 | **Uptime** | `/uptime` | Uptime Kuma monitors: status, latency sparkline, 24 h and 30 d uptime bars |
 | **Security** | `/security` | Certificate days-left for every public and `*.ops` host, fail2ban bans per jail and current bans, Postgres auth failures by source, Dependency-Track findings per image |
 | **Backups** | `/backups` | Every backup job (NAS, restic to R2, database dumps, AI Context): result, last run, age, size, runs, restore test |
@@ -433,6 +433,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/audit?limit=` | session; the action service's audit log, newest first |
 | `/api/network` | UniFi summary through the action service: `{version, devices {total, by_state}, clients {total, wired, wireless}, access_points [{name, model, state, clients}], wans [{name}], gateway {model, state, firmware, uptime_seconds, cpu_percent, memory_percent, uplink}}`; `{available: false}` without a UniFi key; cached 60 s |
 | `/api/cloudflare` | `{zones: [{name, status, records: [{name, type, content, proxied, protected}]}]}`; `{available: false}` without a Cloudflare token |
+| `/api/cloudflare/front-door` | last 24 hours: `{zone, requests, cached_share, events, stopped, stopped_share, actions, reasons: [{label, count}], countries: [{country, requests, threats}], country_count}` (aggregates only: no IPs, paths or user agents; cached 5 minutes); `{available: false, needs: "Analytics Read"}` until the token may read analytics |
 
 Bad parameters answer 400. Pages with several sources carry a `sources`
 block with one entry per source.
@@ -613,7 +614,11 @@ the page itself stays LAN-only on server.ops.
   `unifi_firewall_policies` (with a zone pair's ordering), `unifi_acl_rules`,
   `unifi_dns_policies`, `unifi_traffic_lists`, `unifi_wans`, `unifi_vpn`;
   `cloudflare_zones`, `cloudflare_dns_records` (filter name/type),
-  `cloudflare_zone_settings`, `cloudflare_analytics`. Previews:
+  `cloudflare_zone_settings`, `cloudflare_analytics`; Cloudflare security and
+  traffic (read-only, see [docs/cloudflare-security.md](docs/cloudflare-security.md)):
+  `cloudflare_security_overview(window)`, `cloudflare_security_events(window,
+  action, source, host, country, path, limit)`, `cloudflare_security_rules`,
+  `cloudflare_traffic(window)`. Previews:
   `unifi_change_preview`, `cloudflare_dns_preview` (change nothing).
 - **Write tools**: `control_sync`, `control_restart`, `control_rollback`,
   `control_resume_autosync`, `alerts_triage_set(incident_id, status, note)`,
@@ -665,9 +670,12 @@ claude.ai ─▶ /mcp (control-page backend: no UniFi key, no Cloudflare token)
   SHA-256 `1A:0E:88:08:…:E9:87:94`, valid to 2028-04-23) is the only trust
   anchor and the hostname checked is unifi.local; any other certificate fails
   the handshake before the key is sent. Refresh the file if the gateway renews it.
-- **Cloudflare**: API v4; reads zones, DNS records, zone settings and HTTP
-  analytics (settings and analytics say "the token lacks Zone Settings:Read /
-  Analytics:Read" instead of failing when the token can't read them).
+- **Cloudflare**: API v4 and GraphQL; reads zones, DNS records, zone settings,
+  HTTP analytics, security events, rulesets, IP access rules and bot settings
+  (`actions/app/net/cloudflare_security.py`). Anything the token may not read
+  answers `available: false` with `needs`, the permission as Cloudflare's token
+  page names it, instead of failing. Which permission each tool needs:
+  [docs/cloudflare-security.md](docs/cloudflare-security.md).
 - **Changes are two steps.** `*_preview` reads the object, validates, runs the
   guards and returns a before/after diff and a confirm token, bound to the
   caller, the exact request and a hash of the object's current state (10
@@ -707,7 +715,8 @@ claude.ai ─▶ /mcp (control-page backend: no UniFi key, no Cloudflare token)
   `apps/control-actions/networkpolicy.yaml`).
 - Tests: `actions/tests/test_unifi_guards.py` (every guard against a fake
   UniFi API shaped like the real one, including the real UDM SE's listing),
-  `test_cloudflare.py`, `test_net_gate.py` (tokens, rate limits, audit, ntfy,
+  `test_cloudflare.py`, `test_cloudflare_security.py` (GraphQL and rulesets
+  against a fake, not-permitted paths, plan limits), `test_net_gate.py` (tokens, rate limits, audit, ntfy,
   redaction), `test_unifi_tls.py` (the pin against a real local TLS server),
   `test_net_http.py` (signatures, who may read what).
 

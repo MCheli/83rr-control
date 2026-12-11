@@ -39,7 +39,8 @@ READ_TOOLS = {
     "unifi_firewall_policies", "unifi_acl_rules", "unifi_dns_policies", "unifi_traffic_lists",
     "unifi_wans", "unifi_vpn", "unifi_change_preview",
     "cloudflare_zones", "cloudflare_dns_records", "cloudflare_zone_settings",
-    "cloudflare_analytics", "cloudflare_dns_preview",
+    "cloudflare_analytics", "cloudflare_dns_preview", "cloudflare_security_overview",
+    "cloudflare_security_events", "cloudflare_security_rules", "cloudflare_traffic",
 }
 WRITE_TOOLS = {"control_sync", "control_restart", "control_rollback", "control_resume_autosync",
                "alerts_triage_set", "unifi_change_apply", "cloudflare_dns_apply"}
@@ -178,6 +179,23 @@ def test_unifi_and_cloudflare_reads_go_signed_as_caller(env):
     payload(r.json()["result"])
     assert actions.calls[-1][1] == "/v1/net/cloudflare/read/dns_records"
     assert actions.params[-1] == {"name": "cookbook"}
+
+
+def test_cloudflare_security_tools_are_read_only_and_forward_their_filters(env):
+    client, actions = env
+    payload(call(client, "cloudflare_security_overview", window="7d"))
+    assert actions.calls[-1][:3] == ("GET", "/v1/net/cloudflare/read/security_overview", EMAIL)
+    assert actions.params[-1] == {"window": "7d"}
+    payload(call(client, "cloudflare_security_events", action="block", country="CN",
+                 path="wp-", limit=10))
+    assert actions.calls[-1][1] == "/v1/net/cloudflare/read/security_events"
+    assert actions.params[-1] == {"window": "24h", "action": "block", "country": "CN",
+                                  "path": "wp-", "limit": "10"}
+    payload(call(client, "cloudflare_security_rules"))
+    assert actions.calls[-1][1] == "/v1/net/cloudflare/read/security_rules"
+    payload(call(client, "cloudflare_traffic", window="30d"))
+    assert actions.calls[-1][1] == "/v1/net/cloudflare/read/traffic"
+    assert all(c[0] == "GET" for c in actions.calls)
 
 
 def test_net_preview_and_apply_forward_with_reason(env):

@@ -241,12 +241,64 @@ def register(server: MCPServer, call: Call, via: Callable[[], str]) -> list[str]
 
     async def cloudflare_analytics(days: int = 7, zone: str | None = None) -> dict[str, Any]:
         """HTTP traffic per day for the last 1-30 days (requests, cached, bytes, threats,
-        page views, unique visitors), when the token has Analytics:Read; otherwise
+        page views, unique visitors), when the token has Analytics Read; otherwise
         available=false and why. Read-only."""
         return await read("cloudflare", "analytics", days=days, zone=zone)
 
+    async def cloudflare_security_overview(window: str = "24h", zone: str | None = None
+                                           ) -> dict[str, Any]:
+        """What Cloudflare stopped before it reached Mark's servers, for window 24h, 7d or
+        30d: security events in total and split by action (block, managed_challenge,
+        js_challenge, challenge, skip, log...) and by source (managed rules, custom rules,
+        rate limiting, Bot Fight Mode, browser integrity check, security level, IP access
+        rules...), top countries, paths, ASNs and hosts, against all requests in the window
+        (stopped_share = blocked or challenged / all requests). Long windows are split to
+        fit the zone's GraphQL limits; window_note says when Cloudflare's retention cut it
+        short. Without the token permission: available=false and needs="Analytics Read".
+        Read-only."""
+        return await read("cloudflare", "security_overview", window=window, zone=zone)
+
+    async def cloudflare_security_events(window: str = "24h", action: str | None = None,
+                                         source: str | None = None, host: str | None = None,
+                                         country: str | None = None, path: str | None = None,
+                                         limit: int = 25, zone: str | None = None
+                                         ) -> dict[str, Any]:
+        """Recent Cloudflare security events one by one, newest first: time, action, source,
+        rule id and description, host, method, path, query and user agent (truncated),
+        country, ASN and its name, client IP, ray id. Filters (optional, combined): action
+        (block, managed_challenge, js_challenge, challenge, skip, log...), source
+        (firewallManaged, firewallCustom, rateLimit, botFight, bic, securityLevel, ip...),
+        host, country (two-letter code), path (substring). limit 1-100; window 24h, 7d or
+        30d. Without the token permission: available=false and needs="Analytics Read".
+        Read-only."""
+        return await read("cloudflare", "security_events", window=window, action=action,
+                          source=source, host=host, country=country, path=path, limit=limit,
+                          zone=zone)
+
+    async def cloudflare_security_rules(zone: str | None = None) -> dict[str, Any]:
+        """What protection is switched on at Cloudflare: the zone's custom rules, managed
+        rulesets (which ones, sensitivity, overrides) and rate-limit rules, IP access rules,
+        Bot Fight Mode / Super Bot Fight Mode, and the security settings (security level,
+        Under Attack mode, browser integrity check, challenge passage, SSL / TLS, HSTS).
+        Each part the token can't read is available=false with needs (the permission name
+        on Cloudflare's token page: "Zone WAF Read", "Firewall Services Read", "Bot
+        Management Read", "Zone Settings Read"); missing_permissions lists them all. Literal
+        values compared against headers or cookies in rule expressions are redacted.
+        Read-only."""
+        return await read("cloudflare", "security_rules", zone=zone)
+
+    async def cloudflare_traffic(window: str = "24h", zone: str | None = None
+                                 ) -> dict[str, Any]:
+        """Traffic through Cloudflare for window 24h, 7d or 30d: requests, cached share,
+        bandwidth, threats, page views, unique visitors per day, status-code classes and top
+        codes, where visitors come from (top countries by requests, two-letter codes) and the
+        busiest hosts. Without the token permission: available=false and needs="Analytics
+        Read". Read-only."""
+        return await read("cloudflare", "traffic", window=window, zone=zone)
+
     for fn in (cloudflare_zones, cloudflare_dns_records, cloudflare_zone_settings,
-               cloudflare_analytics):
+               cloudflare_analytics, cloudflare_security_overview, cloudflare_security_events,
+               cloudflare_security_rules, cloudflare_traffic):
         tool(fn)
 
     async def cloudflare_dns_preview(operation: str, id: str | None = None,

@@ -38,9 +38,9 @@ def test_zones_and_records(net):
 
 def test_settings_and_analytics_degrade_on_403(net, fake_cf):
     s = net.read("cloudflare", "settings", {})
-    assert s["available"] is False and "Zone Settings:Read" in s["error"]
+    assert s["available"] is False and "Zone Settings Read" in s["error"] and s["needs"] == "Zone Settings Read"
     an = net.read("cloudflare", "analytics", {})
-    assert an["available"] is False and "Analytics:Read" in an["error"]
+    assert an["available"] is False and "Analytics Read" in an["error"] and an["needs"] == "Analytics Read"
     fake_cf.can_read_settings = fake_cf.can_read_analytics = True
     assert net.read("cloudflare", "settings", {})["settings"]["ssl"] == "strict"
     assert net.read("cloudflare", "analytics", {"days": "3"})["days"][0]["requests"] == 100

@@ -68,6 +68,78 @@ class FakeCloudflare:
         self.writes: list[tuple[str, str, dict | None]] = []
         self.can_read_settings = False
         self.can_read_analytics = False
+        # GraphQL analytics: 403 unless allowed; gql_error makes it answer 200 + errors
+        self.gql_error: dict | None = None
+        self.gql_queries: list[str] = []
+        self.gql_limits = {d: {"enabled": True, "maxDuration": 86400, "notOlderThan": 2678400,
+                               "maxPageSize": 10000}
+                           for d in ("firewallEventsAdaptiveGroups", "firewallEventsAdaptive",
+                                     "httpRequestsAdaptiveGroups")}
+        self.fw_groups = {
+            "by_action": [{"count": 30, "dimensions": {"action": "block"}},
+                          {"count": 12, "dimensions": {"action": "managed_challenge"}},
+                          {"count": 5, "dimensions": {"action": "skip"}},
+                          {"count": 3, "dimensions": {"action": "log"}}],
+            "by_source": [{"count": 25, "dimensions": {"source": "firewallManaged"}},
+                          {"count": 15, "dimensions": {"source": "firewallCustom"}},
+                          {"count": 6, "dimensions": {"source": "botFight"}},
+                          {"count": 4, "dimensions": {"source": "ip"}}],
+            "by_country": [{"count": 20, "dimensions": {"clientCountryName": "CN"}},
+                           {"count": 10, "dimensions": {"clientCountryName": "US"}}],
+            "by_path": [{"count": 18, "dimensions": {"clientRequestPath": "/wp-login.php"}},
+                        {"count": 9, "dimensions": {"clientRequestPath": "/.env"}}],
+            "by_asn": [{"count": 14, "dimensions": {"clientAsn": "4134",
+                                                    "clientASNDescription": "CHINANET"}}],
+            "by_host": [{"count": 40, "dimensions": {"clientRequestHTTPHost": "markcheli.com"}}],
+        }
+        self.fw_events = [{
+            "datetime": f"2026-12-11T10:{59 - i:02d}:00Z", "action": "block",
+            "source": "firewallCustom", "ruleId": "r" * 32, "description": "Block wp probes",
+            "rayName": f"ray{i}", "clientIP": "198.51.100.23",
+            "clientRequestHTTPHost": "markcheli.com", "clientRequestHTTPMethodName": "GET",
+            "clientRequestPath": "/wp-login.php", "clientRequestQuery": "?x=" + "a" * 300,
+            "clientCountryName": "CN", "clientAsn": "4134", "clientASNDescription": "CHINANET",
+            "userAgent": "Mozilla/5.0 " + "b" * 300, "edgeResponseStatus": 403}
+            for i in range(30)]
+        self.http_day = {"sum": {
+            "requests": 100, "cachedRequests": 10, "bytes": 5000, "cachedBytes": 1000,
+            "threats": 1, "pageViews": 40,
+            "countryMap": [{"clientCountryName": "US", "requests": 70, "threats": 0,
+                            "bytes": 3500},
+                           {"clientCountryName": "DE", "requests": 20, "threats": 0,
+                            "bytes": 1000},
+                           {"clientCountryName": "CN", "requests": 10, "threats": 1,
+                            "bytes": 500}],
+            "responseStatusMap": [{"edgeResponseStatus": 200, "requests": 80},
+                                  {"edgeResponseStatus": 403, "requests": 15},
+                                  {"edgeResponseStatus": 502, "requests": 5}]},
+            "uniq": {"uniques": 7}}
+        self.http_groups = {"by_host": [
+            {"count": 60, "sum": {"edgeResponseBytes": 3000},
+             "dimensions": {"clientRequestHTTPHost": "markcheli.com"}},
+            {"count": 40, "sum": {"edgeResponseBytes": 2000},
+             "dimensions": {"clientRequestHTTPHost": "control.markcheli.com"}}]}
+        # rulesets / IP access rules / bot management: 403 unless allowed
+        self.can_read_waf = False
+        self.can_read_firewall = False
+        self.can_read_bots = False
+        self.entrypoints = {
+            "http_request_firewall_custom": {"id": "c" * 32, "rules": [
+                {"id": "1" * 32, "description": "Block wp probes", "action": "block",
+                 "enabled": True, "expression": '(http.request.uri.path contains "/wp-")'},
+                {"id": "2" * 32, "description": "Let the agent in", "action": "skip",
+                 "enabled": True, "action_parameters": {"products": ["bic"]},
+                 "expression": '(http.request.headers["x-agent"][0] eq "s3cr3t-value")'}]},
+            "http_request_firewall_managed": {"id": "d" * 32, "rules": [
+                {"id": "3" * 32, "action": "execute", "enabled": True,
+                 "expression": "true", "action_parameters": {
+                     "id": "e" * 32, "overrides": {"sensitivity_level": "medium",
+                                                   "categories": [{"category": "wordpress",
+                                                                   "enabled": False}]}}}]},
+        }
+        self.access_rules = [{"id": "f" * 32, "mode": "block", "notes": "scanner",
+                              "configuration": {"target": "country", "value": "T1"},
+                              "scope": {"type": "zone"}, "created_on": "2026-12-01T00:00:00Z"}]
         self.zones = [{"id": ZONE_ID, "name": ZONE, "status": "active", "paused": False,
                        "type": "full", "name_servers": ["a.ns.cloudflare.com"],
                        "plan": {"name": "Free Website"}}]
@@ -108,14 +180,10 @@ class FakeCloudflare:
         body = json.loads(req.content) if req.content else None
         self.calls.append((req.method, path, body))
         if path == "/graphql":
-            if not self.can_read_analytics:
-                return self.fail(403, 10000, "Authentication error")
-            return httpx.Response(200, json={"data": {"viewer": {"zones": [{
-                "httpRequests1dGroups": [{"dimensions": {"date": "2026-12-09"},
-                                          "sum": {"requests": 100, "cachedRequests": 10,
-                                                  "bytes": 5000, "threats": 1,
-                                                  "pageViews": 40},
-                                          "uniq": {"uniques": 7}}]}]}}, "errors": None})
+            return self.graphql(body["query"])
+        if req.method == "GET" and path.startswith(f"/zones/{ZONE_ID}/") and (
+                "/rulesets" in path or "/firewall/" in path or path.endswith("/bot_management")):
+            return self.security_rest(path)
         if req.method != "GET":
             self.writes.append((req.method, path, body))
         if path == "/zones":
@@ -124,7 +192,10 @@ class FakeCloudflare:
             if not self.can_read_settings:
                 return self.fail(403, 9109, "Unauthorized to access requested resource")
             return self.ok([{"id": "ssl", "value": "strict"}, {"id": "min_tls_version",
-                                                               "value": "1.2"}])
+                                                               "value": "1.2"},
+                            {"id": "security_level", "value": "medium"},
+                            {"id": "browser_check", "value": "on"},
+                            {"id": "challenge_ttl", "value": 1800}])
         m = re.match(rf"^/zones/{ZONE_ID}/dns_records(?:/([0-9a-f]{{32}}))?$", path)
         if not m:
             return self.fail(404, 7003, "no route")
@@ -157,3 +228,59 @@ class FakeCloudflare:
             del self.records[rec_id]
             return self.ok({"id": rec_id})
         return self.fail(405, 0, "method")
+
+    # ---- GraphQL analytics ------------------------------------------------
+
+    def graphql(self, query: str) -> httpx.Response:
+        self.gql_queries.append(query)
+        if not self.can_read_analytics:
+            return self.fail(403, 10000, "Authentication error")
+        if self.gql_error:
+            return httpx.Response(200, json={"data": None, "errors": [self.gql_error]})
+        zone: dict = {}
+        if "settings {" in query:
+            zone["settings"] = {d: v for d, v in self.gql_limits.items() if d in query}
+        for alias, dataset, limit in re.findall(r"(?:(\w+):\s*)?(\w+)\(limit: (\d+)", query):
+            key = alias or dataset
+            if dataset == "firewallEventsAdaptiveGroups":
+                zone[key] = copy.deepcopy(self.fw_groups.get(alias, []))
+            elif dataset == "firewallEventsAdaptive":
+                lo = self.events_served
+                zone[key] = copy.deepcopy(self.fw_events[lo:lo + int(limit)])
+                self.events_served += len(zone[key])
+            elif dataset == "httpRequestsAdaptiveGroups":
+                zone[key] = copy.deepcopy(self.http_groups.get(alias, []))
+            elif dataset == "httpRequests1hGroups":
+                zone[key] = [{"dimensions": {"datetime": "2026-12-11T10:00:00Z"},
+                              **copy.deepcopy(self.http_day)}]
+            elif dataset == "httpRequests1dGroups":
+                zone[key] = [{"dimensions": {"date": "2026-12-09"},
+                              **copy.deepcopy(self.http_day)}]
+        return httpx.Response(200, json={"data": {"viewer": {"zones": [zone]}}, "errors": None})
+
+    events_served = 0
+
+    # ---- rulesets, IP access rules, bot management --------------------------
+
+    def security_rest(self, path: str) -> httpx.Response:
+        sub = path.removeprefix(f"/zones/{ZONE_ID}")
+        if sub == "/rulesets" or sub.startswith("/rulesets/"):
+            if not self.can_read_waf:
+                return self.fail(403, 10000, "request is not authorized")
+            if sub == "/rulesets":
+                return self.ok([{"id": "e" * 32, "name": "Cloudflare Managed Ruleset",
+                                 "kind": "managed", "phase": "http_request_firewall_managed"}],
+                               {"page": 1, "total_pages": 1})
+            phase = sub.split("/")[3]
+            if phase not in self.entrypoints:
+                return self.fail(404, 10003, "could not find entrypoint ruleset")
+            return self.ok(copy.deepcopy(self.entrypoints[phase]))
+        if sub == "/firewall/access_rules/rules":
+            if not self.can_read_firewall:
+                return self.fail(403, 10000, "Authentication error")
+            return self.ok(copy.deepcopy(self.access_rules), {"page": 1, "total_pages": 1})
+        if sub == "/bot_management":
+            if not self.can_read_bots:
+                return self.fail(403, 10000, "Authentication error")
+            return self.ok({"fight_mode": True, "enable_js": True, "using_latest_model": True})
+        return self.fail(404, 7003, "no route")
