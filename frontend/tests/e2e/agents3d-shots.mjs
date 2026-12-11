@@ -27,7 +27,12 @@ export const AGENTS = [
   { name: 'tasks-review', phase: 'running', place: 'cloud', repo: 'tasks', app: 'tasks', model: 'fable', started_at: ago(8) },
   { name: 'infra-check', phase: 'running', place: 'mac-mini', repo: 'homelab-k8s', app: null, model: 'haiku', started_at: ago(5) },
   { name: 'local-notes', phase: 'running', place: 'local', repo: 'knowledge', app: 'knowledge', model: 'local', started_at: ago(4), tokens: 20_000 },
+  { name: 'beam-busy', phase: 'running', place: 'mac-mini', repo: 'cookbook', app: 'cookbook', model: 'opus', started_at: ago(9), tool_calls: 80, recent_tools: 9 },
+  // Finished today: on the landing pad by the slab's front right corner, in the order they finished.
   { name: 'tallied-done', phase: 'finished', place: 'mac-mini', repo: 'tallied', app: 'tallied', model: 'opus', started_at: ago(30), last_at: ago(4) },
+  { name: 'tasks-stopped', phase: 'stopped', place: 'k3s', repo: 'tasks', app: 'tasks', model: 'sonnet', started_at: ago(90), last_at: ago(50) },
+  { name: 'old-fix', phase: 'resolved', place: 'mac-mini', repo: 'cookbook', app: 'cookbook', model: 'opus', started_at: ago(200), last_at: ago(120) },
+  { name: 'morning-run', phase: 'ended', place: 'cloud', repo: 'knowledge', app: 'knowledge', model: 'haiku', started_at: ago(300), last_at: ago(240) },
 ]
 
 const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] })

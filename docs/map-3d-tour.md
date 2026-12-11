@@ -27,7 +27,8 @@ camera every 12 s. It runs on the kiosk (`/?view=3d&kiosk=1`), in Full screen an
 ## A session stop
 
 The camera glides to the drone and follows it round its orbit for the whole stop, looking up to its
-height; if the drone lands or leaves the map mid-stop the tour moves on. The HUD reads
+height; if the drone finishes (and flies to the landing pad) or leaves the map mid-stop the tour moves
+on. Drones on the landing pad (sessions that finished today) are never stops. The HUD reads
 `AUTO TOUR ▸ SESSION <NAME>` (`AUTO TOUR ▸ A SESSION` in privacy mode). The drone's info panel opens with
 a **Working on** caption under the name, for example:
 

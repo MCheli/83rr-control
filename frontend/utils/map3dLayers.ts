@@ -285,6 +285,8 @@ export interface LayerOptions {
   calm?: boolean
   privacy?: () => boolean
   selectedAgent?: () => string | null
+  /** The drone under the mouse (a landed drone's name shows only then or when picked). */
+  hoveredAgent?: () => string | null
   onAgents?: (agents: Agent[], available: boolean) => void
 }
 
@@ -563,6 +565,7 @@ export class SceneLayers {
       active: opts.active,
       privacy: opts.privacy ?? (() => false),
       selected: opts.selectedAgent ?? (() => null),
+      hovered: opts.hoveredAgent,
       onData: opts.onAgents,
       px: this.px,
     })
@@ -604,8 +607,9 @@ export class SceneLayers {
     this.setVisible(this.show.host, this.show.net, this.show.agents)
     if (!world) return this.agents.setWorld(null, { x: 0, z: 0 })
     this.slab = slabLayout(world.width, world.height, this.dims)
-    // Drones with no app of their own circle over the slab's centre.
-    this.agents.setWorld(world, { x: 0, z: this.slab.zMid })
+    // Drones with no app of their own circle over the slab's centre; finished ones land on a pad by its front
+    // right corner.
+    this.agents.setWorld(world, { x: 0, z: this.slab.zMid }, this.slab)
     this.layoutHost()
     this.applyHost()
     this.applyNet()
@@ -624,9 +628,12 @@ export class SceneLayers {
     return { x: s.drumMid[0] + 2, z: s.drumMid[1] + 1.5, dist: panel ? 30 : 34, el: 0.36, az: turn }
   }
 
-  /** What the overview stop frames: the slab and the drums (width, depth), or null before the first layout. */
+  /** What the overview stop frames: the slab, the drums and the drones' landing pad (width, depth), or null before
+   *  the first layout. */
   extent(): { w: number; d: number } | null {
-    return this.slab ? { w: this.slab.extentW, d: this.slab.extentD } : null
+    if (!this.slab) return null
+    const pad = this.agents.padRight()
+    return { w: Math.max(this.slab.extentW, pad == null ? 0 : 2 * pad + 0.5), d: this.slab.extentD }
   }
 
   private layoutHost() {

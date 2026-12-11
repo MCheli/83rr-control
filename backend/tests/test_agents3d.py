@@ -4,6 +4,7 @@ All data here is synthetic (the shape of session-dispatch's status API, made-up 
 """
 
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
@@ -13,12 +14,14 @@ from fastapi.testclient import TestClient
 from app.agents3d import (
     ABOUT_MAX,
     CAP,
+    LANDED_CAP,
     Activity,
     Agents3D,
     about_from_detail,
     about_line,
     agents_from_state,
     app_for,
+    local_midnight,
     model_family,
     phase,
     place_of,
@@ -89,10 +92,10 @@ ROWS = [
         "last_at": iso(5),
     },
     {
-        "name": "gone-long-ago",
+        "name": "gone-yesterday",
         "state": "gone",
         "workdir": "/Users/demo/repos/tasks",
-        "at": iso(400),
+        "at": iso(800),
     },
     {"name": "perm-check-123", "state": "working", "workdir": "/Users/demo/repos/x", "at": iso(1)},
     {
@@ -109,7 +112,8 @@ ROWS = [
 def test_shape_and_privacy():
     out = agents_from_state(state(ROWS), {"minecraft"}, NOW.timestamp())
     names = [a["name"] for a in out]
-    assert names == ["drones-a", "local-one", "cook", "old-but-active", "infra"]
+    # Live first, then what finished today (NOW is 07:00 in New York), newest first.
+    assert names == ["drones-a", "local-one", "cook", "old-but-active", "infra", "old"]
     a = next(x for x in out if x["name"] == "drones-a")
     assert a == {
         "name": "drones-a",
@@ -193,6 +197,40 @@ def test_cap_live_first():
     out = agents_from_state(state(rows), set(), NOW.timestamp())
     assert len(out) == CAP
     assert all(a["phase"] == "running" for a in out[:30])
+
+
+def test_finished_today_stays_until_local_midnight():
+    ny = ZoneInfo("America/New_York")
+    # 23:50 in New York (04:50 UTC the next day): everything since 00:00 New York time is today.
+    now = datetime(2026, 12, 12, 4, 50, tzinfo=UTC).timestamp()
+    rows = [
+        {"name": "early", "state": "done", "at": "2026-12-11T05:01:00+00:00"},
+        {"name": "late", "state": "stopped", "at": "2026-12-12T04:40:00+00:00"},
+        {"name": "yesterday", "state": "done", "at": "2026-12-11T04:59:00+00:00"},
+        {"name": "no-time", "state": "done"},
+        {"name": "live-old", "state": "working", "at": "2026-12-01T00:00:00+00:00"},
+    ]
+    names = [a["name"] for a in agents_from_state(state(rows), set(), now, tz=ny)]
+    assert names == ["live-old", "late", "early"]
+    # Ten minutes later it is tomorrow: the pad is empty, the live one stays.
+    names = [a["name"] for a in agents_from_state(state(rows), set(), now + 600, tz=ny)]
+    assert names == ["live-old"]
+    # Midnight is the zone's, across a DST change too (2026-11-01 01:30 EST is after 00:00 EDT).
+    nov1 = datetime(2026, 11, 1, 6, 30, tzinfo=UTC).timestamp()
+    assert local_midnight(nov1, ny) == datetime(2026, 11, 1, 4, 0, tzinfo=UTC).timestamp()
+
+
+def test_cap_landed_after_live():
+    rows = [{"name": f"done-{i}", "state": "done", "at": iso(i + 1)} for i in range(40)]
+    rows += [{"name": f"live-{i}", "state": "working", "at": iso(300)} for i in range(10)]
+    out = agents_from_state(state(rows), set(), NOW.timestamp())
+    assert [a["phase"] for a in out[:10]] == ["running"] * 10
+    landed = [a["name"] for a in out[10:]]
+    assert landed == [f"done-{i}" for i in range(LANDED_CAP)], "the newest finished, at most 24"
+    # Many live ones leave less room: never over CAP in all.
+    rows += [{"name": f"more-{i}", "state": "waiting", "at": iso(2)} for i in range(30)]
+    out = agents_from_state(state(rows), set(), NOW.timestamp())
+    assert len(out) == CAP and sum(a["phase"] == "finished" for a in out) == CAP - 40
 
 
 def test_bad_input_is_empty():
