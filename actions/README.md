@@ -176,6 +176,32 @@ Writes need an allowed email like every action. The two GETs also accept the
 page's own signature as user `control-page`, so the page can show triage on its
 sign-in-free read view; that identity can't write, read the audit log or act.
 
+## Network: UniFi and Cloudflare (`app/net/`)
+
+The service also holds the UniFi API key and the Cloudflare token (optional
+Secrets `control-actions-unifi`, `control-actions-cloudflare`, plus
+`control-actions-ntfy` for the applied-change push), so it does both the reads
+and the guarded writes; the backend only signs and forwards. Design, guards and
+tests: the main README, "Network: UniFi and Cloudflare".
+
+| Endpoint | |
+|---|---|
+| `GET /v1/net/status` | `{unifi, cloudflare, ntfy: configured \| not configured, writes_per_hour}`; also for the page (`control-page`) |
+| `GET /v1/net/{unifi\|cloudflare}/read/{view}?…` | redacted reads. UniFi views: summary, overview, devices, device, pending_devices, clients, client, networks, wifi, firewall_zones, firewall_policies, acl_rules, dns_policies, traffic_lists, wans, vpn; Cloudflare: summary, zones, dns_records, settings, analytics. The page may read only the two `summary` views. 503 when not configured |
+| `POST /v1/net/{provider}/preview` | UniFi body `{resource, operation, id?, body?, allow_wifi_disconnect?, reason?}`, Cloudflare `{operation, id?, body?, zone?, allow_protected?, reason?}` → `{ok, summary, diff, confirm_token?, refused?, would_break?, proxy_change?, would_disconnect?, audit_id}`; audited (`<provider>-preview`, ok or refused) |
+| `POST /v1/net/{provider}/apply` | `{confirm_token, reason?}` → `{ok, audit_id, summary, result}` (200) or `{ok: false, error}` (409); audited (`<provider>-apply`: refused, or pending → ok/error) and pushed to ntfy |
+
+| Variable | Default |
+|---|---|
+| `UNIFI_API_KEY` | empty → UniFi "not configured" |
+| `UNIFI_BASE_URL` | `https://192.168.1.108/proxy/network/integration` |
+| `UNIFI_CA_FILE` | `app/net/unifi_gateway.pem` (the pinned gateway certificate) |
+| `UNIFI_SITE_ID` | the only site, or `default` |
+| `UNIFI_PORT_MAP` | `<switch mac or id>=<port>,…;…` the ports protected hosts use (narrows the power-cycle guard) |
+| `CLOUDFLARE_API_TOKEN` | empty → Cloudflare "not configured" |
+| `NET_WRITES_PER_HOUR` / `NET_PREVIEWS_PER_HOUR` | `10` / `60` per provider |
+| `NTFY_URL` / `NTFY_TOPIC` / `NTFY_PUBLISH_TOKEN` | `http://ntfy.ntfy.svc.cluster.local` / `homelab` / empty (no push) |
+
 ## Sign-in (backend)
 
 `backend/app/auth.py`, `backend/app/actions_api.py`; registered in `main.py`.

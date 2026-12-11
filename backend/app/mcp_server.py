@@ -35,7 +35,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from sqlalchemy import create_engine
 
-from . import signing
+from . import mcp_net, signing
 from .actions_api import ACTIONS, NAME, ActionsClient
 from .alerts import ALERTS_DESCRIPTION, AlertsError, NtfyReader, alerts_recent, ntfy_since
 from .auth import AuthSettings
@@ -63,7 +63,12 @@ the control-actions service with the caller's email: only allowlisted apps, ever
 audited (control_audit). Actions start and return at once with status "pending"; \
 control_audit_entry(audit_id) shows how they finished. alerts_triage_list shows alert \
 incidents (90 days) with their review status and note; alerts_triage_set records what an \
-incident was and how it was checked (audited like the other writes).\
+incident was and how it was checked (audited like the other writes). The unifi_* tools \
+read Mark's UniFi network (UDM SE gateway) and cloudflare_* his Cloudflare zones and DNS; \
+their changes take two steps: a *_preview tool returns a diff and a confirm token, and the \
+*_apply tool may be called only after Mark has seen that diff and said yes in the \
+conversation. Guards in the action service refuse changes that could cut off the LAN, the \
+servers or the connectors' DNS names.\
 """
 
 AUDITED = (
@@ -344,6 +349,10 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
         status, data_ = await call("POST", f"/v1/actions/{app}/{action}", body)
         out = data_ if isinstance(data_, dict) else {"detail": str(data_)[:300]}
         return {**out, "http_status": status}
+
+    # UniFi (unifi_*) and Cloudflare (cloudflare_*): reads, previews and applies, all
+    # through the action service, which alone holds their credentials (mcp_net.py).
+    mcp_net.register(server, call, _via)
 
     @server.tool(annotations=READ)
     async def control_actions_catalog() -> dict[str, Any]:

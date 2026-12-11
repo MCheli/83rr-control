@@ -7,10 +7,12 @@ dependencies = [
     "fastapi>=0.165.2",
     "uvicorn>=0.56.0",
     "kubernetes>=37.0.3",
+    "httpx>=0.29.0",
 ]
 
 [dependency-groups]
 dev = [
+    "cryptography>=51.0.1",
     # FastAPI's TestClient.
     "httpx>=0.29.0",
     "pytest>=9.2.0",
@@ -34,3 +36,6 @@ select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501"]
+# Guard messages and spec errors are long sentences (ported from MCheli/unifi-mcp).
+"app/net/unifi_guards.py" = ["E501"]
+"app/net/spec.py" = ["E501"]

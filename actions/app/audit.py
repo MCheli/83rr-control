@@ -119,6 +119,16 @@ class AuditLog:
             row = self._db.execute("SELECT * FROM audit WHERE id = ?", (audit_id,)).fetchone()
         return _row(row) if row else None
 
+    def count_since(self, app: str, action: str, since: float, results: tuple[str, ...]) -> int:
+        """Rows for app/action at or after `since` (unix time) with one of `results`."""
+        with self._lock:
+            row = self._db.execute(
+                f"SELECT COUNT(*) FROM audit WHERE app = ? AND action = ? AND at >= ?"
+                f" AND result IN ({','.join('?' * len(results))})",
+                (app, action, _iso(since), *results),
+            ).fetchone()
+        return int(row[0])
+
     def recent(self, limit: int = 50) -> list[dict]:
         limit = max(1, min(int(limit), 500))
         with self._lock:

@@ -160,6 +160,12 @@ const upsTone = computed(() => (!h.value?.ups ? 'muted' : !h.value.ups.up || h.v
       </Panel>
     </section>
 
+    <!-- Home network (UniFi) and Cloudflare DNS, read through the action service -->
+    <section class="grid gap-3 lg:grid-cols-2">
+      <NetworkPanel />
+      <CloudflarePanel />
+    </section>
+
     <section class="grid gap-3 lg:grid-cols-2">
       <!-- Top pods -->
       <Panel title="Top pods by memory" :icon="Container" :status="host.status.value">

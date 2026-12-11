@@ -33,14 +33,22 @@ READ_TOOLS = {
     "control_backups", "control_security", "control_logs", "control_metrics", "control_history",
     "control_actions_catalog", "control_audit", "control_audit_entry", "alerts_recent",
     "alerts_triage_list",
+    # UniFi and Cloudflare (mcp_net.py); a preview changes nothing.
+    "unifi_overview", "unifi_devices", "unifi_device", "unifi_pending_devices", "unifi_clients",
+    "unifi_client", "unifi_networks", "unifi_wifi", "unifi_firewall_zones",
+    "unifi_firewall_policies", "unifi_acl_rules", "unifi_dns_policies", "unifi_traffic_lists",
+    "unifi_wans", "unifi_vpn", "unifi_change_preview",
+    "cloudflare_zones", "cloudflare_dns_records", "cloudflare_zone_settings",
+    "cloudflare_analytics", "cloudflare_dns_preview",
 }
 WRITE_TOOLS = {"control_sync", "control_restart", "control_rollback", "control_resume_autosync",
-               "alerts_triage_set"}
+               "alerts_triage_set", "unifi_change_apply", "cloudflare_dns_apply"}
 
 
 class FakeActions:
     def __init__(self):
         self.calls = []
+        self.params = []
         self.triage = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -48,6 +56,18 @@ class FakeActions:
                                  request.content)
         body = json.loads(request.content or b"{}")
         self.calls.append((request.method, request.url.path, user, body))
+        self.params.append(dict(request.url.params))
+        if request.url.path.startswith("/v1/net/") and "/read/" in request.url.path:
+            if request.url.path.endswith("/read/missing"):
+                return httpx.Response(404, json={"detail": "unknown view"})
+            return httpx.Response(200, json={"view": request.url.path.rsplit("/", 1)[1],
+                                             "user": user})
+        if request.url.path.endswith("/preview"):
+            return httpx.Response(200, json={"ok": True, "confirm_token": "uc_tok",
+                                             "summary": "restart device 'AP'", "diff": [],
+                                             "audit_id": 11})
+        if request.url.path.endswith("/apply"):
+            return httpx.Response(200, json={"ok": True, "audit_id": 12, "result": {}})
         if request.url.path == "/v1/catalog":
             return httpx.Response(200, json={"apps": {"tasks-demo": {"actions": ["sync"]}},
                                              "protected": ["edge"]})
@@ -138,6 +158,43 @@ def test_tool_list_reads_and_writes(env):
         assert "audit log" in tools[name]["description"], name
     assert tools["control_rollback"]["annotations"]["destructiveHint"] is True
     assert tools["alerts_recent"]["description"].startswith("Recent homelab alerts")
+    for name in ("unifi_change_preview", "unifi_change_apply", "cloudflare_dns_preview",
+                 "cloudflare_dns_apply"):
+        assert "explicit" in tools[name]["description"] and "yes" in tools[name]["description"]
+    assert "show Mark the summary and diff" in tools["unifi_change_preview"]["description"]
+    assert tools["unifi_change_apply"]["annotations"]["destructiveHint"] is True
+
+
+def test_unifi_and_cloudflare_reads_go_signed_as_caller(env):
+    client, actions = env
+    out = payload(call(client, "unifi_clients", kind="wireless", limit=5))
+    assert out == {"view": "clients", "user": EMAIL}
+    assert actions.calls[-1][:3] == ("GET", "/v1/net/unifi/read/clients", EMAIL)
+    assert actions.params[-1] == {"kind": "wireless", "limit": "5", "offset": "0"}
+    payload(call(client, "unifi_networks", include_references=True))
+    assert actions.params[-1] == {"include_references": "true"}
+    r = rpc(client, "tools/call", {"name": "cloudflare_dns_records",
+                                   "arguments": {"name": "cookbook"}})
+    payload(r.json()["result"])
+    assert actions.calls[-1][1] == "/v1/net/cloudflare/read/dns_records"
+    assert actions.params[-1] == {"name": "cookbook"}
+
+
+def test_net_preview_and_apply_forward_with_reason(env):
+    client, actions = env
+    out = payload(call(client, "unifi_change_preview", resource="device", operation="restart",
+                       id="ap-1", reason="AP stuck"))
+    assert out["confirm_token"] == "uc_tok" and out["http_status"] == 200
+    method, path, user, body = actions.calls[-1]
+    assert (method, path, user) == ("POST", "/v1/net/unifi/preview", EMAIL)
+    assert body["resource"] == "device" and body["reason"] == "[MCP agent key] AP stuck"
+    payload(call(client, "unifi_change_apply", confirm_token="uc_tok"))
+    assert actions.calls[-1][1] == "/v1/net/unifi/apply"
+    assert actions.calls[-1][3]["confirm_token"] == "uc_tok"
+    payload(call(client, "cloudflare_dns_preview", operation="delete", id="a" * 32,
+                 allow_protected=False))
+    assert actions.calls[-1][1] == "/v1/net/cloudflare/preview"
+    assert actions.calls[-1][3]["allow_protected"] is False
 
 
 def test_agent_key_reads_summary(env):
