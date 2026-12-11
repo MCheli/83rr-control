@@ -19,6 +19,7 @@ from .dashboard import Dashboard
 from .data import DataBoard
 from .incidents import IncidentBoard
 from .mcp_server import mount as mount_mcp
+from .network import NetBoard, network_router
 from .routes_data import data_router
 from .routes_incidents import incidents_router
 from .scene3d import Scene3D
@@ -106,6 +107,10 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     # Alert incidents + triage (stored by the action service, so every change is audited).
     app.state.incidents = IncidentBoard(app.state.data, lambda: app.state.actions_client)
     app.include_router(incidents_router(app.state.incidents, app.state.data.settings.history_days))
+
+    # Network (UniFi) and Cloudflare panels, read through the action service (network.py).
+    app.state.net = NetBoard(lambda: app.state.actions_client)
+    app.include_router(network_router(app.state.net))
 
     # The MCP connector (control.markcheli.com/mcp); off until sign-in is configured.
     if mcp:

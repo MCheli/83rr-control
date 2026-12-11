@@ -14,6 +14,10 @@ claude.ai connector for the same data.
   own backend still has no write rights in Kubernetes.
 - **Claude can read and act** through the MCP connector at
   `control.markcheli.com/mcp`, with the same allowlist and audit log.
+- **The home network and DNS too** (Dec 10 2026): the UniFi gateway (UDM SE)
+  and Cloudflare, read and changed through the action service only, with a
+  preview → Mark's yes → apply step and guards that keep the LAN, the servers
+  and the connectors' names working. See "Network: UniFi and Cloudflare".
 
 v1 was read-only: no buttons that changed anything. v2 (Dec 7 2026) added
 the sign-in and the action service; the connector and alert triage followed.
@@ -42,7 +46,7 @@ and works down to phone width. Full-page screenshots of every tab are in
 | App detail | `/apps/<name>` | Status header with Sync / Restart / Roll back (signed in only), the "pinned: auto-sync paused" banner with Resume, pods table, per-app CPU and memory charts (1h–7d), deploy history with image and revision, log error/warning counts, alerts that mention the app, links to Argo CD, Grafana, logs and manifests |
 | **Deploys** | `/deploys` | Timeline across apps grouped by day, deploys-per-day chart, filter by app, window up to 90 days (Argo CD's last 10 per app plus the stored history) |
 | **Alerts** | `/alerts` | ntfy alerts grouped into incidents (a failure and its recovery are one row; firing, auto-recovered or "no recovery seen" after 24 h), each with a review: status (open, investigating, resolved, ignored) and a note on what happened, set signed in and kept in the audit log. Incidents needing attention on top ("recovered, not reviewed" when one fixed itself but nobody said why), reviewed ones collapsed below with their note; alerts per day, filters, search, up to 90 days. See "Alert triage" below |
-| **Infrastructure** | `/infrastructure` | CPU, memory, load, network and disk I/O charts with a 1h/6h/24h/7d picker, filesystems with fill bars, RAID, ECC, UPS (charge, load, runtime), node conditions, top pods by memory, Warning events, pods needing attention |
+| **Infrastructure** | `/infrastructure` | CPU, memory, load, network and disk I/O charts with a 1h/6h/24h/7d picker, filesystems with fill bars, RAID, ECC, UPS (charge, load, runtime), the **home network** (UniFi: gateway state and load, WAN throughput, devices, wired/Wi-Fi clients, clients per access point) and **Cloudflare DNS** (every record, proxied or DNS-only, guarded records marked with a lock), node conditions, top pods by memory, Warning events, pods needing attention |
 | **Uptime** | `/uptime` | Uptime Kuma monitors: status, latency sparkline, 24 h and 30 d uptime bars |
 | **Security** | `/security` | Certificate days-left for every public and `*.ops` host, fail2ban bans per jail and current bans, Postgres auth failures by source, Dependency-Track findings per image |
 | **Backups** | `/backups` | Every backup job (NAS, restic to R2, database dumps, AI Context): result, last run, age, size, runs, restore test |
@@ -427,6 +431,8 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/actions/catalog` | session; allowlisted apps with their actions, revisions and auto-sync state; every other app as protected |
 | `POST /api/actions/{app}/{action}` | session + `X-CSRF-Token`; `action` is `sync`, `restart`, `rollback` or `resume_autosync`; body `{revision_id?, reason?}` → `{audit_id, status: pending}` |
 | `/api/audit?limit=` | session; the action service's audit log, newest first |
+| `/api/network` | UniFi summary through the action service: `{version, devices {total, by_state}, clients {total, wired, wireless}, access_points [{name, model, state, clients}], wans [{name}], gateway {model, state, firmware, uptime_seconds, cpu_percent, memory_percent, uplink}}`; `{available: false}` without a UniFi key; cached 60 s |
+| `/api/cloudflare` | `{zones: [{name, status, records: [{name, type, content, proxied, protected}]}]}`; `{available: false}` without a Cloudflare token |
 
 Bad parameters answer 400. Pages with several sources carry a `sources`
 block with one entry per source.
@@ -601,8 +607,17 @@ the page itself stays LAN-only on server.ops.
   `CONTROL_NTFY_TOKEN`), and `alerts_triage_list(since="7d", status,
   include_reviewed=false, source, limit=50)`: incidents with their alerts,
   recovery link, triage state and note (see "Alert triage").
+- **Network read tools**: `unifi_overview`, `unifi_devices`, `unifi_device`,
+  `unifi_pending_devices`, `unifi_clients` (filters name, mac, ip, network,
+  kind), `unifi_client`, `unifi_networks`, `unifi_wifi`, `unifi_firewall_zones`,
+  `unifi_firewall_policies` (with a zone pair's ordering), `unifi_acl_rules`,
+  `unifi_dns_policies`, `unifi_traffic_lists`, `unifi_wans`, `unifi_vpn`;
+  `cloudflare_zones`, `cloudflare_dns_records` (filter name/type),
+  `cloudflare_zone_settings`, `cloudflare_analytics`. Previews:
+  `unifi_change_preview`, `cloudflare_dns_preview` (change nothing).
 - **Write tools**: `control_sync`, `control_restart`, `control_rollback`,
-  `control_resume_autosync`, `alerts_triage_set(incident_id, status, note)`.
+  `control_resume_autosync`, `alerts_triage_set(incident_id, status, note)`,
+  `unifi_change_apply(confirm_token)`, `cloudflare_dns_apply(confirm_token)`.
   Each signs its request with the caller's email
   and goes through the action service exactly like the page's buttons, so its
   allowlist, protected list, admission policies and audit log all apply; the
@@ -618,6 +633,83 @@ the page itself stays LAN-only on server.ops.
 | `CONTROL_MCP_ENABLED` | `true`; `/mcp` is mounted only when Google sign-in is configured |
 | `CONTROL_TZ` | `America/New_York` (alerts_recent times) |
 | `FORWARDED_ALLOW_IPS` | uvicorn: proxies trusted for `X-Forwarded-For` (the Deployment sets the pod network) |
+
+## Network: UniFi and Cloudflare
+
+Added Dec 10 2026 in place of a separate UniFi connector that was never
+deployed (its client, guards, fake API and tests moved here). Code:
+`actions/app/net/` (everything that talks to UniFi or Cloudflare) and
+`backend/app/mcp_net.py` + `backend/app/network.py` (tools and panels that
+only sign and forward).
+
+```
+claude.ai ─▶ /mcp (control-page backend: no UniFi key, no Cloudflare token)
+               │ signed with the caller's email (HMAC, as for every action)
+               ▼
+           control-actions ─┬─ HTTPS, pinned cert, X-API-KEY ─▶ UDM SE 192.168.1.108
+           (guards, tokens, ├─ HTTPS, Bearer token ───────────▶ api.cloudflare.com/client/v4
+            audit, ntfy)    └─ ntfy push on every applied change (topic homelab)
+```
+
+- **Only the action service holds the credentials** (Secrets
+  `control-actions-unifi` → `UNIFI_API_KEY`, `control-actions-cloudflare` →
+  `CLOUDFLARE_API_TOKEN`, `control-actions-ntfy` → `NTFY_PUBLISH_TOKEN`), so it
+  does the reads too: they come back redacted (Wi-Fi passphrases, RADIUS
+  secrets, VPN keys, anything key/password/token/secret-like) and the backend
+  just relays them. Missing a Secret, that side answers "not configured".
+- **UniFi**: the official Network Integration API only
+  (`/proxy/network/integration/v1`, spec for the gateway's version saved as
+  `actions/app/net/unifi_integration_v11.1.61.json`; every change body is
+  validated against it). TLS is verified, not skipped: the gateway's
+  self-signed certificate (`actions/app/net/unifi_gateway.pem`, CN unifi.local,
+  SHA-256 `1A:0E:88:08:…:E9:87:94`, valid to 2028-04-23) is the only trust
+  anchor and the hostname checked is unifi.local; any other certificate fails
+  the handshake before the key is sent. Refresh the file if the gateway renews it.
+- **Cloudflare**: API v4; reads zones, DNS records, zone settings and HTTP
+  analytics (settings and analytics say "the token lacks Zone Settings:Read /
+  Analytics:Read" instead of failing when the token can't read them).
+- **Changes are two steps.** `*_preview` reads the object, validates, runs the
+  guards and returns a before/after diff and a confirm token, bound to the
+  caller, the exact request and a hash of the object's current state (10
+  minutes, single use, in memory: a restart voids it). The tool descriptions
+  tell Claude to show Mark the diff and get his explicit yes first. `*_apply`
+  spends the token, re-reads the object and refuses if anything changed, runs
+  the guards again, sends the change, reads it back. At most 10 applied
+  changes per provider per hour (counted from the audit log, so it survives a
+  restart) and 60 previews.
+- **Audit**: every preview and apply is an audit row (app `unifi` or
+  `cloudflare`, action `unifi-preview`/`unifi-apply`/`cloudflare-preview`/
+  `cloudflare-apply`, result ok/refused/pending → ok/error, the summary and
+  diff, never a secret), visible in `control_audit`, `control_audit_entry` and
+  the Activity tab. Every applied change is pushed to ntfy.
+- **UniFi guards** (`actions/app/net/unifi_guards.py`, checked at preview and
+  again at apply; anything they can't decide is refused): the 192.168.1.0/24
+  LAN is never deleted, disabled, re-subnetted, re-zoned, isolated or cut off,
+  and no network may overlap it; WAN is never touched (the API has no port
+  forwarding or static routes either); no firewall policy or switch ACL rule
+  (new, edited, deleted, disabled or reordered) may block or shadow LAN →
+  gateway 443/22 or LAN ↔ 192.168.1.179/.161/.162; system-defined policies and
+  their zones are never deleted or edited; the UDM SE (recognised by model, as
+  it reports only "switching" and its WAN address), the USW Pro 24 and any
+  switch a protected host is wired to are never restarted, the gateway's ports
+  are never power-cycled, and neither is any port on a switch the R630, Mac
+  mini, NAS (.201) or HA Yellow (.121) is wired to (the API doesn't say which
+  port; `UNIFI_PORT_MAP` can name them); deleting or disabling a Wi-Fi
+  broadcast needs `allow_wifi_disconnect=true` and the preview lists who drops.
+- **Cloudflare guards** (`actions/app/net/cloudflare.py`): records for
+  control, knowledge, imessage, dispatch, mcp and tasks .markcheli.com, the
+  zone apex, MX, SPF, DKIM, DMARC and NS are refused unless
+  `allow_protected=true`, and the preview's `would_break` says what stops
+  working; a change between proxied and DNS-only is spelled out in
+  `proxy_change` and as the first diff line.
+- **Network**: control-actions may reach the gateway (192.168.1.108:443), ntfy
+  (:8080) and public HTTPS (Cloudflare) besides the Kubernetes API (homelab-k8s
+  `apps/control-actions/networkpolicy.yaml`).
+- Tests: `actions/tests/test_unifi_guards.py` (every guard against a fake
+  UniFi API shaped like the real one, including the real UDM SE's listing),
+  `test_cloudflare.py`, `test_net_gate.py` (tokens, rate limits, audit, ntfy,
+  redaction), `test_unifi_tls.py` (the pin against a real local TLS server),
+  `test_net_http.py` (signatures, who may read what).
 
 ## Roadmap
 

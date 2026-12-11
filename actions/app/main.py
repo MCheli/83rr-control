@@ -18,12 +18,17 @@ import re
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import signing
 from .audit import TRIAGE_STATUSES, AuditLog
 from .config import Settings, settings
 from .engine import Engine
 from .kube import Kube
+from .net.cloudflare import CloudflareError
+from .net.gate import ChangeError
+from .net.service import PAGE_VIEWS, PROVIDERS, VIEWS, NetService
+from .net.unifi import NotConfigured, UniFiError
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 log = logging.getLogger("actions")
@@ -38,12 +43,14 @@ NOTE_MAX = 1000
 
 
 def create_app(cfg: Settings | None = None, engine: Engine | None = None,
-               audit: AuditLog | None = None) -> FastAPI:
+               audit: AuditLog | None = None, net: NetService | None = None) -> FastAPI:
     cfg = cfg or settings
     if not cfg.signing_secret:
         log.error("CONTROL_ACTIONS_SIGNING_SECRET is empty: every request will be refused")
     audit = audit or (engine.audit if engine else AuditLog(cfg.db_path))
     engine = engine or Engine(cfg, Kube(cfg.argocd_namespace), audit)
+    net = net or NetService(audit)
+    log.info("network tools: %s", net.status())
     app = FastAPI(title="83rr control actions", docs_url=None, redoc_url=None, openapi_url=None)
 
     async def authenticate(request: Request, app_name: str = "-", action: str = "-",
@@ -180,5 +187,85 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
         log.info("%s triage %s -> %s (audit %s)", user, incident_id, status, rec.get("audit_id"))
         return {"audit_id": rec.get("audit_id"), "status": "ok",
                 "detail": f"{rec['history'][0]['from_status']} → {status}", "record": rec}
+
+    # ---- network: UniFi and Cloudflare (app/net) --------------------------
+    # Reads: GET /v1/net/{provider}/read/{view}?params (redacted; the page itself may
+    # read the small "summary" views). Writes: POST .../preview then .../apply with
+    # the confirm token; both audited (actions <provider>-preview / -apply).
+
+    def net_error(exc: Exception) -> JSONResponse:
+        status = getattr(exc, "status", None)
+        if isinstance(exc, NotConfigured) or "not configured" in str(exc):
+            code = 503
+        elif isinstance(status, int) and status in (400, 401, 403, 404):
+            code = 404 if status == 404 else 502 if status in (401, 403) else 400
+        elif isinstance(exc, ChangeError):
+            code = 400
+        else:
+            code = 502
+        return JSONResponse({"detail": str(exc)[:1000]}, status_code=code)
+
+    @app.get("/v1/net/status")
+    async def net_status(request: Request):
+        user, _, denied = await authenticate(request, "net", "net-read", page_reader=True)
+        if denied:
+            return denied
+        return net.status()
+
+    @app.get("/v1/net/{provider}/read/{view}")
+    async def net_read(request: Request, provider: str, view: str):
+        reader = provider in PROVIDERS and view in PAGE_VIEWS.get(provider, ())
+        user, _, denied = await authenticate(request, provider, "net-read", page_reader=reader)
+        if denied:
+            return denied
+        if provider not in PROVIDERS or view not in VIEWS[provider]:
+            return JSONResponse({"detail": "unknown view"}, status_code=404)
+        try:
+            return await run_in_threadpool(net.read, provider, view,
+                                           dict(request.query_params))
+        except (ChangeError, UniFiError, CloudflareError) as exc:
+            return net_error(exc)
+
+    async def net_body(request: Request, user: str, provider: str, action: str):
+        body = await request.body()
+        try:
+            params = json.loads(body or b"{}")
+            if not isinstance(params, dict):
+                raise ValueError
+        except ValueError:
+            aid = audit.record(user, provider, action, {}, "", "refused",
+                               "body is not a JSON object")
+            return None, JSONResponse({"audit_id": aid, "ok": False,
+                                       "detail": "body is not a JSON object"}, status_code=400)
+        return params, None
+
+    @app.post("/v1/net/{provider}/preview")
+    async def net_preview(request: Request, provider: str):
+        user, _, denied = await authenticate(request, provider, f"{provider}-preview")
+        if denied:
+            return denied
+        if provider not in PROVIDERS:
+            return JSONResponse({"detail": "unknown provider"}, status_code=404)
+        params, bad = await net_body(request, user, provider, f"{provider}-preview")
+        if bad:
+            return bad
+        reason = str(params.pop("reason", "") or "")[:500]
+        out = await run_in_threadpool(net.preview, user, provider, params, reason)
+        return JSONResponse(out, status_code=200)
+
+    @app.post("/v1/net/{provider}/apply")
+    async def net_apply(request: Request, provider: str):
+        user, _, denied = await authenticate(request, provider, f"{provider}-apply")
+        if denied:
+            return denied
+        if provider not in PROVIDERS:
+            return JSONResponse({"detail": "unknown provider"}, status_code=404)
+        params, bad = await net_body(request, user, provider, f"{provider}-apply")
+        if bad:
+            return bad
+        out = await run_in_threadpool(net.apply, user, provider,
+                                      str(params.get("confirm_token") or ""),
+                                      str(params.get("reason") or "")[:500])
+        return JSONResponse(out, status_code=200 if out.get("ok") else 409)
 
     return app
