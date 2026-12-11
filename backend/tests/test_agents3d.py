@@ -11,9 +11,12 @@ from conftest import make_dashboard
 from fastapi.testclient import TestClient
 
 from app.agents3d import (
+    ABOUT_MAX,
     CAP,
     Activity,
     Agents3D,
+    about_from_detail,
+    about_line,
     agents_from_state,
     app_for,
     model_family,
@@ -233,12 +236,30 @@ def test_helpers():
     assert tokens_total({"input": 1, "output": 2, "x": "no"}) == 3 and tokens_total(True) is None
 
 
+BRIEF = """# session-bus task 20261211-0828-6237
+
+- Your session name: x
+- Working directory: /Users/someone/repos/83rr-control
+
+## Task
+
+Task: fix the drones   in ~/repos/83rr-control/frontend
+so they hover. The PRIVATE second sentence must not show.
+
+Repo: ~/repos/83rr-control. More PRIVATE details.
+
+## How to report
+
+Write the PRIVATE report to /Users/someone/.session-bus-remote/tasks/x.result.md
+"""
+
+
 def detail(tool_counts, last_at=None, tokens=None):
     """session-dispatch's GET /api/session/{name}, with private text the answer must drop."""
     return {
         "status": {"name": "x", "state": "working"},
         "detail": {
-            "brief": {"text": "PRIVATE PROMPT do the thing"},
+            "brief": {"text": BRIEF},
             "transcript": {
                 "first_at": iso(30),
                 "last_at": last_at or iso(0.5),
@@ -312,7 +333,6 @@ def test_endpoint_is_public_cached_and_masked(setup):
     assert d["available"] is True
     assert {a["name"] for a in d["agents"]} >= {"drones-a", "cook", "leaky"}
     for word in (
-        "do the thing",
         "20261211-0828-6237",
         "session-bus/x",
         "session-bus/private-branch",
@@ -479,6 +499,7 @@ def test_enrichment_in_the_answer():
         "tokens": 1500,
         "denied": 1,
         "errors": 2,
+        "about": "Fix the drones in so they hover.",
     }
 
 
@@ -507,3 +528,65 @@ def test_ttl():
     t[0] += 6
     a.agents3d()
     assert len(fake.state_calls()) == 2
+
+
+# ---- about ------------------------------------------------------------------------------------
+
+
+def test_about_from_the_brief_first_sentence_no_paths():
+    assert about_from_detail(detail({"Bash": 1})) == "Fix the drones in so they hover."
+    assert about_line("Task:   Make   the\n  tour visit sessions. Then more.") == (
+        "Make the tour visit sessions."
+    )
+    assert about_line("Goal: look at /Users/me/x.txt and ~/notes/y.md now") == "Look at and now"
+    # URLs are not paths; and/or is not a path.
+    assert about_line("check https://server.ops.example.com/x and/or retry.") == (
+        "Check https://server.ops.example.com/x and/or retry."
+    )
+
+
+def test_about_truncates_on_a_word_boundary():
+    out = about_line("Task: " + " ".join(["word"] * 80))
+    assert len(out) <= ABOUT_MAX and out.endswith("…") and not out.endswith(" …")
+    assert out[:-1].split(" ")[-1] == "word", "cut between words"
+
+
+def test_about_is_masked():
+    out = about_line(f"Use token {GH} to push.")
+    assert GH not in out and "[masked]" in out
+
+
+def test_about_prefers_a_title_and_missing_detail_gives_none():
+    d = {"detail": {"title": "Ship the tour", "brief": {"text": "x"}}}
+    assert about_from_detail(d) == "Ship the tour"
+    for d in (
+        None,
+        {},
+        {"detail": None},
+        {"detail": {"brief": None}},
+        {"detail": {"brief": {"error": "x"}}},
+    ):
+        assert about_from_detail(d) is None
+    assert about_line("## Task\n\n") is None and about_line("   ") is None
+
+
+def test_about_in_the_answer_and_blocked_sessions_read_once():
+    fake = Fake(
+        [
+            {"name": "busy", "state": "working", "workdir": "/r/repos/tasks", "at": iso(5)},
+            {"name": "stuck", "state": "blocked", "workdir": "/r/repos/tasks", "at": iso(50)},
+        ]
+    )
+    client = SessionsClient("http://d", httpx.Client(transport=httpx.MockTransport(fake.handler)))
+    clock = Clock(NOW.timestamp())
+    a = Agents3D(lambda: client, clock=clock, activity=sync_activity(lambda: client, clock))
+    a.cache.clock = clock
+    rows = {r["name"]: r for r in a.agents3d()["agents"]}
+    assert rows["busy"]["about"] == "Fix the drones in so they hover."
+    assert rows["stuck"]["about"] == "Fix the drones in so they hover."
+    for _ in range(3):
+        clock.t += 31
+        a.agents3d()
+    calls = fake.detail_calls()
+    assert calls.count("stuck") == 1, "a blocked session is read once"
+    assert calls.count("busy") >= 3

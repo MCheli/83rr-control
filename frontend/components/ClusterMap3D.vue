@@ -19,19 +19,23 @@
 // its description, pods and health, memory and CPU, restarts, last deploy, Argo CD state, age and its alert
 // incidents with their triage notes; at an overview stop the whole server. The camera keeps the namespace in the
 // part of the screen the panel leaves free (a view offset).
+// The tour's order comes from utils/tour.ts: mostly what is active now (failing or not-ready pods, alerts, a deploy
+// in the last 6 h, and each live session's drone as a stop of its own, where the camera follows the drone and the
+// panel shows what the session is working on), a quiet namespace now and then, the overview every fifth stop.
 // three.js r170 is vendored in vendor/three (MIT). Nuxt loads this component (and three.js with it) only
 // when someone picks 3D. Each kind of mark is one instanced draw; the render loop runs only while the view
 // is on screen and the tab is visible, and everything is disposed when the view closes.
 import * as THREE from '../vendor/three/three.module.min.js'
 import { ago, bytes, cores, duration } from '~/utils/format'
 import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
-import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
+import { alertCounts, alertLists, alertWhen, columnHeight, cssRgb, rayColumn, recentlyDeployed, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
+import { deployTimes, isLiveDrone, newTour, nextStop } from '~/utils/tour'
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
 import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
 import { SLAB_T } from '~/utils/map3dHost'
-import { PHASE_CSS, PHASE_WORD, PLACE_RGB, agentFacts, type Agent } from '~/utils/map3dAgents'
+import { PHASE_CSS, PHASE_WORD, PLACE_RGB, activity, agentFacts, type Agent } from '~/utils/map3dAgents'
 
 const props = defineProps<{
   namespaces: any[]
@@ -72,6 +76,8 @@ const root = ref<HTMLElement | null>(null)
 const labelsEl = ref<HTMLElement | null>(null)
 const touring = ref(true)
 const trackName = ref<string | null>(null)
+// The drone the tour is following now (a session stop), or null.
+const tourDrone = ref<string | null>(null)
 const fps = ref(0)
 const ALERT_WINDOW_S = 24 * 3600
 const alertsByNs = ref<Record<string, number>>({})
@@ -558,19 +564,33 @@ function frameField() {
   }
 }
 
-function stops() {
-  return built ? cameraStops(built.clusters, alertsByNs.value) : []
-}
-
-function tourStop(k: number) {
-  const s = stops()
-  if (k % 5 === 0 || !s.length) return null
-  return s[(k - 1 - Math.floor(k / 5)) % s.length]
+// The tour's order (utils/tour.ts): mostly what is active now (failing pods, alerts, recent deploys, live sessions
+// as drone stops), a quiet namespace now and then, the overview every fifth stop. Asked once per stop only.
+let tour = newTour()
+function planStop() {
+  const nowMs = Date.now()
+  const clusters = built?.clusters ?? []
+  const drones =
+    layerShow.value.agents && layers
+      ? agentsData.value.filter((a) => isLiveDrone(a) && layers!.agents.position(a.name)).map((a) => ({ name: a.name, phase: a.phase, activity: activity(a) }))
+      : []
+  const r = nextStop(tour, {
+    namespaces: clusters.map((c) => c.ns),
+    alerts: alertsByNs.value,
+    deployedAt: deployTimes(clusters.map((c) => c.ns), deploys.value, (p) => recentlyDeployed(p, props.map)),
+    drones,
+    nowMs,
+    host: layerShow.value.host,
+  })
+  tour = r.state
+  return r.stop
 }
 
 function stopTour() {
   touring.value = false
   trackName.value = null
+  tourDrone.value = null
+  agentSel.value = null
   stopIdx = -1
   infoStop.value = null
   cancelRipple(ripple)
@@ -624,6 +644,7 @@ function toggleTour() {
   touring.value = true
   tourClock = 0
   stopIdx = -1
+  tour = newTour()
 }
 function resetView() {
   stopTour()
@@ -672,21 +693,39 @@ function advance(dt: number) {
     const k = Math.floor(tourClock / FOCUS_S)
     if (k !== stopIdx) {
       stopIdx = k
-      let c = tourStop(k)
-      // One stop in five is the app with the most drones working on it (when there are any).
-      if (k % 5 === 3 && layerShow.value.agents) {
-        const app = layers?.agents.busiest()
-        const hit = app ? built?.clusters.find((x) => x.ns.name === app) : null
-        if (hit) c = hit
+      const s = planStop()
+      tourDrone.value = null
+      const p = s.kind === 'agent' ? layers?.agents.position(s.name) : null
+      if (s.kind === 'agent' && p) {
+        // A session: glide to its drone and follow it round its orbit (below), with its panel and caption.
+        tourDrone.value = s.name
+        trackName.value = null
+        infoNow.value = Date.now()
+        infoStop.value = { ns: null, key: ++panelKey, agent: s.name }
+        agentSel.value = s.name
+        Object.assign(goal, { x: p.x, z: p.z, dist: props.lite ? 22 : 20, el: 0.5 })
+        lookYGoal = p.y * 0.8
+      } else {
+        const c = s.kind === 'ns' ? built?.clusters.find((x) => x.ns.name === s.ns) : null
+        // The host stop: the slab's back corner with the drums, bay lights and UPS.
+        const host = !c && s.kind === 'host' && layerShow.value.host ? layers?.hostView(goal.az, !props.lite) : null
+        trackName.value = c ? c.ns.name : host ? 'THE R630' : null
+        setInfoStop(c ? c.ns.name : null, !!host)
+        if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
+        else if (host) Object.assign(goal, host)
+        else Object.assign(goal, { x: 0, z: 0, dist: props.lite ? overviewDist : overviewDistPanel, el: 0.88 })
+        rippleTo(c ? c.ns.name : null, c ? c.x : 0, c ? c.z : 0)
       }
-      // Every other overview stop is the host layer's: the slab's back corner with the drums, bay lights and UPS.
-      const host = !c && k % 10 === 5 && layerShow.value.host ? layers?.hostView(goal.az, !props.lite) : null
-      trackName.value = c ? c.ns.name : host ? 'THE R630' : null
-      setInfoStop(c ? c.ns.name : null, !!host)
-      if (c) Object.assign(goal, { x: c.x, z: c.z, dist: Math.min(40, Math.max(24, 18 + c.radius * 3)), el: 0.6 })
-      else if (host) Object.assign(goal, host)
-      else Object.assign(goal, { x: 0, z: 0, dist: props.lite ? overviewDist : overviewDistPanel, el: 0.88 })
-      rippleTo(c ? c.ns.name : null, c ? c.x : 0, c ? c.z : 0)
+    }
+    if (tourDrone.value) {
+      const p = layers?.agents.position(tourDrone.value)
+      // Gone mid-stop (it finished and faded, or the layer went off): on to the next stop.
+      if (!p || !layerShow.value.agents) tourClock = (stopIdx + 1) * FOCUS_S
+      else {
+        goal.x = p.x
+        goal.z = p.z
+        lookYGoal = p.y * 0.8
+      }
     }
     goal.az += dt * 0.045
   }
@@ -696,7 +735,7 @@ function advance(dt: number) {
   cam.dist = smooth(cam.dist, goal.dist, 0.6 * r, dt)
   cam.el = smooth(cam.el, goal.el + (touring.value ? 0.08 * Math.sin(sim * 0.09) : 0), 0.5 * r, dt)
   cam.az = smooth(cam.az, goal.az, 0.9 * r, dt)
-  lookY = smooth(lookY, touring.value ? 1.2 : lookYGoal, 0.8, dt)
+  lookY = smooth(lookY, touring.value && !tourDrone.value ? 1.2 : lookYGoal, 0.8, dt)
   stepRipple(ripple, cam, sim)
   placeSelection(dt)
   if (!built) return
@@ -1226,7 +1265,7 @@ defineExpose({ resetView, toggleTour })
     <div ref="labelsEl" class="m3-labels" />
     <div class="m3-fx" />
     <div class="m3-hud m3-tl">
-      <template v-if="touring">AUTO TOUR ▸ {{ trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
+      <template v-if="touring">AUTO TOUR ▸ {{ tourDrone ? (privacy ? 'A SESSION' : `SESSION ${tourDrone.toUpperCase()}`) : trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
       <template v-else>DRAG TO TURN · {{ lite ? 'PINCH' : 'SCROLL' }} TO ZOOM · {{ lite ? 'TAP' : 'CLICK' }} A COLUMN</template>
     </div>
     <div v-if="!kiosk" class="m3-ctrl">
@@ -1290,8 +1329,11 @@ defineExpose({ resetView, toggleTour })
           </div>
         </template>
         <template v-else-if="info.kind === 'agent'">
-          <div class="cap">AGENT · CLAUDE CODE SESSION<button class="x" aria-label="Close" @click="closeAgent">×</button></div>
+          <div class="cap">AGENT · CLAUDE CODE SESSION<template v-if="touring"> · AUTO TOUR</template><button class="x" aria-label="Close" @click="closeAgent">×</button></div>
           <div class="title ag" :style="{ borderLeftColor: PHASE_CSS[info.agent.phase] ?? PHASE_CSS.running }">{{ privacy ? 'A session' : info.agent.name }}</div>
+          <!-- What it is doing (the backend's `about`, from its task). Never on the privacy screen: prompts can be personal. -->
+          <div v-if="privacy" class="about off"><span>Working on</span>Details hidden in privacy mode</div>
+          <div v-else-if="info.agent.about" class="about"><span>Working on</span><p>{{ info.agent.about }}</p></div>
           <div class="state" :style="{ color: PHASE_CSS[info.agent.phase] ?? PHASE_CSS.running }"><i />{{ PHASE_WORD[info.agent.phase] ?? info.agent.phase }}</div>
           <dl class="grid">
             <div v-for="[k, v] in info.facts.filter(([k]) => k !== 'Phase')" :key="k" :class="{ wide: !lite && (k === 'Repo' || k === 'Runs on') }">
@@ -1720,6 +1762,43 @@ defineExpose({ resetView, toggleTour })
   border-left: 0.16em solid;
   padding-left: 0.4em;
   overflow-wrap: anywhere;
+}
+/* The session's caption: what it is working on, in larger type under its name. */
+.m3-info .about {
+  margin-top: 0.7em;
+  font-size: max(14px, 2.1cqh);
+  line-height: 1.3;
+  color: #e6f6ff;
+}
+.m3-info .about span {
+  display: block;
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: max(9px, 1.15cqh);
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #49b3cf;
+  margin-bottom: 0.25em;
+}
+.m3-info .about p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+/* Not .hidden: Tailwind's utility of that name would hide it. */
+.m3-info .about.off {
+  color: #8aa0ad;
+  font-style: italic;
+}
+.m3-info.lite .about {
+  font-size: 14px;
+  margin-top: 0.45em;
+}
+/* Phones: at most three lines. */
+.m3-info.lite .about p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
 }
 .m3-info .go {
   display: inline-block;

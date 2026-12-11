@@ -26,6 +26,8 @@ export interface Agent {
   tokens?: number
   denied?: number
   errors?: number
+  /** One short line on what it is working on (from its task); never shown in privacy mode. */
+  about?: string
 }
 
 export const AGENT_CAP = 48
