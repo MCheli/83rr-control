@@ -53,6 +53,31 @@ ALWAYS_PROTECTED = (
 
 ACTIONS = ("sync", "restart", "rollback", "resume_autosync")
 
+# The Alert responder (k3s pod sessions started by the alert dispatcher, MCheli/session-dispatch
+# app/responder.py). The control-page backend marks its calls with "agent": "alert-responder" in
+# the signed body (they come with the responder's own MCP key). For those calls only: restart or
+# sync, never an app on RESPONDER_DENY or one whose name looks like a database, never a restart
+# that would touch a StatefulSet, never the same app twice in RESPONDER_APP_GAP_S, at most
+# RESPONDER_PER_HOUR fixes an hour. Mark's and every other caller's actions are unaffected.
+RESPONDER_AGENT = "alert-responder"
+RESPONDER_ACTIONS = ("restart", "sync")
+RESPONDER_DENY = (
+    # databases and stateful stores
+    "cloudnative-pg", "basic-memory", "seafile", "opensearch",
+    # Plex, ARK and the other game server
+    "plex", "asa", "ark", "minecraft",
+    # core: Argo CD, ingress/edge, DNS, the control plane, this console, session dispatch
+    "root", "argocd", "argo-cd", "edge", "ingress", "ingress-nginx", "traefik", "coredns",
+    "kube-dns",
+    "kube-system", "cert-manager", "registry", "control-page", "control-actions",
+    "session-dispatch", "agents",
+    # monitoring and alerting (the responder's own eyes)
+    "prometheus", "grafana", "node-exporter", "kube-state-metrics", "fluent-bit",
+    "opensearch-dashboards", "uptime-kuma", "ntfy", "deptrack", "openclaw",
+)
+RESPONDER_DB_PATTERN = (r"(postgres|mysql|mariadb|redis|valkey|mongo|database"
+                        r"|(^|-)db($|-)|(^|-)pg($|-))")
+
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
@@ -74,6 +99,15 @@ class Settings:
         default_factory=lambda: tuple(
             e.lower() for e in _list("CONTROL_ACTIONS_ALLOWED_EMAILS", ())
         )
+    )
+    responder_deny: tuple[str, ...] = field(
+        default_factory=lambda: RESPONDER_DENY + _list("CONTROL_ACTIONS_RESPONDER_DENY", ())
+    )
+    responder_per_hour: int = field(
+        default_factory=lambda: int(_env("CONTROL_ACTIONS_RESPONDER_PER_HOUR") or 4)
+    )
+    responder_app_gap_s: float = field(
+        default_factory=lambda: float(_env("CONTROL_ACTIONS_RESPONDER_APP_GAP_S") or 3600)
     )
     allowlist: tuple[str, ...] = field(
         default_factory=lambda: _list("CONTROL_ACTIONS_ALLOWLIST", DEFAULT_ALLOWLIST)

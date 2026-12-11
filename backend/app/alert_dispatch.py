@@ -40,6 +40,12 @@ log = logging.getLogger(__name__)
 USER = "alert-dispatcher"
 NOTICE_TAG = "alert-dispatch"
 TEST_MARK = "[dispatch-test]"
+# The test of the responder's fix path (MCheli/session-dispatch app/responder.py).
+TEST_MARKS = (TEST_MARK, "[dispatch-test-fix]")
+
+
+def is_test(title: str) -> bool:
+    return any(m in title for m in TEST_MARKS)
 MIN_PRIORITY = 4
 _ROUTE_TEST = re.compile(r"opensearch alert test|uptime kuma alert test|^homelab \[uptime-kuma\]$",
                          re.I)
@@ -55,7 +61,7 @@ def _env(name: str, default: str = "") -> str:
 def is_candidate(alert: dict) -> bool:
     """Should this one push wake Claude (before triage, debounce and caps)?"""
     title = str(alert.get("title") or "")
-    if TEST_MARK in title:
+    if is_test(title):
         return classify(alert).role != "recover"
     tags = [str(t) for t in alert.get("tags") or []]
     if NOTICE_TAG in tags or title.lower().startswith("alert dispatch"):
@@ -90,7 +96,7 @@ def offers(incidents: list[dict], since: float) -> list[dict]:
             continue
         latest = max(cands, key=lambda a: a["epoch"])
         ns, app = where(inc, latest)
-        title = next((a["title"] for a in cands if TEST_MARK in str(a.get("title") or "")),
+        title = next((a["title"] for a in cands if is_test(str(a.get("title") or ""))),
                      inc["title"])
         out.append({
             "id": inc["id"],

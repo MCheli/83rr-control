@@ -752,6 +752,23 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
   Kubernetes RBAC for it. The session is `alert-<key>`; the triage note and the
   Alerts tab link name it (`/sessions/alert-<key>`). `routine` (the Claude routine
   fire API) stays as the alternative.
+- **Fixes (Dec 11 2026, Mark's yes):** the responder may restart a crash-looping
+  allowlisted app or re-sync one stuck after a deploy, at most 2 per run, and records
+  each as `FIX: <restart|sync> <app>, audit <id>, reason: <cause>, result:
+  <healthy|failed>` in the triage note (`NEEDS MARK:` plus a Tasks item when it fails).
+  Responder pods use their own MCP key (`CONTROL_MCP_RESPONDER_KEY_SHA256`, caller
+  `alert-responder`). With that key the MCP layer refuses every write except triage,
+  restart and sync, and marks restarts/syncs `"agent": "alert-responder"` in the
+  signed body. control-actions then refuses, for those calls only: any other action,
+  the responder deny list (databases and DB-named apps, Plex, ARK/game servers, Argo
+  CD, edge/ingress, DNS, monitoring, control-page/control-actions, session-dispatch;
+  `config.RESPONDER_DENY`), a restart that would touch a StatefulSet, the same app
+  twice within an hour, and more than 4 fixes an hour. Mark's and other agents' calls
+  are unaffected. Audit rows carry `agent`; `alerts_dispatch_status.responder_fixes`
+  lists the last 24 h of them for the hourly check to verify. The fire text starts
+  with a `Dispatched at:` line in Eastern time with the current UTC offset (the pod
+  has no time zone data). Test markers: `[dispatch-test]` (set ignored) and
+  `[dispatch-test-fix]` (restart server-site as a real fix, then resolved).
 - **Intake**: one long-lived ntfy JSON stream (`/homelab/json?since=<last id>`, the
   claude-reader token), reconnecting with backoff; each push is written to the
   history store at once.
