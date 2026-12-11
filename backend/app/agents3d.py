@@ -127,12 +127,23 @@ def model_family(model: Any) -> str:
 
 
 def place_of(row: dict) -> str:
+    """Where it runs: the row's `place`, else session-dispatch's `where` (k3s Jobs), else a local
+    model (`backend: local` or the model's name) on the Mac mini, else the Mac mini."""
     p = str(row.get("place") or "").lower()
     if p in PLACES:
         return p
-    if LOCAL_MODEL.search(str(row.get("model") or "")):
+    w = str(row.get("where") or "").lower()
+    if w in ("k3s", "cloud"):
+        return w
+    if is_local_backend(row):
         return "local"
     return "mac-mini"
+
+
+def is_local_backend(row: dict) -> bool:
+    return str(row.get("backend") or "").lower() == "local" or bool(
+        LOCAL_MODEL.search(str(row.get("model") or ""))
+    )
 
 
 def _epoch(iso: Any) -> float | None:
@@ -176,7 +187,9 @@ def agent(row: dict, namespaces: set[str]) -> dict:
         "place": place_of(row),
         "repo": repo,
         "app": app_for(repo, namespaces),
-        "model": model_family(row.get("model")),
+        "model": "local"
+        if str(row.get("backend") or "").lower() == "local"
+        else model_family(row.get("model")),
         "started_at": row.get("at") if isinstance(row.get("at"), str) else None,
     }
     if isinstance(row.get("last_at"), str):

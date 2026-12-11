@@ -283,8 +283,9 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
   between places.
 - *LED* = state: running blue (the map's accent), waiting amber, blinking
   slowly (waiting on Mark), finished green, stopped or ended gray. *Tint* of
-  the hull and rotor rims = where it runs: Mac mini silver, k3s teal, cloud
-  violet, a local model orange. *Size* = total tokens (log, 0.7–1.4×; 1×
+  the hull and rotor rims = where it runs: Mac mini silver, k3s teal (a
+  session-dispatch Job, its `where`), cloud violet, a local model on the Mac
+  mini orange. *Size* = total tokens (log, 0.7–1.4×; 1×
   without). *Spin and bob* = how busy (its recent tools, else running steady
   and waiting slow). A short *beam* drops onto the app when its tool-call count
   went up since the last poll. Finished, stopped and ended drones *land* on a

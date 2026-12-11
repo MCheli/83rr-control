@@ -68,7 +68,8 @@ for (const [label, vp, path, act] of shots) {
     stats: window.__map3d ? { fps: window.__map3d.fps, draws: window.__map3d.draws, geometries: window.__map3d.geometries } : null,
     names: [...document.querySelectorAll('.m3-agent-label')].filter((d) => Number(d.style.opacity) > 0.05).map((d) => d.textContent),
   }))
-  const file = join(OUT, `${PREFIX}-${label}.png`)
+  // NAME_<label>=file.png overrides a shot's file name (dashes in the label become underscores).
+  const file = join(OUT, process.env[`NAME_${label.replace(/-/g, '_')}`] || `${PREFIX}-${label}.png`)
   await page.screenshot({ path: file })
   console.log(label, JSON.stringify(state), errors.length ? `ERRORS: ${errors.slice(0, 3).join(' | ')}` : 'no errors', file)
   if (label === 'kiosk-privacy' && state.names.length) {
