@@ -85,6 +85,30 @@ def test_map_completed_pod_is_done():
     assert tiles(client.get("/api/map").json())["job-1"]["health"] == "done"
 
 
+def _failed_job_pod(name, namespace, labels):
+    p = pod(name, namespace, uid=f"u-{name}")
+    p["metadata"]["labels"] = labels
+    p["metadata"]["ownerReferences"] = [{"kind": "Job", "name": name.rsplit("-", 1)[0]}]
+    p["status"]["phase"] = "Failed"
+    p["status"]["containerStatuses"][0]["ready"] = False
+    p["status"]["containerStatuses"][0]["state"] = {"terminated": {"exitCode": 1}}
+    return p
+
+
+def test_failed_agent_run_is_a_finished_run_not_a_failing_pod():
+    run = _failed_job_pod("agent-x-1-abcde", "agents", {"app.kubernetes.io/name": "agent-runner"})
+    backup = _failed_job_pod("backup-1-abcde", "batch", {"app": "backup"})
+    client = TestClient(create_app(make_dashboard(kube=FakeKube(pods=[run, backup], apps=[]))))
+    t = tiles(client.get("/api/map").json())
+    a = t["agent-x-1-abcde"]
+    assert a["health"] == "done" and a["status"] == "Finished" and a["phase"] == "Failed"
+    assert a["is_ready"] is True
+    # Any other failed Job still shows as failed.
+    assert t["backup-1-abcde"]["health"] == "bad"
+    pods = client.get("/api/summary").json()["pods"]
+    assert pods["not_ready"] == 1 and pods["restarting"] == 0  # only the backup pod
+
+
 def test_map_degrades_without_prometheus():
     def down(request):
         raise httpx.ConnectError("connection refused")

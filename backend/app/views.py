@@ -73,6 +73,18 @@ def _owner(meta: dict) -> str | None:
     return f"{kind}/{name}"
 
 
+AGENT_RUNNER_LABEL = ("app.kubernetes.io/name", "agent-runner")
+
+
+def is_agent_run(meta: dict) -> bool:
+    """A session-dispatch k3s session run: a Job's pod labelled app.kubernetes.io/name=agent-runner
+    (namespace `agents`). Its end, success or failure, is the run's result, not a broken service."""
+    key, value = AGENT_RUNNER_LABEL
+    refs = meta.get("ownerReferences") or []
+    labelled = (meta.get("labels") or {}).get(key) == value
+    return labelled and any(r.get("kind") == "Job" for r in refs)
+
+
 def boot_restart(last_restart: datetime | None, boot_at: datetime | None) -> bool:
     """True when the pod's last restart was the node booting (within the settle window)."""
     if not last_restart or not boot_at:
@@ -112,7 +124,11 @@ def pod_view(pod: dict, now: datetime, boot_at: datetime | None = None) -> dict:
     )
     created = parse_time(meta.get("creationTimestamp"))
     phase = status.get("phase", "Unknown")
-    if meta.get("deletionTimestamp"):
+    # A failed agent run is a finished run (its result is in session-dispatch), not a failing pod.
+    finished_run = phase == "Failed" and is_agent_run(meta)
+    if finished_run:
+        display = "Finished"
+    elif meta.get("deletionTimestamp"):
         display = "Terminating"
     elif waiting:
         display = waiting
@@ -122,7 +138,8 @@ def pod_view(pod: dict, now: datetime, boot_at: datetime | None = None) -> dict:
     recent_restart = bool(
         last_restart and (now - last_restart).total_seconds() < RECENT_RESTART_SECONDS
     )
-    is_ready = phase == "Succeeded" or (bool(containers) and ready == len(containers))
+    all_ready = bool(containers) and ready == len(containers)
+    is_ready = phase == "Succeeded" or finished_run or all_ready
     after_boot = boot_restart(last_restart, boot_at)
     # Restarting = stuck in a back-off now, or restarted in the last hour, unless that restart
     # was the node booting and the pod has come back ready. The raw count stays in "restarts".
@@ -133,6 +150,7 @@ def pod_view(pod: dict, now: datetime, boot_at: datetime | None = None) -> dict:
         "uid": meta.get("uid"),
         "phase": phase,
         "status": display,
+        "finished_run": finished_run,
         "ready": f"{ready}/{len(containers)}",
         "is_ready": is_ready,
         "restarts": restarts,
@@ -390,7 +408,7 @@ class AppIndex:
 
 def _health(view: dict) -> str:
     """ok / warn / bad / done: one word for the tile colour in the health view."""
-    if view["phase"] == "Succeeded":
+    if view["phase"] == "Succeeded" or view.get("finished_run"):
         return "done"
     if view["phase"] == "Failed" or view["restarting"] or view["status"] in BAD_WAITING:
         return "bad"
