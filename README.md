@@ -770,7 +770,9 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
   lists the last 24 h of them for the hourly check to verify. The fire text starts
   with a `Dispatched at:` line in Eastern time with the current UTC offset (the pod
   has no time zone data). Test markers: `[dispatch-test]` (set ignored) and
-  `[dispatch-test-fix]` (restart server-site as a real fix, then resolved).
+  `[dispatch-test-fix]` (restart server-site as a real fix, then resolved). An Argo CD
+  app named `dispatch-test*` gets `[dispatch-test]` in its incident title (the test of
+  the Argo path).
 - **Intake**: one long-lived ntfy JSON stream (`/homelab/json?since=<last id>`, the
   claude-reader token), reconnecting with backoff; each push is written to the
   history store at once.
