@@ -44,6 +44,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -137,6 +138,24 @@ def _num(name: str, default: float) -> float:
         return default
 
 
+ARGO_SOURCE = "argocd"
+# A triage note on an earlier episode of the same app that says it waits on Mark (the responder's
+# "Waiting on Mark: Tasks #n, ..." or a "NEEDS MARK: ... Tasks #n" note) holds later episodes too,
+# while that record is open or ignored and younger than WAITING_NOTE_DAYS.
+WAITING_NOTE = re.compile(r"^\s*(waiting on mark|needs mark)\b.*\btasks\s*#\d+", re.I | re.S)
+WAITING_NOTE_DAYS = 14
+
+
+def parse_waiting(text: str) -> dict[str, str]:
+    """ "agents=Tasks #422; other=Tasks #9" -> {"agents": "Tasks #422", "other": "Tasks #9"}."""
+    out: dict[str, str] = {}
+    for part in (text or "").split(";"):
+        app, sep, why = part.partition("=")
+        if sep and app.strip() and why.strip():
+            out[app.strip()] = why.strip()[:200]
+    return out
+
+
 @dataclass(frozen=True)
 class DispatchSettings:
     enabled: bool = field(default_factory=lambda: _env(
@@ -174,6 +193,10 @@ class DispatchSettings:
     timeout_s: float = 30.0
     control_url: str = field(default_factory=lambda: _env(
         "ALERT_DISPATCH_CONTROL_URL", "https://server.ops.markcheli.com/alerts"))
+    # Argo CD apps known to wait on Mark ("app=Tasks #422;other=Tasks #9"): their argocd incidents
+    # are skipped, never sent. Remove an entry once its item is done.
+    argo_waiting: dict = field(default_factory=lambda: parse_waiting(
+        _env("ALERT_DISPATCH_ARGO_WAITING")))
     tz: str = field(default_factory=lambda: _env("CONTROL_TZ", "America/New_York"))
     ntfy_url: str = field(default_factory=lambda: _env(
         "NTFY_URL", "http://ntfy.ntfy.svc.cluster.local").rstrip("/"))
@@ -492,6 +515,30 @@ class Dispatcher:
                 return None  # fired again after it was resolved
         return f"triage is {status}"
 
+    def _waiting_skip(self, inc: dict, records: list[dict], now: float) -> str | None:
+        """An Argo CD incident for an app that waits on Mark: the config list, or a triage note on
+        an earlier episode of the same app (its ids share the prefix argo_<app>_)."""
+        if inc.get("source") != ARGO_SOURCE or not inc.get("app"):
+            return None
+        app = inc["app"]
+        if app in self.cfg.argo_waiting:
+            return f"waiting on Mark ({self.cfg.argo_waiting[app]}; ALERT_DISPATCH_ARGO_WAITING)"
+        prefix = f"argo_{app}_"
+        for r in records:
+            if not str(r.get("incident_id") or "").startswith(prefix):
+                continue
+            if r.get("status") not in ("open", "ignored") or not WAITING_NOTE.search(
+                    str(r.get("note") or "")):
+                continue
+            try:
+                at = datetime.fromisoformat(str(r.get("set_at")).replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if now - at <= WAITING_NOTE_DAYS * 86400:
+                note = " ".join(str(r.get("note") or "").split())[:160]
+                return f"waiting on Mark (triage of {r['incident_id']}: {note})"
+        return None
+
     def _caps(self, now: float) -> str | None:
         """Why no fire may go out now, or None."""
         cfg = self.cfg
@@ -543,7 +590,8 @@ class Dispatcher:
                               handled_alert=r["last_alert"], held_since=None)
                     self._decide(iid, "skipped", "no longer offered by the control page")
                     continue
-                if why := self._triage_skip(inc, records):
+                if why := (self._triage_skip(inc, records)
+                           or self._waiting_skip(inc, records, now)):
                     self._set(iid, state="skipped", reason=why, handled_alert=r["last_alert"],
                               held_since=None)
                     self._decide(iid, "skipped", why)
@@ -847,6 +895,7 @@ class Dispatcher:
             "target_configured": not cfg.dry_run,
             "routine_configured": bool(cfg.routine_id and cfg.routine_token),
             "caps": cfg.caps(),
+            "argo_waiting": dict(cfg.argo_waiting),
             "used": {"last_hour": hour, "last_24h": day, "max_per_hour": cfg.max_per_hour,
                      "max_per_day": cfg.max_per_day},
             "can_fire_now": next_reason is None,

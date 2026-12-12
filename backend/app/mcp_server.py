@@ -294,7 +294,10 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
 
         server.add_tool(alerts_dispatch_status, annotations=READ, description=(
             "Status of the alert dispatcher, which sends real homelab alerts (ntfy topic "
-            "homelab: priority >= 4, not deploy noise, not the weekly route tests) to Claude's "
+            "homelab: priority >= 4, or priority 3 reporting FAILED or drift; not deploy noise, "
+            "not the weekly route tests) and Argo CD apps that stay Degraded, Missing or "
+            "OutOfSync for 20 minutes (source argocd, once per episode; apps in argo_waiting or "
+            "with a 'Waiting on Mark: Tasks #n' triage note are skipped) to Claude's "
             "Alert responder within about two minutes (fire_target \"bus\": a k3s pod session "
             "started through Session dispatch, named in last_fire.session_id; or \"routine\": "
             "the Claude routine fire API). Returns enabled, fire_target, dry_run (true until "
