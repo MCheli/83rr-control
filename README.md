@@ -744,8 +744,10 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
 - **Fire target** (`FIRE_TARGET`, `bus` in the cluster): Session dispatch's alert
   responder trigger (MCheli/session-dispatch `app/responder.py`, README "Alert
   responder trigger") starts one Claude Code session as a k3s Job in `agents`. The
-  prompt, backend (claude), model, no repo, no browser and a 30-minute deadline are
-  fixed there; this service sends only the fire text and a 16-hex idempotency key,
+  prompt, backend (claude), model, no repo, no browser and a 60-minute deadline are
+  fixed there (since Dec 12 2026 the responder also fixes repo-level causes through
+  signed PRs merged with gh-safe-merge once CI is green; session-dispatch README
+  "Repo fixes"); this service sends only the fire text and a 16-hex idempotency key,
   with a dedicated token (Secret `control-actions-alert-bus`, key `ALERT_BUS_TOKEN`;
   the same value is `session-dispatch/alert-responder`), and only control-actions
   reaches that port (NetworkPolicies on both sides). control-actions has no
@@ -776,7 +778,27 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
   `deploy-noise`, what `alerts_recent include_noise=false` drops), not the weekly
   route tests (`OpenSearch alert test`, Kuma's `homelab [Uptime-Kuma]` /
   "Uptime Kuma alert test"), not the dispatcher's own notices. A title with
-  `[dispatch-test]` is always a candidate.
+  `[dispatch-test]` is always a candidate. **Priority 3** counts too (Dec 12 2026)
+  when it reports a failure or drift from Mark's own tooling: `FAILED` or `drift` in
+  the title, or a result line ending in `: FAILED` (e.g. "markcheli.com catalog
+  drift … catalog: FAILED", a repo fix the responder can make). Informational
+  priority-3 notices (SBOM suppressions carried to a new build, updates installed)
+  still don't: in the 30 days to Dec 12 those were the only two priority-3 incidents.
+- **Argo CD apps** (Dec 12 2026; before, a Degraded app dispatched nothing): an app
+  whose health is Degraded or Missing, or whose sync is OutOfSync, for more than
+  `CONTROL_ALERT_DISPATCH_ARGO_AFTER_S` (1200 s; `0` = off) is offered as an
+  incident with source `argocd` (`alert_dispatch.ArgoWatch`), through the same
+  decisions and caps below. Its id is `argo_<app>_h<hash of Argo's
+  health.lastTransitionTime>` or `argo_<app>_s<hash of the target revision>`, and its
+  candidate time is when it crossed the 20 minutes; control-actions decides an
+  argocd id once and never re-arms it (an OutOfSync episode's start is the backend's
+  first sight, which a restart resets), so each episode goes at most once, across
+  restarts, however long it lasts; a "." in an app name becomes "-" in the id; one already Degraded longer than
+  ~35 min when first seen is never replayed. control-actions skips an argocd incident
+  when the app is in `ALERT_DISPATCH_ARGO_WAITING` (`app=Tasks #n;…`, shown as
+  `argo_waiting` in the status; remove an entry once its item is done) or an earlier
+  episode of the same app has an open or ignored triage note starting "Waiting on
+  Mark" or "NEEDS MARK" that names a Tasks item, set in the last 14 days.
 - **Decisions** (control-actions): skip incidents triaged resolved, ignored or
   investigating (a resolved one that fired again goes); wait 90 s after the
   incident's first alert and skip it if its recovery came inside that window (left

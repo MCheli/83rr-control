@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import signing
 from app.actions_api import ActionsClient
-from app.alert_dispatch import AlertDispatch, is_candidate, offers
+from app.alert_dispatch import AlertDispatch, ArgoWatch, argo_prefix, is_candidate, offers
 from app.data import DataBoard
 from app.incidents import alert_record, group
 from app.main import create_app
@@ -54,6 +54,18 @@ def rec(*a, **kw):
     (rec("a", 10, "[dispatch-test] Alert dispatcher dry run", 4), True),
     (rec("a", 10, "[dispatch-test] low priority", 2, ["deploy-noise"]), True),
     (rec("a", 10, "[dispatch-test-fix] Alert responder fix path", 4), True),
+    # priority 3: only failures and drift from Mark's own tooling (Dec 12 2026)
+    (rec("a", 10, "markcheli.com catalog drift", 3, ["card_index_dividers", "mac-mini"],
+         "content/services.json no longer matches\ncatalog: FAILED\nFix: ..."), True),
+    (rec("a", 10, "Nightly report", 3, message="build: ok\nlint: FAILED"), True),
+    (rec("a", 10, "backup FAILED on nas", 3), True),
+    (rec("a", 10, "SBOM scan: 8 suppression(s) carried to a newer build (re-verify)", 3,
+         ["recycle", "dependency-track"], "prometheus: CVE-1: FALSE_POSITIVE (suppressed)"),
+     False),
+    (rec("a", 10, "Something mentions a failed thing mid-sentence", 2), False),  # priority 2 never
+    (rec("a", 10, "catalog drift fixed", 3, ["deploy-noise"]), False),
+    (rec("a", 10, "markcheli.com catalog drift check OK", 3), False),
+    (rec("a", 10, "No drift in the homelab catalog", 3), False),
 ])
 def test_candidate_filter(alert, want):
     assert is_candidate(alert) is want
@@ -88,6 +100,98 @@ def test_repeats_join_one_incident():
     out = offers(group(alerts, NOW), NOW - 3600)
     assert len(out) == 1 and out[0]["id"] == "t1" and out[0]["count"] == 2
     assert out[0]["title"] == "[dispatch-test] Alert dispatcher dry run"
+
+
+# ---- Argo CD apps that stay unhealthy (ArgoWatch) ----------------------------------
+
+def iso(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def argo_app(name, health="Healthy", sync="Synced", since=None, revision="abc123", msg=None):
+    h = {"status": health}
+    if since is not None:
+        h["lastTransitionTime"] = iso(since)
+    if msg:
+        h["message"] = msg
+    return {"metadata": {"name": name},
+            "spec": {"destination": {"namespace": name},
+                     "source": {"repoURL": "git@github.com:MCheli/homelab-k8s.git",
+                                "path": f"apps/{name}"}},
+            "status": {"health": h, "sync": {"status": sync, "revision": revision},
+                       "operationState": {"phase": "Succeeded", "message": "synced"}}}
+
+
+def test_argo_degraded_app_is_offered_after_twenty_minutes():
+    w = ArgoWatch(1200)
+    t = NOW
+    apps = [argo_app("cookbook", "Degraded", since=t - 1199, msg="Deployment cookbook not ready"),
+            argo_app("tasks"), argo_app("seafile", "Progressing", since=t - 9000)]
+    assert w.offers(apps, t) == []
+    apps[0] = argo_app("cookbook", "Degraded", since=t - 1201, msg="Deployment cookbook not ready")
+    out = w.offers(apps, t)
+    assert len(out) == 1
+    o = out[0]
+    assert o["source"] == "argocd" and o["app"] == "cookbook" and o["namespace"] == "cookbook"
+    assert o["id"].startswith(argo_prefix("cookbook") + "h") and len(o["id"]) <= 64
+    assert o["title"] == "Argo CD app cookbook is Degraded" and o["max_priority"] == 4
+    assert o["first_epoch"] == int(t - 1201) and o["last_candidate_epoch"] == int(t - 1201) + 1200
+    assert "Deployment cookbook not ready" in o["message"] and "apps/cookbook" in o["message"]
+    # The same episode keeps the same id and crossing time, so the action service sends it once.
+    later = w.offers([argo_app("cookbook", "Degraded", since=t - 1201)], t + 7200)
+    assert later[0]["id"] == o["id"]
+    assert later[0]["last_candidate_epoch"] == o["last_candidate_epoch"]
+    # A new health transition is a new episode with a new id.
+    new = w.offers([argo_app("cookbook", "Missing", since=t + 100)], t + 1400)
+    assert new[0]["id"] != o["id"] and new[0]["title"].endswith("is Missing")
+
+
+def test_argo_out_of_sync_uses_first_seen_and_the_revision():
+    w = ArgoWatch(1200)
+    app = argo_app("tasks", sync="OutOfSync", revision="r1")
+    assert w.offers([app], NOW) == []
+    assert w.offers([app], NOW + 1199) == []
+    out = w.offers([app], NOW + 1201)
+    assert out[0]["id"].startswith("argo_tasks_s") and out[0]["first_epoch"] == NOW
+    assert w.offers([app], NOW + 5000)[0]["id"] == out[0]["id"]
+    # Back in sync: forgotten; out of sync again on a new revision: a new episode, timer restarts.
+    assert w.offers([argo_app("tasks")], NOW + 5001) == []
+    again = argo_app("tasks", sync="OutOfSync", revision="r2")
+    assert w.offers([again], NOW + 5002) == []
+    assert w.offers([again], NOW + 6300)[0]["id"] != out[0]["id"]
+
+
+def test_argo_ids_are_valid_for_dotted_app_names():
+    w = ArgoWatch(1200)
+    out = w.offers([argo_app("my.app", "Degraded", since=NOW - 1300)], NOW)
+    assert out[0]["id"].startswith("argo_my-app_h") and out[0]["app"] == "my.app"
+    assert all(c.isalnum() or c in "_-" for c in out[0]["id"])
+
+
+def test_argo_watch_without_the_api_offers_nothing_and_forgets_nothing():
+    w = ArgoWatch(1200)
+    app = argo_app("tasks", sync="OutOfSync")
+    w.offers([app], NOW)
+    assert w.offers(None, NOW + 600) == []
+    assert len(w.offers([app], NOW + 1300)) == 1
+
+
+def test_argo_offers_ride_along_with_the_ntfy_offers(setup, monkeypatch):
+    dash, store, data, fake, client = setup
+    monkeypatch.setenv("CONTROL_ALERT_DISPATCH_ARGO_AFTER_S", "1200")
+    d = AlertDispatch(data, lambda: client)
+    apps = [argo_app("agents", "Degraded", since=time.time() - 3600)]
+    dash.applications = lambda: apps
+    out = d.offer_once()
+    assert out["accepted"] == 1
+    body = fake.calls[-1][3]
+    assert body["incidents"][0]["source"] == "argocd" and body["incidents"][0]["app"] == "agents"
+    # A broken Argo read never stops the ntfy offers.
+    dash.applications = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    d.ingest(msg("s9", 5, "[dispatch-test] still offered"))
+    assert d.offer_once()["accepted"] == 1
+    monkeypatch.setenv("CONTROL_ALERT_DISPATCH_ARGO_AFTER_S", "0")
+    assert AlertDispatch(data, lambda: client).argo is None
 
 
 # ---- intake and offers through a fake action service -------------------------------

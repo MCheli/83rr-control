@@ -5,14 +5,18 @@ action service, which decides, caps and fires them to Claude (actions/app/dispat
   claude-reader, the token the page already has), resumed with since=<last id> after
   any drop. Each push goes into the history store at once (the once-a-minute
   collector would see it up to a minute later), then wakes the offer loop.
-- Candidates: a non-recovery push with priority >= 4 that is not deploy noise (the
+- Candidates: a non-recovery push with priority >= 4 (or priority 3 reporting a failure or
+  drift: "FAILED" / "drift" in the title, or a result line ending in ": FAILED") that is not
+  deploy noise (the
   "deploy-noise" tag alerts_recent include_noise=false drops), not the weekly
   route tests (OpenSearch alert test, Uptime Kuma's "homelab [Uptime-Kuma]" test)
   and not the dispatcher's own notices (tag alert-dispatch). A title containing
   "[dispatch-test]" is always a candidate (end-to-end tests).
 - Offer: the incidents (incidents.group, the same grouping the Alerts tab shows)
   that have a candidate in the last OFFER_WINDOW, every few seconds and right after
-  a push, signed as "alert-dispatcher". The action service checks triage, debounce,
+  a push, signed as "alert-dispatcher", plus the Argo CD apps that stayed Degraded, Missing or
+  OutOfSync longer than CONTROL_ALERT_DISPATCH_ARGO_AFTER_S (20 min; ArgoWatch below, source
+  "argocd"). The action service checks triage, debounce,
   recovery and caps, so offering the same incident again is harmless.
 
 Its status (GET /v1/alert-dispatch/status, read as the page) is cached briefly for
@@ -20,6 +24,7 @@ Its status (GET /v1/alert-dispatch/status, read as the page) is cached briefly f
 "Sent to Claude" marks.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -27,6 +32,7 @@ import re
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -46,7 +52,16 @@ TEST_MARKS = (TEST_MARK, "[dispatch-test-fix]")
 
 def is_test(title: str) -> bool:
     return any(m in title for m in TEST_MARKS)
+
+
 MIN_PRIORITY = 4
+# Priority 3 counts only when it reports a failure or drift from Mark's own tooling (Dec 12 2026:
+# "markcheli.com catalog drift ... catalog: FAILED" from the Mac mini is a repo fix a responder can
+# make). Informational priority-3 notices (SBOM suppressions carried over, updates installed) don't.
+FAILURE_PRIORITY = 3
+_FAILURE = re.compile(r"\bFAILED\b|\bdrift\b", re.I)
+# ... unless the title says it's fine ("drift check OK", "no drift", "drift fixed").
+_ALL_CLEAR = re.compile(r"\b(ok|passed|no drift|fixed|resolved|recovered|cleared)\b", re.I)
 _ROUTE_TEST = re.compile(r"opensearch alert test|uptime kuma alert test|^homelab \[uptime-kuma\]$",
                          re.I)
 _NS = re.compile(r"\bnamespace\s*[=:]\s*\"?([a-z0-9][a-z0-9.-]{0,62})", re.I)
@@ -72,11 +87,24 @@ def is_candidate(alert: dict) -> bool:
         prio = int(alert.get("priority") or 3)
     except (TypeError, ValueError):
         prio = 3
-    if prio < MIN_PRIORITY:
+    if prio < MIN_PRIORITY and not (prio >= FAILURE_PRIORITY and is_failure_notice(alert)):
         return False
     if _ROUTE_TEST.search(title) or _ROUTE_TEST.search(str(alert.get("message") or "")[:300]):
         return False
     return classify(alert).role != "recover"
+
+
+def is_failure_notice(alert: dict) -> bool:
+    """A priority-3 push that reports a failure or drift: the title says drift or FAILED, or
+    the message has a line that ends in ": FAILED" (the tooling's result line, e.g.
+    "catalog: FAILED")."""
+    title = str(alert.get("title") or "")
+    if _ALL_CLEAR.search(title):
+        return False
+    if _FAILURE.search(title):
+        return True
+    return any(line.rstrip().upper().endswith(": FAILED")
+               for line in str(alert.get("message") or "")[:4000].splitlines())
 
 
 def where(inc: dict, alert: dict) -> tuple[str | None, str | None]:
@@ -119,6 +147,124 @@ def offers(incidents: list[dict], since: float) -> list[dict]:
     return out[:200]
 
 
+# ---- Argo CD apps that stay unhealthy ----------------------------------------------
+#
+# Argo health isn't an ntfy alert, so before Dec 12 2026 nothing dispatched for an app that stayed
+# Degraded. An app whose health is Degraded or Missing, or whose sync is OutOfSync, for more than
+# ARGO_AFTER_S becomes an offered incident (source "argocd") that goes through the same triage,
+# debounce, caps and per-incident window in the action service as any alert. Its id is stable for
+# the episode, so it is sent at most once per episode however long it lasts and whatever restarts:
+#   argo_<app>_h<hash of Argo's health.lastTransitionTime>   (Degraded / Missing)
+#   argo_<app>_s<hash of the target revision>                (OutOfSync while healthy)
+# and last_candidate_epoch is the moment it crossed ARGO_AFTER_S. Apps that wait on Mark are
+# skipped in the action service (ALERT_DISPATCH_ARGO_WAITING, or a "Waiting on Mark: Tasks #n"
+# triage note).
+
+ARGO_SOURCE = "argocd"
+ARGO_BAD_HEALTH = ("Degraded", "Missing")
+
+
+def _iso_epoch(value: Any) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _h(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:10]
+
+
+def argo_prefix(app: str) -> str:
+    """The id prefix every episode of one app shares (the action service matches on it). Ids may
+    hold only letters, digits, "_" and "-", so a "." in an app name becomes "-"."""
+    return f"argo_{app.replace('.', '-')}_"
+
+
+class ArgoWatch:
+    """Turns the Argo CD Application list into offers for apps unhealthy longer than after_s."""
+
+    def __init__(self, after_s: float = 1200.0) -> None:
+        self.after_s = after_s
+        # (app, kind, key) -> when this process first saw it (fallback when Argo has no time).
+        self._first_seen: dict[tuple[str, str, str], float] = {}
+
+    def offers(self, apps: list[dict] | None, now: float) -> list[dict]:
+        if apps is None:  # the API is unreachable: offer nothing new, decide nothing
+            return []
+        out, live = [], set()
+        for app in apps:
+            meta = app.get("metadata") or {}
+            name = str(meta.get("name") or "")
+            if not name or len(name) > 47:  # the id must stay within the action service's 64 chars
+                continue
+            status = app.get("status") or {}
+            health = status.get("health") or {}
+            sync = status.get("sync") or {}
+            hstat, sstat = health.get("status"), sync.get("status")
+            if hstat in ARGO_BAD_HEALTH:
+                kind, state = "h", str(hstat)
+                key = str(health.get("lastTransitionTime") or "")
+                since = _iso_epoch(key)
+            elif sstat == "OutOfSync":
+                kind, state = "s", "OutOfSync"
+                key = str(sync.get("revision") or next(iter(sync.get("revisions") or []), "") or "")
+                since = None
+            else:
+                continue
+            live.add((name, kind, key))
+            seen = self._first_seen.setdefault((name, kind, key), now)
+            since = since or seen
+            if now - since < self.after_s:
+                continue
+            out.append(self._offer(app, name, kind, key, state, since))
+        for k in list(self._first_seen):
+            if k not in live:
+                self._first_seen.pop(k)
+        return out
+
+    def _offer(self, app: dict, name: str, kind: str, key: str, state: str, since: float) -> dict:
+        spec, status = app.get("spec") or {}, app.get("status") or {}
+        health, sync = status.get("health") or {}, status.get("sync") or {}
+        op = status.get("operationState") or {}
+        iid = f"{argo_prefix(name)}{kind}{_h(f'{name}|{kind}|{key}')}"
+        mins = int(self.after_s // 60)
+        lines = [
+            f"Argo CD app {name} has been {state} for more than {mins} minutes.",
+            f"Health: {health.get('status') or 'Unknown'}"
+            + (f" ({health.get('message')})" if health.get("message") else ""),
+            f"Sync: {sync.get('status') or 'Unknown'}, revision "
+            f"{str(sync.get('revision') or '')[:12] or 'unknown'}",
+        ]
+        if op:
+            lines.append(f"Last operation: {op.get('phase') or '?'}"
+                         + (f": {str(op.get('message') or '')[:300]}" if op.get("message") else ""))
+        for c in (status.get("conditions") or [])[:5]:
+            lines.append(f"Condition {c.get('type')}: {str(c.get('message') or '')[:300]}")
+        src = spec.get("source") or next(iter(spec.get("sources") or []), {}) or {}
+        if src.get("repoURL"):
+            lines.append(f"Source: {src.get('repoURL')} {src.get('path') or src.get('chart') or ''}"
+                         .rstrip())
+        return {
+            "id": iid,
+            "alert_ids": [iid],
+            "title": f"Argo CD app {name} is {state}",
+            "source": ARGO_SOURCE,
+            "max_priority": 4,
+            "message": "\n".join(lines)[:4000],
+            "first_epoch": since,
+            "last_epoch": since + self.after_s,
+            "last_candidate_epoch": since + self.after_s,
+            "count": 1,
+            "namespace": (spec.get("destination") or {}).get("namespace"),
+            "app": name,
+            "recovered": False,
+            "recovered_epoch": None,
+        }
+
+
 class AlertDispatch:
     def __init__(self, data, actions: Callable[[], Any], *,
                  clock: Callable[[], float] = time.time,
@@ -132,6 +278,9 @@ class AlertDispatch:
         # Held incidents must keep being offered or the action service drops them; a day
         # covers the longest hold the daily cap can cause.
         self.offer_window = float(_env("CONTROL_ALERT_DISPATCH_WINDOW_S", "86400") or 86400)
+        # Argo CD apps unhealthy longer than this are offered too (ArgoWatch); "0" turns it off.
+        argo_after = float(_env("CONTROL_ALERT_DISPATCH_ARGO_AFTER_S", "1200") or 0)
+        self.argo = ArgoWatch(argo_after) if argo_after > 0 else None
         self._stream_client = stream_client
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -219,7 +368,13 @@ class AlertDispatch:
         now = self.clock()
         window_start = now - self.offer_window
         incidents = group(self._alerts(window_start - RECOVERY_LINK_S), now)
-        return offers(incidents, window_start)
+        out = offers(incidents, window_start)
+        if self.argo is not None:
+            try:
+                out += self.argo.offers(self.data.dashboard.applications(), now)
+            except Exception:  # noqa: BLE001 - the ntfy offers still go out
+                log.exception("dispatch: reading Argo CD apps failed")
+        return out
 
     def offer_once(self) -> dict | None:
         items = self.candidates()
