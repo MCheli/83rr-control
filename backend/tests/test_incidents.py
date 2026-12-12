@@ -260,6 +260,35 @@ def test_incident_list_is_public_and_groups(env):
     assert ("GET", "/v1/triage", "control-page") in fake.calls
 
 
+def test_argo_incidents_list_and_triage_from_the_dispatchers_record(env):
+    # The dispatcher wrote "investigating" when it sent the Argo incident (no ntfy push exists).
+    client, fake, _ = env
+    iid = "argo_dispatch-test-1212_hbcf875e048"
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 120))
+    fake.records[iid] = {
+        "incident_id": iid, "status": "investigating", "note": "Sent to Claude",
+        "set_by": "alert-dispatcher", "via": "alert-dispatcher", "set_at": at, "audit_id": 1,
+        "title": "[dispatch-test] Argo CD app dispatch-test-1212 is Missing", "source": "argocd",
+        "alert_ids": [iid], "history": [{"status": "investigating", "from_status": "open",
+                                         "set_at": at}]}
+    fake.records["not-argo_x"] = {"incident_id": "not-argo_x", "status": "open", "set_at": at,
+                                  "alert_ids": ["not-argo_x"], "history": []}
+    out = client.get("/api/alerts/incidents?days=7&source=argocd").json()
+    assert [i["id"] for i in out["incidents"]] == [iid]
+    argo = out["incidents"][0]
+    assert argo["status"] == "investigating" and argo["title"].startswith("[dispatch-test]")
+    assert argo["source"] == "argocd" and argo["alerts"][0]["id"] == iid
+    headers = sign_in(client)
+    r = client.post(f"/api/alerts/incidents/{iid}/triage", headers=headers,
+                    json={"status": "ignored", "note": "Dispatcher end-to-end test"})
+    assert r.status_code == 200, r.text
+    assert fake.records[iid]["status"] == "ignored"
+    # An unknown argo-looking id is still refused.
+    r = client.post("/api/alerts/incidents/argo_nope_h0000000000/triage", headers=headers,
+                    json={"status": "ignored", "note": "unknown episode"})
+    assert r.status_code == 404
+
+
 def test_triage_write_needs_session_and_csrf(env):
     client, fake, _ = env
     r = client.post("/api/alerts/incidents/k1/triage", json={"status": "investigating"})

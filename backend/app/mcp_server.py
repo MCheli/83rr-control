@@ -372,6 +372,8 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
             "incident groups an alert, its repeats and the recovery that answers it (cron "
             "failed/recovered, Uptime Kuma Down/Up, Grafana FIRING/RESOLVED with the same rule "
             "and labels, UPS lost/connected); its id is the ntfy id of its first alert. "
+            "Argo CD incidents the alert dispatcher sent (an app Degraded, Missing or OutOfSync "
+            "for 20 min; source argocd, id argo_<app>_<h|s><hash>) are listed too. "
             + STATUS_HELP + " Each incident has status, triage (note, set_by, via, set_at, "
             "audit_id and the history of changes, or null if never triaged), recovered "
             "(a recovery push arrived), recovery_id, needs_review (recovered but still open), "
@@ -382,8 +384,8 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
             "(US Eastern unless it has an offset), at most 90 days back. status: one status or "
             "a list/comma list to return only those. include_reviewed: false (default) leaves "
             "out resolved and ignored incidents unless status asks for them. source: opensearch, "
-            "uptime-kuma, grafana, cron, dependency-track, watchtower, ups, contact-form or "
-            "other. limit 1-200 (default 50). Needing attention first. Read-only."))
+            "uptime-kuma, grafana, cron, dependency-track, watchtower, ups, contact-form, argocd "
+            "or other. limit 1-200 (default 50). Needing attention first. Read-only."))
         server.add_tool(alerts_triage_set, annotations=WRITE, description=(
             "Set the triage status and note of one alert incident, so Mark can see what "
             "happened. incident_id: the incident's id or the ntfy id of any alert in it "

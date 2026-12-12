@@ -233,6 +233,40 @@ def _epoch(value: str | None) -> float:
     return t.timestamp() if t else 0.0
 
 
+ARGO_ID = re.compile(r"argo_[A-Za-z0-9-]{1,47}_[hs][0-9a-f]{10}")
+
+
+def argo_incidents(records: list[dict] | None, since: float, now: float) -> list[dict]:
+    """Argo CD incidents (alert_dispatch.ArgoWatch, source argocd) aren't ntfy pushes, so they
+    exist only as the triage record the dispatcher writes when it sends one. Build an incident
+    from each, so they list, show and can be triaged like any other."""
+    out = []
+    for rec in records or []:
+        iid = str(rec.get("incident_id") or "")
+        if not ARGO_ID.fullmatch(iid):
+            continue
+        times = [_epoch(h.get("set_at")) for h in rec.get("history") or []]
+        times = [t for t in times + [_epoch(rec.get("set_at"))] if t]
+        if not times or max(times) < since:
+            continue
+        first, last = min(times), max(times)
+        title = str(rec.get("title") or f"Argo CD app {iid}")
+        alert = {"id": iid, "epoch": first, "time": _iso(first), "title": title,
+                 "message": "Argo CD app unhealthy for 20+ minutes (no ntfy push; see "
+                            "control_apps).", "priority": 4, "tags": ["argocd"], "click": None,
+                 "source": "argocd", "recovery": False}
+        out.append({
+            "id": iid, "key": f"argocd:{iid}", "family": "argocd", "title": title,
+            "source": "argocd", "first_epoch": first, "last_epoch": last, "count": 1,
+            "max_priority": 4, "recovered": False, "recovered_at": None, "recovery_id": None,
+            "failures": 1, "alerts": [alert],
+            "state": "quiet" if now - last > QUIET_AFTER_S else "firing",
+            "recovery_only": False, "first_at": _iso(first), "last_at": _iso(last),
+            "labels": [],
+        })
+    return out
+
+
 def apply_triage(incidents: list[dict], records: list[dict] | None) -> None:
     """Attach each incident's triage record (matched by any of its alert ids)."""
     by_alert: dict[str, dict] = {}
@@ -330,6 +364,8 @@ class IncidentBoard:
         alerts, src = self._alerts(since - RECOVERY_LINK_S)
         incidents = [i for i in group(alerts, now) if i["last_epoch"] >= since]
         records, error = self.triage_records()
+        incidents += argo_incidents(records, since, now)
+        incidents.sort(key=lambda i: i["last_epoch"], reverse=True)
         apply_triage(incidents, records)
         return incidents, {"alerts": src, "triage": {"available": records is not None,
                                                     "error": error}}
