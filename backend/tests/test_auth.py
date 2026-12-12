@@ -351,21 +351,29 @@ def test_unconfigured_login_page_keeps_next():
     ({"exp_in": -120}, "rejected"),
     ({"key": OTHER_KEY}, "rejected"),
 ])
-def test_bad_id_tokens_refused(setup, kw, needle):
+def test_bad_id_tokens_refused(setup, kw, needle, caplog):
     client, google, _, _ = setup
-    r, _ = sign_in(client, google, **kw)
-    assert r.status_code in (400, 403) and needle in r.text
+    with caplog.at_level("WARNING"):
+        r, _ = sign_in(client, google, **kw)
+    assert r.status_code in (400, 403)
+    if r.status_code == 400:
+        # The page gets a fixed message; the reason goes to the log only.
+        assert "Sign-in failed; please try again." in r.text and needle not in r.text
+        assert needle in caplog.text
+    else:
+        assert needle in r.text
     assert client.get("/api/me").json()["signed_in"] is False
 
 
-def test_wrong_nonce_refused(setup):
+def test_wrong_nonce_refused(setup, caplog):
     client, google, _, _ = setup
     r = client.get("/auth/login", follow_redirects=False)
     q = parse_qs(urlparse(r.headers["location"]).query)
     google.challenge = q["code_challenge"][0]
     google.make = lambda: id_token("other-nonce")
-    r = client.get("/auth/callback", params={"code": "c", "state": q["state"][0]})
-    assert r.status_code == 400 and "nonce" in r.text
+    with caplog.at_level("WARNING"):
+        r = client.get("/auth/callback", params={"code": "c", "state": q["state"][0]})
+    assert r.status_code == 400 and "nonce" not in r.text and "nonce" in caplog.text
 
 
 def test_state_mismatch_refused(setup):

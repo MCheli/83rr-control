@@ -358,7 +358,8 @@ def page_callback(request: Request, code: str, state: str, error: str):
         claims = oidc.verify(oidc.exchange(code, pending["v"]), pending["n"])
     except (ValueError, httpx.HTTPError) as exc:
         log.warning("sign-in failed: %s", exc)
-        return _error_page(400, f"Sign-in failed: {exc}", next_path)
+        # The reason stays in the log; the page gets a fixed message.
+        return _error_page(400, "Sign-in failed; please try again.", next_path)
     email = str(claims.get("email", "")).lower()
     if not cfg.email_allowed(email):
         log.warning("sign-in refused for an address not on the allowlist")

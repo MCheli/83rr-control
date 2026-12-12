@@ -52,6 +52,18 @@ const logEntry = computed(() => {
   return list.find((x) => x.app === name.value || x.name === name.value || x.namespace === app.value?.namespace) ?? null
 })
 
+// The repo URL's host, parsed (not a substring match): https://github.com/... or git@github.com:...
+function isGithubRepo(repo: unknown): boolean {
+  if (typeof repo !== 'string') return false
+  const scp = /^[\w.-]+@([\w.-]+):/.exec(repo)
+  if (scp) return scp[1]!.toLowerCase() === 'github.com'
+  try {
+    return new URL(repo).hostname.toLowerCase() === 'github.com'
+  } catch {
+    return false
+  }
+}
+
 const deepLinks = computed(() => {
   const ls: any[] = links.data.value?.links ?? []
   const base = (n: string) => ls.find((l) => l.name === n)?.url?.replace(/\/$/, '')
@@ -63,7 +75,7 @@ const deepLinks = computed(() => {
   if (graf) out.push({ name: 'Grafana', url: graf, what: 'Metrics for this namespace' })
   const os = logEntry.value?.errors_link ?? (base('OpenSearch Dashboards') ? `${base('OpenSearch Dashboards')}/app/discover#/?_a=(query:(language:kuery,query:'${encodeURIComponent(ns)}'))` : null)
   if (os) out.push({ name: 'Logs', url: os, what: 'OpenSearch Dashboards, this app' })
-  if (app.value?.repo?.includes('github.com')) out.push({ name: 'Manifests', url: `https://github.com/MCheli/homelab-k8s/tree/main/${app.value.path}`, what: app.value.path })
+  if (isGithubRepo(app.value?.repo)) out.push({ name: 'Manifests', url: `https://github.com/MCheli/homelab-k8s/tree/main/${app.value.path}`, what: app.value.path })
   return out
 })
 

@@ -91,6 +91,7 @@ class CertSource:
 
     def probe(self, host: str) -> dict:
         ctx = ssl.create_default_context()
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         # We only read the certificate; trust is reported separately (the
         # public names carry a Cloudflare Origin certificate, which only
         # Cloudflare trusts).
