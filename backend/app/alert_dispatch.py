@@ -60,6 +60,8 @@ MIN_PRIORITY = 4
 # make). Informational priority-3 notices (SBOM suppressions carried over, updates installed) don't.
 FAILURE_PRIORITY = 3
 _FAILURE = re.compile(r"\bFAILED\b|\bdrift\b", re.I)
+# ... unless the title says it's fine ("drift check OK", "no drift", "drift fixed").
+_ALL_CLEAR = re.compile(r"\b(ok|passed|no drift|fixed|resolved|recovered|cleared)\b", re.I)
 _ROUTE_TEST = re.compile(r"opensearch alert test|uptime kuma alert test|^homelab \[uptime-kuma\]$",
                          re.I)
 _NS = re.compile(r"\bnamespace\s*[=:]\s*\"?([a-z0-9][a-z0-9.-]{0,62})", re.I)
@@ -97,6 +99,8 @@ def is_failure_notice(alert: dict) -> bool:
     the message has a line that ends in ": FAILED" (the tooling's result line, e.g.
     "catalog: FAILED")."""
     title = str(alert.get("title") or "")
+    if _ALL_CLEAR.search(title):
+        return False
     if _FAILURE.search(title):
         return True
     return any(line.rstrip().upper().endswith(": FAILED")
@@ -174,8 +178,9 @@ def _h(text: str) -> str:
 
 
 def argo_prefix(app: str) -> str:
-    """The id prefix every episode of one app shares (the action service matches on it)."""
-    return f"argo_{app}_"
+    """The id prefix every episode of one app shares (the action service matches on it). Ids may
+    hold only letters, digits, "_" and "-", so a "." in an app name becomes "-"."""
+    return f"argo_{app.replace('.', '-')}_"
 
 
 class ArgoWatch:

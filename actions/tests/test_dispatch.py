@@ -822,12 +822,44 @@ def test_degraded_app_fires_once_per_episode(make, clock, api):
     assert d.tick()["fired"] and len(api.requests) == 2
 
 
+def test_out_of_sync_episode_never_refires_when_its_start_moves(make, clock, api):
+    # OutOfSync episodes start at the backend's first sight, which a backend restart resets: the same
+    # id comes back with a newer candidate time. Resolved or NEEDS MARK without a Tasks item, 7 h on.
+    d = make()
+    d.offer([argo("tasks", key="sabcdef0123")])
+    assert d.tick()["fired"]
+    d.audit.triage_set("agent", "argo_tasks_sabcdef0123", "resolved", "synced", "alert-responder",
+                       "", "t", "argocd", ["argo_tasks_sabcdef0123"])
+    for _ in range(3):
+        clock.advance(7 * 3600)
+        d.offer([argo("tasks", key="sabcdef0123", since=clock.t - 1200)])
+        d.tick()
+    assert len(api.requests) == 1
+
+
 def test_long_degraded_app_seen_late_is_never_replayed(make, clock, api):
     d = make()
     d.offer([argo(since=T0 - 26 * 3600)])  # Degraded since yesterday (the dispatcher was off)
     clock.advance(100)
     d.tick()
     assert not api.requests and decisions(d) == ["skipped"]
+    # A backend restart re-offers it with a fresh candidate time: still never sent.
+    d.offer([argo(since=clock.t - 1200)])
+    clock.advance(100)
+    d.tick()
+    assert not api.requests
+
+
+def test_waiting_note_matches_dotted_app_names(make, clock, api):
+    d = make()
+    d.audit.triage_set("agent", "argo_a-b_hold00000000", "ignored", "Waiting on Mark: Tasks #7",
+                       "alert-responder", "", "t", "argocd", ["argo_a-b_hold00000000"])
+    offer = argo("a-b", key="hnew0000000")
+    offer["app"] = "a.b"
+    d.offer([offer])
+    clock.advance(5)
+    d.tick()
+    assert not api.requests
 
 
 def test_apps_on_the_waiting_list_never_dispatch(make, clock, api):

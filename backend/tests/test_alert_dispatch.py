@@ -64,6 +64,8 @@ def rec(*a, **kw):
      False),
     (rec("a", 10, "Something mentions a failed thing mid-sentence", 2), False),  # priority 2 never
     (rec("a", 10, "catalog drift fixed", 3, ["deploy-noise"]), False),
+    (rec("a", 10, "markcheli.com catalog drift check OK", 3), False),
+    (rec("a", 10, "No drift in the homelab catalog", 3), False),
 ])
 def test_candidate_filter(alert, want):
     assert is_candidate(alert) is want
@@ -157,6 +159,13 @@ def test_argo_out_of_sync_uses_first_seen_and_the_revision():
     again = argo_app("tasks", sync="OutOfSync", revision="r2")
     assert w.offers([again], NOW + 5002) == []
     assert w.offers([again], NOW + 6300)[0]["id"] != out[0]["id"]
+
+
+def test_argo_ids_are_valid_for_dotted_app_names():
+    w = ArgoWatch(1200)
+    out = w.offers([argo_app("my.app", "Degraded", since=NOW - 1300)], NOW)
+    assert out[0]["id"].startswith("argo_my-app_h") and out[0]["app"] == "my.app"
+    assert all(c.isalnum() or c in "_-" for c in out[0]["id"])
 
 
 def test_argo_watch_without_the_api_offers_nothing_and_forgets_nothing():

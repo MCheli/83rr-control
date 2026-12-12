@@ -482,7 +482,11 @@ class Dispatcher:
             self._decide(iid, "pending" if fresh else "skipped", reason)
             return
         cols: dict[str, Any] = {"snapshot": snap, "offered_at": now, "last_alert": last}
-        if row["state"] in ("sent", "skipped") and last > row["handled_alert"] and fresh:
+        if inc["source"] == ARGO_SOURCE and row["state"] in ("sent", "skipped"):
+            # An Argo id is one episode: decided once, never re-armed. (Its candidate time can move:
+            # an OutOfSync episode's start is the backend's first sight, which a restart resets.)
+            cols["handled_alert"] = max(last, row["handled_alert"])
+        elif row["state"] in ("sent", "skipped") and last > row["handled_alert"] and fresh:
             if row["state"] == "sent" and row["sent_at"] and \
                     now - row["sent_at"] < self.cfg.per_incident_h * 3600:
                 # A repeat inside the per-incident window: nothing new to decide.
@@ -523,7 +527,7 @@ class Dispatcher:
         app = inc["app"]
         if app in self.cfg.argo_waiting:
             return f"waiting on Mark ({self.cfg.argo_waiting[app]}; ALERT_DISPATCH_ARGO_WAITING)"
-        prefix = f"argo_{app}_"
+        prefix = f"argo_{app.replace('.', '-')}_"  # the backend's argo_prefix
         for r in records:
             if not str(r.get("incident_id") or "").startswith(prefix):
                 continue

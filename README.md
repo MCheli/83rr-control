@@ -790,8 +790,10 @@ ntfy homelab ──stream──▶ control-page backend (alert_dispatch.py)
   incident with source `argocd` (`alert_dispatch.ArgoWatch`), through the same
   decisions and caps below. Its id is `argo_<app>_h<hash of Argo's
   health.lastTransitionTime>` or `argo_<app>_s<hash of the target revision>`, and its
-  candidate time is when it crossed the 20 minutes, so each episode goes at most
-  once, across restarts, however long it lasts; one already Degraded longer than
+  candidate time is when it crossed the 20 minutes; control-actions decides an
+  argocd id once and never re-arms it (an OutOfSync episode's start is the backend's
+  first sight, which a restart resets), so each episode goes at most once, across
+  restarts, however long it lasts; a "." in an app name becomes "-" in the id; one already Degraded longer than
   ~35 min when first seen is never replayed. control-actions skips an argocd incident
   when the app is in `ALERT_DISPATCH_ARGO_WAITING` (`app=Tasks #n;…`, shown as
   `argo_waiting` in the status; remove an entry once its item is done) or an earlier
