@@ -350,7 +350,9 @@ def test_http_replay_refused(env):
     h = signed("POST", path, b"{}")
     assert client.post(path, content=b"{}", headers=h).status_code == 202
     r = client.post(path, content=b"{}", headers=h)
-    assert r.status_code == 401 and "replayed" in r.json()["detail"]
+    # The caller learns only "unauthorized"; the reason is in the audit row.
+    assert r.status_code == 401 and r.json()["detail"] == "unauthorized"
+    assert "replayed" in audit.get(r.json()["audit_id"])["detail"]
     assert len(kube.workload_patches) == 1
 
 

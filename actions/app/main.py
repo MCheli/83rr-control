@@ -90,8 +90,9 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
             who = f"unverified:{claimed}" if claimed else "unverified"
             aid = audit.record(who, app_name, action, {}, "", "refused", str(exc))
             log.warning("refused %s %s: %s", request.method, request.url.path, exc)
+            # The reason is in the log and the audit row (audit_id); the caller gets none.
             return None, body, JSONResponse(
-                {"audit_id": aid, "status": "error", "detail": f"unauthorized: {exc}"},
+                {"audit_id": aid, "status": "error", "detail": "unauthorized"},
                 status_code=401,
             )
         return user, body, None

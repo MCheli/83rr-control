@@ -2,7 +2,7 @@
 
 # ---- Stage 1: generate the Nuxt site ----
 # pnpm is installed in this build stage only (same version as package.json's packageManager).
-FROM node:24.23.0-alpine AS frontend-build
+FROM node:24.24.0-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4 AS frontend-build
 WORKDIR /app/frontend
 RUN npm install -g --no-audit --no-fund pnpm@10.34.9
 COPY frontend/ ./
