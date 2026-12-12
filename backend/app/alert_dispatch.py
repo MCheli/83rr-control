@@ -162,6 +162,7 @@ def offers(incidents: list[dict], since: float) -> list[dict]:
 
 ARGO_SOURCE = "argocd"
 ARGO_BAD_HEALTH = ("Degraded", "Missing")
+ARGO_TEST_PREFIX = "dispatch-test"
 
 
 def _iso_epoch(value: Any) -> float | None:
@@ -250,7 +251,10 @@ class ArgoWatch:
         return {
             "id": iid,
             "alert_ids": [iid],
-            "title": f"Argo CD app {name} is {state}",
+            # An app named dispatch-test* is the end-to-end test of this path: the responder sets
+            # it ignored and fixes nothing (TEST_MARK, as for the ntfy tests).
+            "title": (f"{TEST_MARK} " if name.startswith(ARGO_TEST_PREFIX) else "")
+            + f"Argo CD app {name} is {state}",
             "source": ARGO_SOURCE,
             "max_priority": 4,
             "message": "\n".join(lines)[:4000],

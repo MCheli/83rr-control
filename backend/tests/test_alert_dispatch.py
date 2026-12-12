@@ -168,6 +168,17 @@ def test_argo_ids_are_valid_for_dotted_app_names():
     assert all(c.isalnum() or c in "_-" for c in out[0]["id"])
 
 
+def test_argo_test_app_carries_the_test_marker():
+    w = ArgoWatch(1200)
+    out = w.offers([argo_app("dispatch-test-1212", sync="OutOfSync"), argo_app("cookbook",
+                    "Degraded", since=NOW - 1300)], NOW - 1300)
+    out = w.offers([argo_app("dispatch-test-1212", sync="OutOfSync"), argo_app("cookbook",
+                    "Degraded", since=NOW - 1300)], NOW)
+    titles = sorted(o["title"] for o in out)
+    assert titles == ["Argo CD app cookbook is Degraded",
+                      "[dispatch-test] Argo CD app dispatch-test-1212 is OutOfSync"]
+
+
 def test_argo_watch_without_the_api_offers_nothing_and_forgets_nothing():
     w = ArgoWatch(1200)
     app = argo_app("tasks", sync="OutOfSync")
