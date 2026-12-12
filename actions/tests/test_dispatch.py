@@ -787,3 +787,136 @@ def test_status_lists_the_responders_fixes(make):
     assert [f["audit_id"] for f in fixes] == [a1]
     assert fixes[0]["app"] == "server-site" and fixes[0]["result"] == "ok"
     assert fixes[0]["reason"] == "[alert-responder] crash loop"
+
+
+# ---- Argo CD incidents (source argocd, from the backend's ArgoWatch) -----------------
+
+def argo(app: str = "cookbook", key: str = "h1a2b3c4d5e", *, since: float | None = None) -> dict:
+    """What the backend offers for an app Degraded for 20 min: a stable id per episode, first_epoch
+    when it went bad, last_candidate_epoch when it crossed the 20 minutes."""
+    since = T0 - 1200 if since is None else since
+    iid = f"argo_{app}_{key}"
+    return {"id": iid, "alert_ids": [iid], "title": f"Argo CD app {app} is Degraded",
+            "source": "argocd", "max_priority": 4, "message": "Health: Degraded (x)",
+            "first_epoch": since, "last_epoch": since + 1200, "last_candidate_epoch": since + 1200,
+            "count": 1, "namespace": app, "app": app, "recovered": False, "recovered_epoch": None}
+
+
+def test_degraded_app_fires_once_per_episode(make, clock, api):
+    d = make()
+    d.offer([argo()])
+    out = d.tick()  # first seen 20 min after it went bad: the debounce is long past
+    assert out["fired"] and out["incidents"] == ["argo_cookbook_h1a2b3c4d5e"]
+    text = json.loads(api.requests[0].content)["text"]
+    assert "Source: argocd" in text and "Namespace/app: cookbook / cookbook" in text
+    # Still Degraded for hours, offered every 10 s: never sent again, even with triage reset.
+    d.audit.triage_set("mark@example.com", "argo_cookbook_h1a2b3c4d5e", "open", "NEEDS MARK: x",
+                       "web", "", "t", "argocd", ["argo_cookbook_h1a2b3c4d5e"])
+    for _ in range(10):
+        clock.advance(3600)
+        d.offer([argo()])
+        d.tick()
+    assert len(api.requests) == 1
+    # A new episode (a new health transition) is a new incident.
+    d.offer([argo(key="h9999999999", since=clock.t - 1200)])
+    assert d.tick()["fired"] and len(api.requests) == 2
+
+
+def test_out_of_sync_episode_never_refires_when_its_start_moves(make, clock, api):
+    # OutOfSync episodes start at the backend's first sight, which a backend restart resets: the same
+    # id comes back with a newer candidate time. Resolved or NEEDS MARK without a Tasks item, 7 h on.
+    d = make()
+    d.offer([argo("tasks", key="sabcdef0123")])
+    assert d.tick()["fired"]
+    d.audit.triage_set("agent", "argo_tasks_sabcdef0123", "resolved", "synced", "alert-responder",
+                       "", "t", "argocd", ["argo_tasks_sabcdef0123"])
+    for _ in range(3):
+        clock.advance(7 * 3600)
+        d.offer([argo("tasks", key="sabcdef0123", since=clock.t - 1200)])
+        d.tick()
+    assert len(api.requests) == 1
+
+
+def test_long_degraded_app_seen_late_is_never_replayed(make, clock, api):
+    d = make()
+    d.offer([argo(since=T0 - 26 * 3600)])  # Degraded since yesterday (the dispatcher was off)
+    clock.advance(100)
+    d.tick()
+    assert not api.requests and decisions(d) == ["skipped"]
+    # A backend restart re-offers it with a fresh candidate time: still never sent.
+    d.offer([argo(since=clock.t - 1200)])
+    clock.advance(100)
+    d.tick()
+    assert not api.requests
+
+
+def test_waiting_note_matches_dotted_app_names(make, clock, api):
+    d = make()
+    d.audit.triage_set("agent", "argo_a-b_hold00000000", "ignored", "Waiting on Mark: Tasks #7",
+                       "alert-responder", "", "t", "argocd", ["argo_a-b_hold00000000"])
+    offer = argo("a-b", key="hnew0000000")
+    offer["app"] = "a.b"
+    d.offer([offer])
+    clock.advance(5)
+    d.tick()
+    assert not api.requests
+
+
+def test_apps_on_the_waiting_list_never_dispatch(make, clock, api):
+    d = make(argo_waiting={"agents": "Tasks #422", "external-secrets-stores": "Tasks #422"})
+    for _ in range(20):  # every 10 min for over 3 hours, new episodes included
+        d.offer([argo("agents", since=clock.t - 1200),
+                 argo("external-secrets-stores", since=clock.t - 1200)])
+        d.tick()
+        clock.advance(600)
+    assert not api.requests
+    reasons = {r["reason"] for r in d.status(500)["recent_decisions"]}
+    assert "waiting on Mark (Tasks #422; ALERT_DISPATCH_ARGO_WAITING)" in reasons
+    assert d.status()["argo_waiting"] == {"agents": "Tasks #422",
+                                          "external-secrets-stores": "Tasks #422"}
+
+
+def test_waiting_list_only_holds_argo_incidents_of_that_app(make, clock, api):
+    d = make(argo_waiting={"agents": "Tasks #422"})
+    d.offer([argo("agents-demo"), inc("ntfyalert1", app="agents")])
+    clock.advance(91)
+    out = d.tick()
+    assert out["fired"] and sorted(out["incidents"]) == ["argo_agents-demo_h1a2b3c4d5e",
+                                                         "ntfyalert1"]
+
+
+@pytest.mark.parametrize("note,status,held", [
+    ("Waiting on Mark: Tasks #422, needs the 1Password token", "ignored", True),
+    ("NEEDS MARK: the ExternalSecret needs a token only Mark can make. Tasks #422", "open", True),
+    ("Waiting on Mark: Tasks #422", "resolved", False),  # fixed since: a new episode goes
+    ("NEEDS MARK: unexplained, no Tasks item", "open", False),
+    ("Healthy again after the sync", "ignored", False),
+])
+def test_waiting_triage_note_on_an_earlier_episode_holds_new_ones(make, clock, api, note, status,
+                                                                  held):
+    d = make()
+    d.audit.triage_set("agent", "argo_agents_hold00000000", status, note, "alert-responder", "",
+                       "Argo CD app agents is Degraded", "argocd", ["argo_agents_hold00000000"])
+    d.offer([argo("agents", key="hnew0000000")])
+    clock.advance(5)
+    d.tick()
+    assert bool(api.requests) is (not held)
+    if held:
+        assert decisions(d) == ["pending", "skipped"]
+
+
+def test_old_waiting_note_expires(make, clock, api):
+    d = make()
+    d.audit.triage_set("agent", "argo_agents_hold00000000", "ignored", "Waiting on Mark: Tasks #4",
+                       "alert-responder", "", "t", "argocd", ["argo_agents_hold00000000"])
+    clock.advance(15 * 86400)
+    d.offer([argo("agents", key="hnew0000000", since=clock.t - 1200)])
+    d.tick()
+    assert len(api.requests) == 1
+
+
+def test_parse_waiting():
+    from app.dispatch import parse_waiting
+    assert parse_waiting("agents=Tasks #422; external-secrets-stores = Tasks #422;bad;=x") == {
+        "agents": "Tasks #422", "external-secrets-stores": "Tasks #422"}
+    assert parse_waiting("") == {}

@@ -273,6 +273,10 @@ class Dashboard:
         apps.sort(key=lambda a: a["name"] or "")
         return {"source": raw.meta(), "apps": apps}
 
+    def applications(self) -> list[dict] | None:
+        """The raw Argo CD Application objects (cached), or None when the API can't be read."""
+        return self._apps_raw().data
+
     def deploys(self) -> dict:
         raw = self._apps_raw()
         return {"source": raw.meta(), "deploys": views.deploys_view(raw.data or [])}
