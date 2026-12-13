@@ -44,13 +44,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from sqlalchemy import create_engine
 
-from . import mcp_net, signing
+from . import mcp_net, session_checks, signing
 from .actions_api import ACTIONS, NAME, ActionsClient
 from .alerts import ALERTS_DESCRIPTION, AlertsError, NtfyReader, alerts_recent, ntfy_since
 from .auth import AuthSettings
 from .dashboard import Dashboard
 from .data import METRICS, RANGES, BadRequest, DataBoard
 from .incidents import STATUS_HELP, STATUSES, IncidentBoard, TriageError
+from .issues import SITE as ISSUES_SITE
 from .vendor.mcp_oauth import OAuthConfig, OAuthStore, current_email, current_token, mount_mcp
 
 log = logging.getLogger(__name__)
@@ -64,7 +65,9 @@ DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, idemp
 
 INSTRUCTIONS = """\
 83rr control: Mark's homelab control plane (the R630, k3s + Argo CD). control_summary \
-is the place to start; the other control_* read tools give one area each (apps, deploys, \
+is the place to start (its issues count is what the control page flags right now; \
+control_issues lists each problem and control_permission_checks the permission check's \
+steps); the other control_* read tools give one area each (apps, deploys, \
 workloads, host, uptime, certificates, backups, security, logs, metrics, history), and \
 alerts_recent reads the alerts that reach Mark's phone (ntfy, last 72 hours). The write \
 tools (control_sync, control_restart, control_rollback, control_resume_autosync) go through \
@@ -147,7 +150,7 @@ def _via(pod_key_sha256: str = "", responder_key_sha256: str = "") -> str:
 def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
                  ntfy: NtfyReader | None, tz: ZoneInfo,
                  incidents: IncidentBoard | None = None, pod_key_sha256: str = "",
-                 dispatch=None, responder_key_sha256: str = "") -> MCPServer:
+                 dispatch=None, responder_key_sha256: str = "", issues=None) -> MCPServer:
     server = MCPServer(name="83rr-control", instructions=INSTRUCTIONS)
 
     def via() -> str:
@@ -172,8 +175,17 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
         (not ready, restarting, total restarts), host CPU/memory and fullest disk, and alert
         counts for the last 24 hours. Restarts within 15 minutes of the node booting don't
         count as restarting once the pod is ready again (boot_restarted counts those pods).
-        Start here. Read-only."""
-        return await read(dashboard.summary)
+        issues: how many problems the control page shows right now (the status pill's and the
+        Sessions page's "Broken" / "Needs a look" banners) with their titles; control_issues has
+        the details. Start here. Read-only."""
+        out = dict(await read(dashboard.summary))
+        if issues is not None:
+            try:
+                out["issues"] = await anyio.to_thread.run_sync(issues.counts)
+            except Exception as exc:  # noqa: BLE001 - the counts never break the summary
+                log.warning("control_summary: issues unavailable: %s", exc)
+                out["issues"] = {"available": False, "error": type(exc).__name__}
+        return out
 
     @server.tool(annotations=READ)
     async def control_apps(app: str | None = None) -> dict[str, Any]:
@@ -269,6 +281,47 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
         if kind not in ("alerts", "deploys", "restarts"):
             raise ToolError("kind must be alerts, deploys or restarts")
         return await read(data.history, kind, days)
+
+    if issues is not None:
+        async def control_issues(include_panels: bool = True) -> dict[str, Any]:
+            return await anyio.to_thread.run_sync(issues.everything, bool(include_panels))
+
+        async def control_permission_checks() -> dict[str, Any]:
+            s = await anyio.to_thread.run_sync(issues.session_state)
+            if not s["available"]:
+                return {"available": False, "error": s["error"]}
+            return {"available": True, "link": f"{ISSUES_SITE}/sessions/checks",
+                    **session_checks.permission_checks(s["state"])}
+
+        server.add_tool(control_issues, annotations=READ, description=(
+            "Every problem the control page (server.ops.markcheli.com) shows Mark right now, "
+            "computed by the same code that draws the page. issues: the banners, each with area "
+            "(health = the top bar's status pill and the Overview hero, e.g. '2 apps degraded'; "
+            "sessions = the Sessions page's 'Broken: ...' / 'Needs a look: ...' banners, e.g. "
+            "'Broken: Permission check'), key, severity (bad = red, warn = amber), title (the "
+            "page's words), detail (e.g. which apps, the verdict and what to do), since (when "
+            "known, UTC), link (the page with the details) and shown_on. count / bad / warn count "
+            "them; pill is the status pill's level and headline. panel_warnings "
+            "(include_panels=true, the default): what the other tabs colour red or amber, with "
+            "their thresholds: Uptime Kuma monitors down, backups failing or late, certificates "
+            "within 21 days of expiry, Dependency-Track critical/high findings, Postgres auth "
+            "failures, error-log spikes, firing unreviewed alerts (priority >= 3) and sources "
+            "not connected; panel_errors names a tab that couldn't be read. sessions_source says "
+            "whether session-dispatch answered. For the permission check's steps use "
+            "control_permission_checks. Read-only."))
+        server.add_tool(control_permission_checks, annotations=READ, description=(
+            "The control page's Permission checks page (/sessions/checks): the scheduled check "
+            "(every_h hours, or by hand) that a Mac mini Claude Code session can do the steps "
+            "real sessions need (home network, ssh, kubectl, gh, 1Password, Tasks, signing, "
+            "tools, Write/Read in its worktree...). verdict: the Sessions page's level (ok, "
+            "warn, fail) and text, e.g. 'Failed: write'. latest: the newest finished run (name, "
+            "trigger, started_at, finished_at, outcome, summary, passed / total). checks: each "
+            "step (failing first) with id, what, how, outcome (passed, refused = blocked by "
+            "permissions, failed, not run), ok, allowed, exit, result, error (the output when it "
+            "didn't pass), last_run_at, last_passed_at and failing_since. failing: the ids that "
+            "didn't pass. recent_runs: the last 14 runs, newest first. running_now: a run in "
+            "progress. available=false with error when session-dispatch doesn't answer. "
+            "Read-only."))
 
     if ntfy is not None:
         async def alerts_recent_tool(since: str = "24h", min_priority: int = 1, limit: int = 50,
@@ -507,7 +560,7 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
           ntfy: NtfyReader | None = None, agent_key_sha256: str | None = None,
           agent_email: str | None = None, incidents: IncidentBoard | None = None,
           pod_key_sha256: str | None = None, dispatch=None,
-          responder_key_sha256: str | None = None):
+          responder_key_sha256: str | None = None, issues=None):
     """Mount /mcp and its authorization server on `app`; None when sign-in isn't configured."""
     if not cfg.configured or _env("CONTROL_MCP_ENABLED", "true").lower() == "false":
         log.info("MCP connector off (Google sign-in not configured)")
@@ -544,5 +597,6 @@ def mount(app: FastAPI, dashboard: Dashboard, data: DataBoard, cfg: AuthSettings
         engine = create_engine(f"sqlite:///{db}")
     store = OAuthStore(engine, table_prefix="mcp_oauth_")
     server = build_server(dashboard, data, actions, ntfy, tz, incidents, pod_hash,
-                          dispatch=dispatch, responder_key_sha256=responder_hash)
+                          dispatch=dispatch, responder_key_sha256=responder_hash,
+                          issues=issues)
     return mount_mcp(app, server, config, store)

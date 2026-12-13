@@ -13,12 +13,14 @@ import sqlalchemy as sa
 from conftest import make_dashboard, ntfy_handler
 from fastapi.testclient import TestClient
 from sqlalchemy.pool import StaticPool
+from test_issues import dispatch_state_handler
 
 from app import mcp_server, signing
 from app.actions_api import ActionsClient
 from app.alerts import NtfyReader
 from app.auth import SESSION_COOKIE, AuthSettings, seal
 from app.main import create_app
+from app.sessions_api import SessionsClient
 
 BASE = "https://control.markcheli.com"
 CLAUDE = "https://claude.ai/api/mcp/auth_callback"
@@ -33,6 +35,7 @@ READ_TOOLS = {
     "control_alerts", "control_links", "control_map", "control_uptime", "control_certs",
     "control_backups", "control_security", "control_logs", "control_metrics", "control_history",
     "control_actions_catalog", "control_audit", "control_audit_entry", "alerts_recent",
+    "control_issues", "control_permission_checks",
     "alerts_triage_list",
     # UniFi and Cloudflare (mcp_net.py); a preview changes nothing.
     "unifi_overview", "unifi_devices", "unifi_device", "unifi_pending_devices", "unifi_clients",
@@ -105,6 +108,8 @@ def _env(pod_key: str | None):
     actions = FakeActions()
     app = create_app(make_dashboard(), mcp=False)
     app.state.auth_settings = cfg
+    app.state.sessions_client = SessionsClient("http://dispatch.test", httpx.Client(
+        transport=httpx.MockTransport(dispatch_state_handler)))
     app.state.actions_client = ActionsClient(
         "http://actions", SIGNING, httpx.Client(transport=httpx.MockTransport(actions.handler)))
     engine = sa.create_engine("sqlite://", poolclass=StaticPool,
@@ -118,6 +123,7 @@ def _env(pod_key: str | None):
         incidents=app.state.incidents,
         pod_key_sha256=hashlib.sha256(pod_key.encode()).hexdigest() if pod_key else "",
         responder_key_sha256=hashlib.sha256(RESPONDER_KEY.encode()).hexdigest(),
+        issues=app.state.issues,
     )
     assert mount is not None
     with TestClient(app, base_url=BASE, follow_redirects=False) as client:
@@ -523,3 +529,21 @@ def test_ntfy_since_formats():
     assert ntfy_since("2026-12-05T06:00", tz).isdigit()
     with pytest.raises(AlertsError):
         ntfy_since("yesterday-ish", tz)
+
+
+def test_control_issues_and_permission_checks(env):
+    client, _ = env
+    out = payload(call(client, "control_issues"))
+    perm = next(i for i in out["issues"] if i["key"] == "permissions")
+    assert perm["title"] == "Broken: Permission check" and perm["severity"] == "bad"
+    assert perm["link"].endswith("/sessions/checks")
+    assert out["count"] == len(out["issues"]) and "panel_warnings" in out
+    pc = payload(call(client, "control_permission_checks"))
+    assert pc["available"] is True and pc["failing"] == ["write"]
+    assert pc["checks"][0]["outcome"] == "refused"
+    assert "ghp_" not in json.dumps(pc) and "[masked]" in pc["checks"][0]["error"]
+    s = payload(call(client, "control_summary"))
+    assert s["issues"]["count"] == out["count"]
+    assert "Broken: Permission check" in s["issues"]["titles"]
+    # The Alert responder may read them too.
+    payload(call(client, "control_issues", token=RESPONDER_KEY, include_panels=False))

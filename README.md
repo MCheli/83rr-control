@@ -517,6 +517,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 |---|---|
 | `/healthz` | liveness/readiness; touches no source |
 | `/api/summary` | tile numbers |
+| `/api/issues` | the status pill and Overview hero: `{level ok\|warn\|bad, headline, issues: [{key, tone, text, to, detail, since}]}`, bad first. Computed in `backend/app/issues.py`, which also answers the MCP connector's `control_issues`, so the two always agree. No session data |
 | `/api/apps` | apps with their pods and last 10 deploys |
 | `/api/deploys` | all deploys, newest first (100) |
 | `/api/workloads` | pods by namespace, nodes, Warning events |
@@ -544,7 +545,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/actions/catalog` | session; allowlisted apps with their actions, revisions and auto-sync state; every other app as protected |
 | `POST /api/actions/{app}/{action}` | session + `X-CSRF-Token`; `action` is `sync`, `restart`, `rollback` or `resume_autosync`; body `{revision_id?, reason?}` → `{audit_id, status: pending}` |
 | `/api/audit?limit=` | session; the action service's audit log, newest first |
-| `/api/sessions` | session (401 otherwise, nothing fetched); session-dispatch's status, proxied in-cluster and masked: `{at, polling, cache {bus_health, bus_sessions, bus_doctor}, calls, canary {running, runs, every_h, checks}, verdicts}` |
+| `/api/sessions` | session (401 otherwise, nothing fetched); session-dispatch's status, proxied in-cluster and masked: `{at, polling, cache {bus_health, bus_sessions, bus_doctor}, calls, canary {running, runs, every_h, checks}, verdicts}` plus `areas` (each health area with its verdict) and `problems` (the "Broken" / "Needs a look" banners), both from `backend/app/session_checks.py` |
 | `/api/sessions/{name}` | session; one Claude Code session on the Mac mini: `{status, detail {brief, result, transcript, git}, logs}` (masked) |
 | `POST /api/sessions/checks/run` | session + `X-CSRF-Token`; start the permission check now (202, or 429 within the 30-minute cooldown) |
 | `POST /api/sessions/refresh` | session + `X-CSRF-Token`; ask session-dispatch to re-poll the Mac mini now |
@@ -871,6 +872,18 @@ the page itself stays LAN-only on server.ops.
   `CONTROL_NTFY_TOKEN`), and `alerts_triage_list(since="7d", status,
   include_reviewed=false, source, limit=50)`: incidents with their alerts,
   recovery link, triage state and note (see "Alert triage").
+- **What the page flags** (Dec 13 2026): `control_issues(include_panels=true)`
+  returns every problem the page shows right now, from the same code that
+  draws it (`issues.py`, `session_checks.py`): the status pill's issues
+  (area `health`) and the Sessions page's "Broken" / "Needs a look" banners
+  (area `sessions`), each with severity, title, detail, since, link and
+  where it shows; plus `panel_warnings`, what the other tabs colour red or
+  amber (monitors down, backups late, certificates near expiry, findings,
+  error spikes, firing alerts, sources not connected).
+  `control_permission_checks` is the Permission checks page: the verdict,
+  the latest run, each step (outcome, error text, last passed, failing
+  since) and the last 14 runs. `control_summary` carries `issues` (count,
+  bad, warn, headline, titles) for a quick health read.
 - **Network read tools**: `unifi_overview`, `unifi_devices`, `unifi_device`,
   `unifi_pending_devices`, `unifi_clients` (filters name, mac, ip, network,
   kind), `unifi_client`, `unifi_networks`, `unifi_wifi`, `unifi_firewall_zones`,

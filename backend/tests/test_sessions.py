@@ -176,7 +176,8 @@ def test_overview_signed_in_is_proxied_with_view_and_masked(setup):
     r = client.get("/api/sessions")
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
     d = r.json()
-    assert set(d) == set(STATE)
+    assert set(d) == set(STATE) | {"areas", "problems"}
+    assert [a["key"] for a in d["areas"]][-1] == "permissions" and d["problems"] == []
     assert d["cache"]["bus_sessions"]["result"]["session_bus"][0]["name"] == "demo-session"
     assert GH not in r.text and "GH_TOKEN=[masked]" in d["cache"]["bus_health"]["result"]["note"]
     assert fake.calls == [("GET", "/api/state", {"view": "1"}, None)]

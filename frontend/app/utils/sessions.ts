@@ -62,6 +62,9 @@ export interface SessionsState {
   calls?: { at: string; tool: string; source: string; ok: boolean; ms: number; error?: string | null }[]
   canary?: { running: boolean; runs: CanaryRun[]; every_h: number; checks: { id: string; what: string; how: string }[] }
   verdicts?: Record<string, Verdict>
+  /** Added by the server (session_checks.py): every area with its verdict, and the banners. */
+  areas?: Area[]
+  problems?: Problem[]
 }
 
 /** Polled every 5 s while a Sessions page is open and visible, as the old status page did. */
@@ -182,13 +185,21 @@ export const basename = (p?: unknown) => (typeof p === 'string' ? p.replace(/\/+
 
 // ── health in plain words ───────────────────────────────────────────────
 
-export const AREAS: { key: string; name: string; fix: string }[] = [
-  { key: 'dispatcher', name: 'Server reaches the Mac mini', fix: "The server couldn't get an answer from the Mac mini over ssh. Check that the Mac mini is awake and on the network." },
-  { key: 'gateway', name: 'Mac mini gateway', fix: "The gateway is the Mac mini's gatekeeper. If it's older than this page, run bus-gateway's install.sh on the Mac mini." },
-  { key: 'claude_cli', name: 'Claude Code on the Mac mini', fix: "Claude Code didn't answer the health call or timed out recently. Sessions may fail to start until it does." },
-  { key: 'claude_health', name: 'Mac mini self-check', fix: "The Mac mini's own 15-minute check found a problem. The Mac mini page shows which check." },
-  { key: 'permissions', name: 'Permission check', fix: 'A step that real sessions need was refused or failed. The Permission checks page shows which and why.' },
-]
+/** One health area with its verdict, as the server words it (backend/app/session_checks.py). */
+export interface Area extends Verdict {
+  key: string
+  name: string
+  fix: string
+  to?: string
+}
+export interface Problem extends Area {
+  banner: string
+}
+
+/** Every area and its verdict (from the server, so the MCP connector's control_issues matches). */
+export function areas(s: SessionsState | null | undefined): Area[] {
+  return s?.areas ?? []
+}
 
 export function verdict(s: SessionsState | null | undefined, key: string): Verdict {
   return s?.verdicts?.[key] ?? { level: 'unknown', text: 'Not checked yet.' }
@@ -198,8 +209,9 @@ export function verdict(s: SessionsState | null | undefined, key: string): Verdi
 export const levelTone = (l?: string) => ({ ok: 'ok', warn: 'warn', fail: 'bad' })[l ?? ''] ?? 'muted'
 export const levelWord = (l?: string) => ({ ok: 'working', warn: 'needs a look', fail: 'broken' })[l ?? ''] ?? 'not checked yet'
 
-export function problems(s: SessionsState | null | undefined) {
-  return AREAS.map((a) => ({ ...a, ...verdict(s, a.key) })).filter((v) => v.level === 'fail' || v.level === 'warn')
+/** The "Broken" / "Needs a look" banners, as the server computed them. */
+export function problems(s: SessionsState | null | undefined): Problem[] {
+  return s?.problems ?? []
 }
 
 export function sessionsHeadline(s: SessionsState | null | undefined): { level: Level; text: string } {

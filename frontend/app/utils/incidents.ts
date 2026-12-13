@@ -145,8 +145,3 @@ export function phoneTriage(list: Incident[], nowMs = Date.now(), limit = 8, hou
     reviewedTotal: reviewed.length,
   }
 }
-
-/** High-priority incidents still firing, active in the last hour and not reviewed (the status pill). */
-export function recentHighIncidents(list: Incident[], nowMs = Date.now()): Incident[] {
-  return list.filter((i) => i.attention && !i.recovered && i.max_priority >= 4 && nowMs / 1000 - i.last_epoch < 3600)
-}
