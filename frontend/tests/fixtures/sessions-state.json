@@ -56,5 +56,16 @@
     "claude_cli": { "level": "ok", "text": "bus_doctor passed." },
     "claude_health": { "level": "warn", "text": "Warnings: tmux" },
     "permissions": { "level": "fail", "text": "Failed: pnpm" }
-  }
+  },
+  "areas": [
+    { "key": "dispatcher", "name": "Server reaches the Mac mini", "fix": "The server couldn't get an answer from the Mac mini over ssh. Check that the Mac mini is awake and on the network.", "level": "ok", "text": "Reaching the Mac mini over ssh.", "to": "/sessions/mac-mini" },
+    { "key": "gateway", "name": "Mac mini gateway", "fix": "The gateway is the Mac mini's gatekeeper. If it's older than this page, run bus-gateway's install.sh on the Mac mini.", "level": "ok", "text": "The gateway answers.", "to": "/sessions/mac-mini" },
+    { "key": "claude_cli", "name": "Claude Code on the Mac mini", "fix": "Claude Code didn't answer the health call or timed out recently. Sessions may fail to start until it does.", "level": "ok", "text": "bus_doctor passed.", "to": "/sessions/mac-mini" },
+    { "key": "claude_health", "name": "Mac mini self-check", "fix": "The Mac mini's own 15-minute check found a problem. The Mac mini page shows which check.", "level": "warn", "text": "Warnings: tmux", "to": "/sessions/mac-mini" },
+    { "key": "permissions", "name": "Permission check", "fix": "A step that real sessions need was refused or failed. The Permission checks page shows which and why.", "level": "fail", "text": "Failed: pnpm", "to": "/sessions/checks" }
+  ],
+  "problems": [
+    { "key": "claude_health", "name": "Mac mini self-check", "fix": "The Mac mini's own 15-minute check found a problem. The Mac mini page shows which check.", "level": "warn", "text": "Warnings: tmux", "to": "/sessions/mac-mini", "banner": "Needs a look" },
+    { "key": "permissions", "name": "Permission check", "fix": "A step that real sessions need was refused or failed. The Permission checks page shows which and why.", "level": "fail", "text": "Failed: pnpm", "to": "/sessions/checks", "banner": "Broken" }
+  ]
 }

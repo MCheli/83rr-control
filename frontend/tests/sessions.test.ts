@@ -1,5 +1,6 @@
 // The Sessions section (utils/sessions.ts) against a synthetic fixture shaped like session-dispatch's
-// status API (tests/fixtures/sessions-state.json: made-up names and values only).
+// status API (tests/fixtures/sessions-state.json: made-up names and values only). Its `areas` and
+// `problems` are what the server adds (backend/app/session_checks.py; backend/tests/test_issues.py).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
@@ -93,7 +94,9 @@ test("what's broken: problems and the headline", () => {
   const p = problems(S)
   assert.deepEqual(p.map((x) => [x.key, x.level]), [['claude_health', 'warn'], ['permissions', 'fail']])
   assert.deepEqual(sessionsHeadline(S), { level: 'fail', text: '2 problems: Mac mini self-check, Permission check' })
-  const ok: SessionsState = { ...S, verdicts: { dispatcher: { level: 'ok', text: '' } } }
+  assert.equal(p[1].banner, 'Broken')
+  assert.equal(p[1].name, 'Permission check')
+  const ok: SessionsState = { ...S, verdicts: { dispatcher: { level: 'ok', text: '' } }, problems: [] }
   assert.deepEqual(sessionsHeadline(ok), { level: 'ok', text: 'All working · 1 session running' })
   assert.equal(sessionsHeadline(null).text, 'Loading…')
   assert.equal(verdict(S, 'nope').level, 'unknown')

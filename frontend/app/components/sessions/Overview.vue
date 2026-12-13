@@ -37,7 +37,7 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
       >
         <TriangleAlert class="mt-0.5 h-4 w-4 shrink-0" style="color: var(--tone)" />
         <div class="min-w-0">
-          <div class="text-[13.5px] font-semibold">{{ p.level === 'fail' ? 'Broken' : 'Needs a look' }}: {{ p.name }}</div>
+          <div class="text-[13.5px] font-semibold">{{ p.banner }}: {{ p.name }}</div>
           <div class="text-[13px] break-words text-fg-2">{{ p.text }}</div>
           <div class="mt-1 text-[12px] text-muted">{{ p.fix }}</div>
         </div>
@@ -161,11 +161,11 @@ const panelStatus = computed(() => (state.value ? 'ok' : status.value))
       <div class="flex min-w-0 flex-col gap-4">
         <Panel title="Health checks" :icon="ListChecks" :status="panelStatus" :error="error">
           <ul class="flex flex-col">
-            <li v-for="a in AREAS" :key="a.key" class="flex items-start gap-3 border-b border-line/60 px-4 py-2.5 last:border-0" :class="`tone-${levelTone(verdict(state, a.key).level)}`">
+            <li v-for="a in areas(state)" :key="a.key" class="flex items-start gap-3 border-b border-line/60 px-4 py-2.5 last:border-0" :class="`tone-${levelTone(a.level)}`">
               <span class="mt-1.5 h-2 w-2 shrink-0 rounded-full" style="background: var(--tone)" />
               <div class="min-w-0">
                 <div class="text-[13px] font-medium">{{ a.name }}</div>
-                <div class="text-[12px] break-words text-muted">{{ verdict(state, a.key).text }}</div>
+                <div class="text-[12px] break-words text-muted">{{ a.text }}</div>
               </div>
             </li>
           </ul>

@@ -6,7 +6,8 @@ session bus and runs the permission check; its status JSON API listens in-cluste
 it, and unlike the rest of the read API every route here needs the signed-in owner, because session
 prompts, reports and logs are private:
 
-    GET  /api/sessions                 overview: polled bus answers, verdicts, recent calls, checks
+    GET  /api/sessions                 overview: polled bus answers, verdicts, recent calls, checks,
+                                       plus `areas` and `problems` (the banners, session_checks.py)
     GET  /api/sessions/{name}          one session: status, detail (prompt, report, git), logs
     POST /api/sessions/checks/run      start the permission check now (X-CSRF-Token)
     POST /api/sessions/refresh         re-poll the Mac mini now (X-CSRF-Token)
@@ -25,6 +26,7 @@ import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from . import session_checks
 from .auth import require_csrf, require_session
 
 DEFAULT_URL = "http://session-dispatch-status.session-dispatch.svc.cluster.local:8001"
@@ -140,6 +142,10 @@ def overview(request: Request):
         status, data = _client(request).call("GET", "/api/state", params={"view": "1"})
     except httpx.HTTPError as exc:
         return _unavailable(exc)
+    if status == 200 and isinstance(data, dict):
+        # The banners, from the same rules as the MCP connector's control_issues.
+        data = {**data, "areas": session_checks.areas(data),
+                "problems": session_checks.problems(data)}
     return _answer(status, data)
 
 

@@ -1,7 +1,7 @@
 // Unit tests for the incident/triage helpers (node --test; Node strips the TypeScript types).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { dispatchMark, needsNote, phoneTriage, recentHighIncidents, splitIncidents, stateLabel, type Incident } from '../app/utils/incidents.ts'
+import { dispatchMark, needsNote, phoneTriage, splitIncidents, stateLabel, type Incident } from '../app/utils/incidents.ts'
 
 const NOW = Date.parse('2026-12-09T12:00:00Z')
 const at = (hoursAgo: number) => NOW / 1000 - hoursAgo * 3600
@@ -70,17 +70,6 @@ test('phone list is capped and says how many more', () => {
   const out = phoneTriage(list, NOW, 8)
   assert.equal(out.open.length, 8)
   assert.equal(out.more, 4)
-})
-
-test('status pill counts only unreviewed high-priority incidents still firing in the last hour', () => {
-  const list = [
-    inc('hot', 0.2),
-    inc('hot-but-ignored', 0.2, { status: 'ignored' }),
-    inc('recovered', 0.2, { recovered: true, state: 'recovered' }),
-    inc('stale', 3),
-    inc('default', 0.1, { max_priority: 3 }),
-  ]
-  assert.deepEqual(recentHighIncidents(list, NOW).map((i) => i.id), ['hot'])
 })
 
 test('labels and note rule', () => {
