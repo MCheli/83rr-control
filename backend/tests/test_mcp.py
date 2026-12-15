@@ -34,6 +34,7 @@ READ_TOOLS = {
     "control_summary", "control_apps", "control_deploys", "control_workloads", "control_host",
     "control_alerts", "control_links", "control_map", "control_uptime", "control_certs",
     "control_backups", "control_security", "control_logs", "control_metrics", "control_history",
+    "control_logs_search", "control_logs_tail", "control_logs_sources",
     "control_actions_catalog", "control_audit", "control_audit_entry", "alerts_recent",
     "control_issues", "control_permission_checks",
     "alerts_triage_list",

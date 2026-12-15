@@ -68,8 +68,10 @@ INSTRUCTIONS = """\
 is the place to start (its issues count is what the control page flags right now; \
 control_issues lists each problem and control_permission_checks the permission check's \
 steps); the other control_* read tools give one area each (apps, deploys, \
-workloads, host, uptime, certificates, backups, security, logs, metrics, history), and \
-alerts_recent reads the alerts that reach Mark's phone (ntfy, last 72 hours). The write \
+workloads, host, uptime, certificates, backups, security, logs, metrics, history); \
+control_logs_search, control_logs_tail and control_logs_sources read the log lines \
+themselves (apps and the R630's own script and cron logs such as the backup log, redacted), \
+and alerts_recent reads the alerts that reach Mark's phone (ntfy, last 72 hours). The write \
 tools (control_sync, control_restart, control_rollback, control_resume_autosync) go through \
 the control-actions service with the caller's email: only allowlisted apps, every request \
 audited (control_audit). Actions start and return at once with status "pending"; \
@@ -261,8 +263,42 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
     async def control_logs() -> dict[str, Any]:
         """Log summary from OpenSearch: error and warning counts for the last hour and 24
         hours, in total and per app (noisiest first), with OpenSearch Discover links.
-        Read-only."""
+        Counts only: control_logs_search and control_logs_tail return the lines. Read-only."""
         return await read(data.logs_summary)
+
+    @server.tool(annotations=READ)
+    async def control_logs_search(query: str | None = None, source: str | None = None,
+                                  level: str | None = None, since: str = "24h",
+                                  limit: int = 50) -> dict[str, Any]:
+        """Search the log lines themselves (newest first) in OpenSearch: every k3s app,
+        the remaining Docker containers, Plex, Seafile, fail2ban and the R630's own script
+        and cron log files (container_name host-<file>, e.g. host-backup for
+        backup.log, host-backup-steps, host-apply). query: words or a simple query string
+        ("rsync AND error", "\"exit 23\""); source: one app (container_name), k8s
+        namespace or host file path; level: error, warning (warnings and worse), info or
+        debug; since: 30m, 6h, 7d (at most 90d) or an ISO time; limit 1-200. Lines are
+        redacted (tokens, passwords, keys) and cut at 2000 characters. Read-only."""
+        return await read(data.logs_search, query, source, level, since, limit)
+
+    @server.tool(annotations=READ)
+    async def control_logs_tail(source: str, lines: int = 100,
+                                since: str = "7d") -> dict[str, Any]:
+        """The last lines (oldest first) of one app or log file, as read into
+        OpenSearch: source is a container_name (see control_logs_sources; host files are
+        host-<file>, e.g. host-backup), a k8s namespace or a host file path such as
+        /home/mcheli/83rr-poweredge/logs/backup.log. lines 1-500 (default 100); since
+        limits how far back (default 7d, at most 90d). Redacted like control_logs_search.
+        Read-only."""
+        return await read(data.logs_tail, source, lines, since)
+
+    @server.tool(annotations=READ)
+    async def control_logs_sources(since: str = "24h") -> dict[str, Any]:
+        """Which apps and host log files have lines in OpenSearch: container_name, line
+        count and last line time over since (default 24h, at most 90d), the family
+        (homelab = pods and containers, host = the R630's own log files) and, for host
+        files, the file path. Use a name here as source in control_logs_search /
+        control_logs_tail. Read-only."""
+        return await read(data.logs_sources, since)
 
     @server.tool(annotations=READ, description=(
         f"Time series from Prometheus. metric: one of {', '.join(METRICS)}. range: one of "

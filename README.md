@@ -872,6 +872,18 @@ the page itself stays LAN-only on server.ops.
   `CONTROL_NTFY_TOKEN`), and `alerts_triage_list(since="7d", status,
   include_reviewed=false, source, limit=50)`: incidents with their alerts,
   recovery link, triage state and note (see "Alert triage").
+- **Log lines** (Dec 15 2026, `backend/app/logs.py`): `control_logs` only
+  counts. `control_logs_search(query, source, level, since="24h", limit=50)`,
+  `control_logs_tail(source, lines=100, since="7d")` and
+  `control_logs_sources(since="24h")` read the lines themselves from both
+  index families Fluent Bit writes: `logs-homelab-*` (pods, Docker, Plex,
+  Seafile, fail2ban) and `logs-host-*` (the R630's own script and cron log
+  files, container_name `host-<file>`, e.g. `host-backup`; see 83rr-poweredge
+  docs/OBSERVABILITY.md). So an agent reads the backup log without sudo or
+  Mark's account. Only `_search` requests; lines redacted (authorization
+  headers, password/token/key values, credentials in URLs, GitHub/AWS/Slack/
+  ntfy tokens, JWTs, private keys), cut at 2000 characters, an answer stops
+  at 150,000 characters; `since` is at most 90 days.
 - **What the page flags** (Dec 13 2026): `control_issues(include_panels=true)`
   returns every problem the page shows right now, from the same code that
   draws it (`issues.py`, `session_checks.py`): the status pill's issues
