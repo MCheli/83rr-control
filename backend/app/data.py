@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import views
+from . import logs, views
 from .cache import SourceCache
 from .dashboard import Dashboard
 from .sources import PrometheusSource
@@ -680,6 +680,46 @@ class DataBoard:
                 "dashboards": self.settings.dashboards_url,
             },
         }
+
+    # ---- log lines (control_logs_search / _tail / _sources) -----------------
+
+    def _log_query(self, body: dict) -> dict:
+        try:
+            return self.os.search(body, index=logs.INDEX)
+        except httpx.HTTPStatusError as exc:
+            # A malformed query string is OpenSearch's 400: the caller's to fix.
+            if exc.response.status_code == 400:
+                raise BadRequest("OpenSearch refused the query (check its syntax)") from exc
+            raise
+
+    def logs_search(self, query: str | None, source: str | None, level: str | None,
+                    since: str, limit: int) -> dict:
+        try:
+            body = logs.search_body(query, source, level, since, limit)
+        except logs.LogQueryError as exc:
+            raise BadRequest(str(exc)) from exc
+        out = self._log_query(body)
+        rows, capped = logs.lines_from(out, oldest_first=False)
+        return {"total": logs.total_of(out), "returned": len(rows), "order": "newest first",
+                "capped": capped, "lines": rows}
+
+    def logs_tail(self, source: str, lines: int, since: str) -> dict:
+        try:
+            body = logs.tail_body(source, lines, since)
+        except logs.LogQueryError as exc:
+            raise BadRequest(str(exc)) from exc
+        out = self._log_query(body)
+        rows, capped = logs.lines_from(out, oldest_first=True)
+        return {"source": source, "returned": len(rows), "order": "oldest first",
+                "capped": capped, "lines": rows}
+
+    def logs_sources(self, since: str) -> dict:
+        try:
+            body = logs.sources_body(since)
+        except logs.LogQueryError as exc:
+            raise BadRequest(str(exc)) from exc
+        out = self._log_query(body)
+        return {"since": since, "sources": logs.sources_from(out)}
 
     def log_spikes(self) -> dict:
         """Apps whose error count in the last hour is well above their own baseline.

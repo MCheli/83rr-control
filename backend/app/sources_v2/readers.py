@@ -143,9 +143,9 @@ class OpenSearchSource:
         self.index = settings.opensearch_index
         self.client = client
 
-    def search(self, body: dict) -> dict:
+    def search(self, body: dict, index: str | None = None) -> dict:
         resp = self.client.post(
-            f"{self.url}/{self.index}/_search",
+            f"{self.url}/{index or self.index}/_search",
             params={"ignore_unavailable": "true", "allow_no_indices": "true"},
             json=body,
         )
