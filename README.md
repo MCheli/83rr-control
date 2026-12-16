@@ -166,6 +166,24 @@ panel after a minute):
 
     https://server.ops.markcheli.com/?view=3d&kiosk=1
 
+**Walkthrough.** Instead of the tour's jumps to whatever is active, the
+camera glides through the whole city one building (pod) at a time, in a
+fixed order (namespaces row by row, back and forth, each namespace's
+buildings nearest-first), lingering about 3 s on each, then rises to the
+overview and starts the next lap (about seven minutes for ~100 pods). The
+building it is at gets a blue outline and its namespace lights up; a card on
+the right gives its name, status, CPU and memory (against its limits),
+restarts, network, age and last deploy. A panel on the left shows the R630's
+CPU and memory now, in big type, with the last hour as sparklines (from
+`/api/host3d` and `/api/metrics/series`), plus load, `/storage`, LAN traffic
+and uptime. The 3D view's **Walkthrough** button starts it full screen
+(leaving full screen ends it); for the screen by the server add `&walk=1` to
+the kiosk URL. A tap, drag or scroll pauses it and it carries on 30 s after
+the last one (and after an open details panel closes); the colour mode cycle
+stays off while it runs. The planner is `frontend/app/utils/walkthrough.ts`.
+
+    https://server.ops.markcheli.com/?view=3d&kiosk=1&walk=1
+
 **Info panel.** Whenever the auto tour is on (the kiosk, Full screen, or the
 page's Auto tour button), a panel on the right says what the camera is
 looking at, in type sized to the view's height so it reads from across a

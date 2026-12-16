@@ -52,3 +52,12 @@ an ellipsis and credential-masked. Never more of the prompt than that, never rep
 Like the rest of the read API, `/api/agents3d` is public on the LAN. In privacy mode (the ambient
 display's kiosk, `?privacy=1` or the embed's postMessage toggle) the map never renders `about` or the
 session's name: the panel says "Details hidden in privacy mode".
+
+## The walkthrough
+
+`&walk=1` (or the 3D view's Walkthrough button) swaps the tour for a fixed walk past every building:
+`utils/walkthrough.ts` plans the route (serpentine over the layout's rows, nearest-next inside a namespace) and
+its timing (glide `TRAVEL_S` + distance / `SPEED`, linger `DWELL_S`, overview `OVERVIEW_S` at the end of a lap),
+and `ClusterMap3D.vue` moves the camera along it each frame. The route is planned again when pods come or go and
+the walk carries on from the building it was at. `Map3DWalkHud.vue` draws the server metrics panel and the
+building card.
