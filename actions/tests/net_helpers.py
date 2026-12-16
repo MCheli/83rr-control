@@ -137,6 +137,8 @@ class FakeCloudflare:
                                                    "categories": [{"category": "wordpress",
                                                                    "enabled": False}]}}}]},
         }
+        self.rulesets = [{"id": "e" * 32, "name": "Cloudflare Managed Ruleset",
+                          "kind": "managed", "phase": "http_request_firewall_managed"}]
         self.access_rules = [{"id": "f" * 32, "mode": "block", "notes": "scanner",
                               "configuration": {"target": "country", "value": "T1"},
                               "scope": {"type": "zone"}, "created_on": "2026-12-01T00:00:00Z"}]
@@ -169,6 +171,11 @@ class FakeCloudflare:
             body["result_info"] = info
         return httpx.Response(200, json=body)
 
+    @classmethod
+    def too_many_per_page(cls):
+        # what Cloudflare answers on /zones and /zones/{id}/rulesets above 50
+        return cls.fail(400, 10021, "query parameter error: per_page cannot be greater than 50")
+
     @staticmethod
     def fail(status, code, message):
         return httpx.Response(status, json={"success": False, "errors": [
@@ -183,10 +190,12 @@ class FakeCloudflare:
             return self.graphql(body["query"])
         if req.method == "GET" and path.startswith(f"/zones/{ZONE_ID}/") and (
                 "/rulesets" in path or "/firewall/" in path or path.endswith("/bot_management")):
-            return self.security_rest(path)
+            return self.security_rest(path, req.url.params)
         if req.method != "GET":
             self.writes.append((req.method, path, body))
         if path == "/zones":
+            if int(req.url.params.get("per_page", 20)) > 50:
+                return self.too_many_per_page()
             return self.ok(self.zones, {"page": 1, "total_pages": 1})
         if path == f"/zones/{ZONE_ID}/settings":
             if not self.can_read_settings:
@@ -263,15 +272,21 @@ class FakeCloudflare:
 
     # ---- rulesets, IP access rules, bot management --------------------------
 
-    def security_rest(self, path: str) -> httpx.Response:
+    def security_rest(self, path: str, params) -> httpx.Response:
         sub = path.removeprefix(f"/zones/{ZONE_ID}")
         if sub == "/rulesets" or sub.startswith("/rulesets/"):
             if not self.can_read_waf:
                 return self.fail(403, 10000, "request is not authorized")
             if sub == "/rulesets":
-                return self.ok([{"id": "e" * 32, "name": "Cloudflare Managed Ruleset",
-                                 "kind": "managed", "phase": "http_request_firewall_managed"}],
-                               {"page": 1, "total_pages": 1})
+                # cursor paging: per_page 1-50, next page in result_info.cursors.after
+                per_page = int(params.get("per_page", 50))
+                if per_page > 50:
+                    return self.too_many_per_page()
+                start = int(params.get("cursor", "0"))
+                rows = self.rulesets[start:start + per_page]
+                info = ({"cursors": {"after": str(start + per_page)}}
+                        if start + per_page < len(self.rulesets) else {})
+                return self.ok(copy.deepcopy(rows), info)
             phase = sub.split("/")[3]
             if phase not in self.entrypoints:
                 return self.fail(404, 10003, "could not find entrypoint ruleset")
@@ -279,7 +294,12 @@ class FakeCloudflare:
         if sub == "/firewall/access_rules/rules":
             if not self.can_read_firewall:
                 return self.fail(403, 10000, "Authentication error")
-            return self.ok(copy.deepcopy(self.access_rules), {"page": 1, "total_pages": 1})
+            # page paging; result_info has total_count but no total_pages
+            page, per_page = int(params.get("page", 1)), int(params.get("per_page", 20))
+            rows = self.access_rules[(page - 1) * per_page:page * per_page]
+            return self.ok(copy.deepcopy(rows), {"page": page, "per_page": per_page,
+                                                 "count": len(rows),
+                                                 "total_count": len(self.access_rules)})
         if sub == "/bot_management":
             if not self.can_read_bots:
                 return self.fail(403, 10000, "Authentication error")
