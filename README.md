@@ -156,6 +156,11 @@ names each colour with a live count. Its other numbers are always drawn on it
 | band round the roof edge | network traffic (rx + tx): brighter = more |
 | plaques on the side | the numbers: CPU, MEM (of the limit), restarts, logs/min; for the namespace shown and the buildings near the camera (a few on a phone), never over another label |
 
+The `edge` namespace (the nginx every request comes in through) stands in the
+middle of the city, with the other namespaces in rows around it by size
+(`worldLayout` in `frontend/app/utils/map3d.ts`), so the cloud's uplink and the
+routes to the apps fan out from the centre. The 2D honeycomb keeps its own order.
+
 Healthy, settled pods have no ring. A red ring pulsing
 fast at a column's foot means the pod is restarting now (`restarting`: a
 back-off or a real restart in the last hour, not the node booting); one slow

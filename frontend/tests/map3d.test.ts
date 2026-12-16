@@ -12,6 +12,7 @@ import {
   rayColumn,
   sortNamespaces,
   worldLayout,
+  EDGE_NAMESPACE,
 } from '../app/utils/map3d.ts'
 
 const pod = (name: string, extra: Record<string, unknown> = {}) => ({ uid: name, name, health: 'ok', memory_bytes: 1e8, ...extra })
@@ -118,4 +119,69 @@ test('a ray from above hits a column top; one beside it misses', () => {
   const side = rayColumn([-10, 1, 0], [1, 0, 0], 0, 0, 0.8, 3)
   assert.ok(side != null && Math.abs(side - 9.2) < 1e-9)
   assert.equal(rayColumn([-10, 5, 0], [1, 0, 0], 0, 0, 0.8, 3), null) // passes over the top
+})
+
+// A cluster like the live one (Dec 16): many 1-4 pod namespaces, a few bigger ones, and the 1-pod edge.
+const cityList = () =>
+  sortNamespaces([
+    ns('arc-systems', 7), ns('argocd', 6), ns('agents', 5), ns('deptrack', 4), ns('kube-system', 4), ns('seafile', 4),
+    ns('tallied', 4), ns('cookbook', 3), ns('cookbook-demo', 3), ns('energy-monitor', 3), ns('external-secrets', 3),
+    ns('tallied-demo', 3), ns('tasks', 2), ns('tasks-demo', 2), ns('knowledge', 2), ns('control-page', 2), ns('grafana', 2),
+    ...['edge', 'ntfy', 'plex', 'registry', 'minecraft', 'opensearch', 'prometheus', 'uptime-kuma', 'daily-report', 'mcp-directory',
+      'flask-api', 'personal-website', 'server-site', 'basic-memory', 'imessage-mcp', 'node-exporter', 'fluent-bit', 'cnpg-system',
+      'knowledge-demo', 'openclaw', 'session-dispatch', 'asa'].map((n) => ns(n, 1)),
+  ])
+const cellsOf = (w: ReturnType<typeof worldLayout>) => w.clusters.flatMap((c) => c.cells)
+const noOverlap = (w: ReturnType<typeof worldLayout>) => {
+  const cells = cellsOf(w)
+  for (let i = 0; i < cells.length; i++)
+    for (let j = i + 1; j < cells.length; j++)
+      assert.ok(Math.hypot(cells[i].x - cells[j].x, cells[i].z - cells[j].z) > 1.7, 'cells overlap')
+}
+
+test('the edge namespace stands in the middle of the city, nearer than any other namespace', () => {
+  const list = cityList()
+  assert.equal(EDGE_NAMESPACE, 'edge')
+  const w = worldLayout(list)
+  const edge = w.clusters.find((c) => c.ns.name === 'edge')!
+  // Within a tenth of the field's width and height of the middle (the old row packing put it ~7 units off).
+  assert.ok(Math.abs(edge.x) < w.width * 0.1, `edge x ${edge.x}`)
+  assert.ok(Math.abs(edge.z) < w.height * 0.1, `edge z ${edge.z}`)
+  const d = (c: { x: number; z: number }) => Math.hypot(c.x, c.z)
+  for (const c of w.clusters) if (c !== edge) assert.ok(d(edge) <= d(c) + 1e-9, `${c.ns.name} nearer the middle than edge`)
+  // Still about 4:3, every pod drawn once, nothing overlapping.
+  assert.ok(w.height / w.width > 0.55 && w.height / w.width < 1, `aspect ${w.height / w.width}`)
+  assert.equal(cellsOf(w).length, list.reduce((a, n) => a + n.pods.length, 0))
+  noOverlap(w)
+  // The rest still sits in rows the streets can run between: edge shares a row (its z range overlaps the row's).
+  const zr = (c: (typeof w.clusters)[number]) => [Math.min(...c.cells.map((q) => q.z)) - 1, Math.max(...c.cells.map((q) => q.z)) + 1]
+  const [e0, e1] = zr(edge)
+  assert.ok(w.clusters.some((c) => c !== edge && zr(c)[0] < e1 && e0 < zr(c)[1]), 'edge is in a row of its own')
+})
+
+test('the centred layout is the same on every reload and for any input order', () => {
+  const a = worldLayout(cityList())
+  const b = worldLayout(cityList())
+  const c = worldLayout(sortNamespaces([...cityList()].reverse()))
+  const key = (w: ReturnType<typeof worldLayout>) => JSON.stringify(w.clusters.map((x) => [x.ns.name, x.x.toFixed(4), x.z.toFixed(4)]))
+  assert.equal(key(a), key(b))
+  assert.equal(key(a), key(c))
+})
+
+test('without an edge namespace (or with centring off) the layout is the plain row packing, as before', () => {
+  const list = cityList().filter((n) => n.name !== 'edge')
+  const pos = (w: ReturnType<typeof worldLayout>) => w.clusters.map((x) => [x.ns.name, x.x, x.z])
+  assert.deepEqual(pos(worldLayout(list)), pos(worldLayout(list, null)))
+  noOverlap(worldLayout(cityList(), null))
+})
+
+test('edge alone, edge as the biggest namespace, and a tiny cluster all lay out without overlaps', () => {
+  const alone = worldLayout([ns('edge', 1)])
+  // Dead centre left to right; its caption space below lifts it 0.3.
+  assert.ok(Math.abs(alone.clusters[0].x) < 1e-9 && Math.abs(alone.clusters[0].z) < 0.5)
+  for (const list of [sortNamespaces([ns('edge', 9), ns('a', 3), ns('b', 1)]), sortNamespaces([ns('a', 2), ns('edge', 1)])]) {
+    const w = worldLayout(list)
+    noOverlap(w)
+    assert.equal(cellsOf(w).length, list.reduce((a, n) => a + n.pods.length, 0))
+  }
 })
