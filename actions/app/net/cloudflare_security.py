@@ -492,7 +492,7 @@ class CloudflareSecurity:
         out: dict[str, Any] = {"zone": zname}
         managed_names: dict[str, str] = {}
         try:
-            for r in self.api.paged(f"/zones/{zid}/rulesets", scope="waf"):
+            for r in self.api.cursor_paged(f"/zones/{zid}/rulesets", scope="waf"):
                 managed_names[r.get("id")] = r.get("name")
         except CloudflareError as e:
             if e.status not in (401, 403):

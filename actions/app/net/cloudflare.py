@@ -120,19 +120,54 @@ class CloudflareClient:
         body = self.request(method, path, **kw)
         return None if body is None else body.get("result")
 
+    # Every list endpoint this module calls accepts per_page=50: /zones allows 5-50,
+    # /zones/{id}/rulesets 1-50, DNS records and IP access rules far more. A larger
+    # value is refused with HTTP 400 ("per_page cannot be greater than 50").
+    PER_PAGE = 50
+
     def paged(self, path: str, params: dict | None = None, scope: str = "",
               max_items: int = 2000) -> list[dict]:
+        """Page-numbered lists (page/per_page). Stops at total_pages when the
+        endpoint reports it, else at total_count, else at a short page."""
         out: list[dict] = []
         page = 1
         while len(out) < max_items:
             body = self.request("GET", path, params={**(params or {}), "page": page,
-                                                     "per_page": 100}, scope=scope)
+                                                     "per_page": self.PER_PAGE}, scope=scope)
             rows = body.get("result") or []
             out.extend(rows)
             info = body.get("result_info") or {}
-            if not rows or page >= int(info.get("total_pages") or 1):
+            if not rows:
+                break
+            if info.get("total_pages") is not None:
+                if page >= int(info["total_pages"]):
+                    break
+            elif info.get("total_count") is not None:
+                if page * self.PER_PAGE >= int(info["total_count"]):
+                    break
+            elif len(rows) < self.PER_PAGE:
                 break
             page += 1
+        return out[:max_items]
+
+    def cursor_paged(self, path: str, params: dict | None = None, scope: str = "",
+                     max_items: int = 2000) -> list[dict]:
+        """Cursor lists (per_page + cursor, next one in result_info.cursors.after),
+        e.g. GET /zones/{id}/rulesets."""
+        out: list[dict] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        while len(out) < max_items:
+            q = {**(params or {}), "per_page": self.PER_PAGE}
+            if cursor:
+                q["cursor"] = cursor
+            body = self.request("GET", path, params=q, scope=scope)
+            rows = body.get("result") or []
+            out.extend(rows)
+            cursor = ((body.get("result_info") or {}).get("cursors") or {}).get("after")
+            if not rows or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
         return out[:max_items]
 
 

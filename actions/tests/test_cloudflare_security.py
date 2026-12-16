@@ -250,3 +250,22 @@ def test_page_may_read_front_door_but_not_events(net, audit, fake_cf):
     r = get("/v1/net/cloudflare/read/security_rules", USER)
     assert r.status_code == 200 and "Zone WAF Read" in r.json()["missing_permissions"]
     assert fake_cf.writes == []
+
+
+def test_rules_page_through_rulesets_and_access_rules(cf, fake_cf):
+    """Cloudflare refuses per_page > 50 on the rulesets list and pages it by cursor;
+    IP access rules page by number with only total_count."""
+    fake_cf.can_read_waf = fake_cf.can_read_firewall = fake_cf.can_read_bots = True
+    fake_cf.can_read_settings = True
+    fake_cf.rulesets = [{"id": f"{i:032x}", "name": f"ruleset {i}", "kind": "custom"}
+                        for i in range(120)] + fake_cf.rulesets
+    fake_cf.access_rules = [dict(fake_cf.access_rules[0], id=f"{i:032x}")
+                            for i in range(75)]
+    out = read(cf, "security_rules")
+    assert "missing_permissions" not in out
+    managed = out["managed"]["rules"][0]["managed_ruleset"]
+    assert managed["name"] == "Cloudflare Managed Ruleset"  # found on the third page
+    assert out["ip_access_rules"]["total"] == 75
+    lists = [c for c in fake_cf.calls if c[1].endswith(("/rulesets", "/access_rules/rules"))]
+    assert len([c for c in lists if c[1].endswith("/rulesets")]) == 3
+    assert len([c for c in lists if c[1].endswith("/access_rules/rules")]) == 2
