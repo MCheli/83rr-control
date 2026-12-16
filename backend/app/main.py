@@ -105,6 +105,10 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
     def net3d() -> dict:
         return app.state.scene3d.net3d()
 
+    @app.get("/api/logs3d")
+    def logs3d() -> dict:
+        return app.state.scene3d.logs3d()
+
     # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
     register_auth(app)
 

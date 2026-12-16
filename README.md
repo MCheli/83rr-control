@@ -137,9 +137,26 @@ namespace (the label under each group gives its pod count and memory).
 
 **2D / 3D.** A toggle by the live status switches the map between the flat
 honeycomb (the default) and a 3D view of the same pods, ported from the
-ambient display's Cluster 3D slide: each pod is a hexagonal column whose
-height is its memory (log scale) and whose colour follows the metric buttons.
-Healthy, settled pods have no ring, in every colour view. A red ring pulsing
+ambient display's Cluster 3D slide, drawn as a small city: each pod is a
+hexagonal building whose **colour is its status and nothing else**, steady
+(it changes only when the status does; the metric buttons are 2D only): green
+healthy, yellow starting (Pending, ContainerCreating, PodInitializing, Init, or
+not ready yet in its first 3 minutes), orange not ready (running but not ready,
+Terminating), red failing (pulsing), gray completed. A legend over the map
+names each colour with a live count. Its other numbers are always drawn on it
+(`frontend/app/utils/map3dCity.ts`):
+
+| on the building | means |
+|---|---|
+| height | memory in use (log scale) |
+| dashed wire scaffold above it | the memory limit: the gap is headroom |
+| lit windows (warm white, steady) | CPU: more lit = more CPU, log scale from 1 millicore |
+| stacked pips on the roof | restarts, not counting the node boot's: one each up to 5, a spire for 6 or more |
+| antenna | log lines a minute over the last 15 min (`/api/logs3d`); tip white, amber with warnings, red with errors; a dark stub for a quiet pod |
+| band round the roof edge | network traffic (rx + tx): brighter = more |
+| plaques on the side | the numbers: CPU, MEM (of the limit), restarts, logs/min; for the namespace shown and the buildings near the camera (a few on a phone), never over another label |
+
+Healthy, settled pods have no ring. A red ring pulsing
 fast at a column's foot means the pod is restarting now (`restarting`: a
 back-off or a real restart in the last hour, not the node booting); one slow
 teal ring means its workload was rolled out in the last 30 minutes
@@ -149,7 +166,8 @@ over a namespace that alerts named in the last 24 h. Nothing else in the scene
 moves on its own (no floor sweep or scan bands), so motion always means one of
 these. Drag to turn (right- or shift-drag to
 pan), scroll or pinch to zoom, click or tap a column for the same details
-panel. **Auto tour** drifts the camera between what is active right now; any
+panel. The **Building key** button opens a key to all of it (always open on the
+kiosk and in full screen). **Auto tour** drifts the camera between what is active right now; any
 drag stops it (see *How the tour picks stops* below). The choice is
 remembered on the device; `?view=3d` links straight to it. three.js r170 is
 vendored in `frontend/vendor/three` (MIT) and only loads when 3D is picked;
@@ -399,12 +417,14 @@ data from `/api/agents3d` every 5 s, only while the view is drawing).
 
 ![Drones in the kiosk view](docs/screenshots/agents3d/agents3d-kiosk-privacy.png)
 
-**Mode cycle.** Alongside the camera tour the kiosk steps through the colour
-modes, 25 s each with Health in every other slot (Health, Memory, Health, CPU,
-Health, Network, Health, Restarts, Health, Since deploy), in 3D: about 4
-minutes per round. `&views=3d,2d` adds a round on the flat 2D map (bigger
-tiles there) after each 3D round. A label at the top says which colours
-are on, with their legend and a bar running down to the next mode. A tap,
+**Mode cycle.** The 3D view's colours never cycle (Dec 16 2026): they are
+each pod's status, and its other numbers are on the buildings. So the kiosk,
+which stays in 3D by default, has nothing to cycle. `&views=3d,2d` still adds
+a round on the flat 2D map (bigger tiles there) after each 3D round, and that
+2D round steps through the colour modes, 25 s each with Health in every other
+slot (Health, Memory, Health, CPU, Health, Network, Health, Restarts, Health,
+Since deploy). A label at the top says which colours are on, with their legend
+and a bar running down to the next mode. A tap,
 drag, scroll or key holds the cycle for a minute, as it does the
 tour, and so does an open details panel. Full screen cycles the same way while
 its auto tour is on (after one dwell on what was picked), and gives the
@@ -412,10 +432,10 @@ picked view and colours back when it ends. URL parameters:
 
 | parameter | default | |
 |---|---|---|
-| `modes=health,cpu` | all six | `health`, `memory`, `cpu`, `network`, `restarts`, `deploy` (or `since`); Health goes in every other slot when it is listed |
-| `views=3d,2d` | `3d` | one round of modes per view, in this order; `views=3d,2d` adds the 2D map |
+| `modes=health,cpu` | all six | the 2D rounds' modes: `health`, `memory`, `cpu`, `network`, `restarts`, `deploy` (or `since`); Health goes in every other slot when it is listed. 3D slots always show status |
+| `views=3d,2d` | `3d` | one round per view, in this order; `views=3d,2d` adds the 2D map |
 | `dwell=30` | `25` | seconds per mode, 3 to 600 |
-| `cycle=0` | on | no cycle: Health in 3D, as before |
+| `cycle=0` | on | no cycle |
 
 With `views=3d,2d` the 3D scene stays alive under the 2D phase (hidden, its render loop
 stopped) instead of being torn down and rebuilt, so a WebGL context is made
@@ -545,6 +565,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/map` | one entry per pod by namespace: app, health, restarts, age, time since deploy, node, images, containers, memory/CPU/network rates, `host_network` |
 | `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
 | `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
+| `/api/logs3d` | the building antennas: `{measured, window_minutes: 15, pods: [{namespace, pod, lines, warnings, errors, lines_per_min}]}`, one OpenSearch terms aggregation on `k8s_namespace` / `k8s_pod` over `logs-homelab-*`. Counts only, never a log line; `measured: false` with no pods when OpenSearch is down (the error text stays in the server log). Polled every 60 s by the 3D view, only while it is drawing; cached ~60 s |
 | `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`, and `about` (one line of at most 140 characters on what it is working on: the first sentence of its task, no file paths, masked; hidden on screen in privacy mode). Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, more of the prompt than that one line, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus the ones that finished (finished, resolved, stopped, ended) today, local day in `CONTROL_TZ` (America/New_York), by last activity else start; at most 48, every live one first, then at most 24 finished ones, newest first; no `perm-check-*`. It can only list what session-dispatch's `/api/state` still lists; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |

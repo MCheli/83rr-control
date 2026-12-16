@@ -61,3 +61,13 @@ its timing (glide `TRAVEL_S` + distance / `SPEED`, linger `DWELL_S`, overview `O
 and `ClusterMap3D.vue` moves the camera along it each frame. The route is planned again when pods come or go and
 the walk carries on from the building it was at. `Map3DWalkHud.vue` draws the server metrics panel and the
 building card.
+
+## What the buildings show at every stop
+
+The tour doesn't change what the scene shows. Each pod's building keeps one colour, its status (green healthy,
+yellow starting, orange not ready, red failing, gray completed), and the colours never cycle, on the kiosk or
+anywhere else. The rest is drawn on the building all the time (`frontend/app/utils/map3dCity.ts`): height =
+memory in use, a dashed wire scaffold up to the memory limit, lit windows = CPU, roof pips = restarts (a spire
+for 6 or more), an antenna = log lines a minute over 15 min (tip amber with warnings, red with errors), the band
+round the roof edge = network traffic. At a namespace stop its buildings also get plaques with the numbers
+(CPU, MEM, restarts, logs/min).

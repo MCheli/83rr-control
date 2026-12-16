@@ -4,7 +4,8 @@
 // every 10 s) over the last hour (/api/metrics/series, Prometheus), on the right the building the camera is at,
 // with its own figures from /api/map and how far through the lap the walk is.
 import { bytes, cores, duration, rate } from '~/utils/format'
-import { STATUS } from '~/utils/honeycomb'
+// The status dot in the building's own colour (utils/map3dCity.ts), so card and building match.
+import { STATUS_3D, buildingStatus } from '~/utils/map3dCity'
 import { countedRestarts } from '~/utils/map3d'
 import { diskSpace } from '~/utils/map3dHost'
 
@@ -85,7 +86,7 @@ const ofLimit = (v: number | null | undefined, lim: number | null | undefined) =
         <div class="cap">BUILDING {{ index + 1 }} OF {{ total }} · {{ stop.ns.toUpperCase() }}</div>
         <div class="title">{{ podName }}</div>
         <div v-if="podName !== pod.name" class="sub">{{ pod.name }}</div>
-        <div class="st"><i :style="{ background: STATUS[pod.health] ?? STATUS.ok }" />{{ statusWord }}<template v-if="pod.ready"> · {{ pod.ready }} ready</template></div>
+        <div class="st"><i :style="{ background: STATUS_3D[buildingStatus(pod)].color }" />{{ statusWord }}<template v-if="pod.ready"> · {{ pod.ready }} ready</template></div>
         <dl class="grid">
           <div><dt>CPU</dt><dd>{{ cores(pod.cpu_cores) }}</dd><small>{{ ofLimit(pod.cpu_cores, pod.cpu_limit_cores) }}</small></div>
           <div><dt>Memory</dt><dd>{{ bytes(pod.memory_bytes) }}</dd><small>{{ ofLimit(pod.memory_bytes, pod.memory_limit_bytes) }}</small></div>

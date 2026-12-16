@@ -15,7 +15,11 @@
                this cluster (no Hubble, no conntrack exporter). Read live when the ServiceAccount
                may list NetworkPolicies, else from the snapshot in netpol_snapshot.json.
              Cached ~60 s.
-Both read only (Prometheus queries, an OpenSearch _search, Kubernetes list).
+/api/logs3d  how much each pod logged in the last 15 minutes, for the antennas on the 3D map's
+             buildings: per pod (namespace + name) the line count and how many of those lines were
+             warnings or errors. Counts only, never a log line. One OpenSearch terms aggregation
+             on k8s_namespace / k8s_pod (keyword fields since the Dec 2026 indices), cached ~60 s.
+All read only (Prometheus queries, OpenSearch _search, Kubernetes list).
 """
 
 import ipaddress
@@ -26,6 +30,7 @@ from typing import Any
 
 from .cache import SourceCache
 from .dashboard import MOUNTS, Dashboard
+from .data import ERROR_LEVELS, WARN_LEVELS
 
 # The edge nginx's vhosts and what each proxies to: a namespace on the map, or a LAN device. From
 # homelab-k8s apps/edge/conf.d (production.conf, server-site.conf, public-mcp-connectors.conf) on
@@ -65,6 +70,10 @@ ROUTES: list[tuple[str, str]] = [
     ("memory.ops.markcheli.com", "basic-memory"),
 ]
 RATE_WINDOW_MIN = 10
+# The building antennas (/api/logs3d): lines per pod over this window, Kubernetes pods' logs only.
+LOG_WINDOW_MIN = 15
+LOG_INDEX = "logs-homelab-*"
+LOG_BUCKETS = 300
 
 # LAN devices that NetworkPolicies (or a route) name by address. The node itself (kubelet,
 # NodePorts), the service and pod networks and DNS are plumbing, not drawn.
@@ -252,6 +261,7 @@ class Scene3D:
         opensearch: Any,
         host_ttl: float | None = None,
         net_ttl: float = 60,
+        log_ttl: float = 60,
     ) -> None:
         self.dash = dashboard
         self.prom = dashboard.prom
@@ -260,6 +270,7 @@ class Scene3D:
             host_ttl if host_ttl is not None else dashboard.settings.map_cache_ttl
         )
         self.net_cache = SourceCache(net_ttl)
+        self.log_cache = SourceCache(log_ttl)
 
     # ------------------------------------------------------------ host
 
@@ -427,4 +438,66 @@ class Scene3D:
             "links": links,
             "lan": sorted(lan.values(), key=lambda d: d["id"]),
             "pod_to_pod_flows": False,
+        }
+
+    # ------------------------------------------------------------ logs per pod
+
+    def _query_pod_logs(self) -> list[dict]:
+        level = {
+            "warnings": {"filter": {"terms": {"level": WARN_LEVELS}}},
+            "errors": {"filter": {"terms": {"level": ERROR_LEVELS}}},
+        }
+        body = {
+            "size": 0,
+            "track_total_hits": False,
+            "query": {
+                "bool": {
+                    "filter": [
+                        {"range": {"@timestamp": {"gte": f"now-{LOG_WINDOW_MIN}m"}}},
+                        {"exists": {"field": "k8s_pod"}},
+                    ]
+                }
+            },
+            "aggs": {
+                "ns": {
+                    "terms": {"field": "k8s_namespace", "size": LOG_BUCKETS},
+                    "aggs": {
+                        "pod": {
+                            "terms": {"field": "k8s_pod", "size": LOG_BUCKETS},
+                            "aggs": level,
+                        }
+                    },
+                }
+            },
+        }
+        out = self.os.search(body, index=LOG_INDEX)
+        rows = []
+        for ns in ((out.get("aggregations") or {}).get("ns") or {}).get("buckets") or []:
+            for p in (ns.get("pod") or {}).get("buckets") or []:
+                rows.append(
+                    {
+                        "namespace": ns.get("key"),
+                        "pod": p.get("key"),
+                        "lines": p.get("doc_count") or 0,
+                        "warnings": (p.get("warnings") or {}).get("doc_count") or 0,
+                        "errors": (p.get("errors") or {}).get("doc_count") or 0,
+                    }
+                )
+        return rows
+
+    def logs3d(self) -> dict:
+        res = self.log_cache.get("scene.pod_logs", self._query_pod_logs)
+        rows = res.data or []
+        # Public: say the source failed, not the exception text (that stays in the log).
+        meta = res.meta()
+        if meta["error"]:
+            meta["error"] = "OpenSearch did not answer"
+        return {
+            "source": meta,
+            "window_minutes": LOG_WINDOW_MIN,
+            "measured": res.data is not None,
+            "pods": [
+                {**r, "lines_per_min": round(r["lines"] / LOG_WINDOW_MIN, 2)}
+                for r in sorted(rows, key=lambda r: (r["namespace"], r["pod"]))
+            ],
         }

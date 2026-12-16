@@ -2,8 +2,18 @@
 // The cluster map's 3D view: every pod as a hexagonal column on a dark grid floor, laid out in the same
 // honeycomb as the 2D map. Ported from the ambient display's "Cluster 3D" slide (MCheli/ambient-display,
 // web/slides/server3d.js), with the camera under the user's control and an optional auto tour.
-//   height        memory in use (log scale)
-//   colour        whatever the page's metric buttons pick (the 2D map's colours)
+// The pods are buildings of a small city (utils/map3dCity.ts). Everything below is on screen at all times:
+//   colour        the pod's status and nothing else, steady: green healthy, yellow starting, orange not ready,
+//                 red failing, gray completed. Never the 2D map's metric buttons, never cycling.
+//   height        memory in use (log scale); a dashed wire scaffold above it up to the memory limit (headroom)
+//   windows       CPU: more lit windows = more CPU (log scale over the cluster), steady warm white
+//   roof pips     restarts (not counting the node boot's): a stacked tier each up to 5, a spire for more
+//   antenna       log lines per minute over the last 15 min (/api/logs3d, polled every minute while shown);
+//                 its tip white, amber if any warnings, red if any errors; a dark stub for a quiet pod
+//   roof crown    the band round the roof edge: brighter = more network traffic (rx + tx, log scale)
+//   plaques       the numbers (CPU, MEM, restarts, logs/min) on the sides of the buildings near the camera or
+//                 in the namespace shown, culled where they would overlap the labels; few on phones
+//   glow          a failing pod's building pulses
 //   red ring      fast double pulse at the foot: a pod restarting now (the API's `restarting`, which leaves
 //                 out the restarts a node boot causes); the same in every colour view, rate fixed
 //   teal ring     one slow ring: its workload was rolled out in the last 30 min (utils/map3d recentlyDeployed;
@@ -27,7 +37,7 @@
 // is on screen and the tab is visible, and everything is disposed when the view closes.
 import * as THREE from '~~/vendor/three/three.module.min.js'
 import { ago, bytes, cores, duration } from '~/utils/format'
-import { makeScale, position, NO_DATA, type Metric } from '~/utils/honeycomb'
+import { makeScale, position, NO_DATA } from '~/utils/honeycomb'
 import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, rayColumn, recentlyDeployed, reviewWord, ringKind, sortNamespaces, worldLayout, type Cell, type Cluster3D, type NsAlert } from '~/utils/map3d'
 import { deployTimes, isLiveDrone, newTour, nextStop } from '~/utils/tour'
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
@@ -37,12 +47,10 @@ import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRip
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
 import { SLAB_T } from '~/utils/map3dHost'
 import { PHASE_CSS, PHASE_WORD, PLACE_RGB, activity, agentFacts, type Agent } from '~/utils/map3dAgents'
+import { STATUS_3D, STATUS_ORDER, TIP_RGB, antennaHeight, buildingStatus, cpuScale, crownLevel, logIndex, memoryScale, netOf, plaqueLines, restartPips, statusCounts, tipKind, windowLevel, type PodLogs } from '~/utils/map3dCity'
 
 const props = defineProps<{
   namespaces: any[]
-  metric: Metric
-  colorOf: (pod: any) => string
-  glowOf: (pod: any) => boolean
   selectedUid: string | null
   /** Phone or other small device: fewer pixels drawn, no HUD key. */
   lite?: boolean
@@ -134,20 +142,26 @@ function toggleLayer(k: 'host' | 'net' | 'agents') {
 
 // ------------------------------------------------------------------ shaders (as on the ambient slide)
 // aNs: the namespace's index; uSel the shown namespace's (-1 none), uSelAmt how far the others are dimmed (0..1).
+// aDet: the building's details drawn on its sides: x = share of windows lit (CPU), y = roof crown (network).
 const COLUMN_VS = `
-attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx; attribute float aNs;
+attribute vec2 aPos; attribute float aH; attribute vec3 aCol; attribute vec2 aFx; attribute float aNs; attribute vec2 aDet;
 uniform float uSel; uniform float uSelAmt;
 varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx; varying float vDim;
+varying vec2 vDet; varying vec3 vLoc; varying float vH; varying vec2 vSeed;
 void main() {
   vec3 p = position; vY = p.y; p.y *= aH;
   vW = vec3(p.x + aPos.x, p.y, p.z + aPos.y);
-  vCol = aCol; vN = normal; vFx = aFx;
+  vCol = aCol; vN = normal; vFx = aFx; vDet = aDet; vLoc = position; vH = aH; vSeed = aPos;
   vDim = uSelAmt * step(0.5, abs(aNs - uSel));
   gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
 }`
+// Windows: 2 per face per floor (0.3 high); which ones are lit is fixed per window (a hash), so more CPU lights more
+// of the same windows instead of reshuffling them. Seen from far away they fade into a warm tint of the same share.
 const COLUMN_FS = `
 uniform float uTime; uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
 varying vec3 vCol; varying vec3 vN; varying float vY; varying vec3 vW; varying vec2 vFx; varying float vDim;
+varying vec2 vDet; varying vec3 vLoc; varying float vH; varying vec2 vSeed;
+float hash(vec3 p) { p = fract(p * vec3(0.1031, 0.1030, 0.0973)); p += dot(p, p.yxz + 33.33); return fract((p.x + p.y) * p.z); }
 void main() {
   vec3 n = normalize(vN);
   float top = step(0.5, n.y);
@@ -155,6 +169,24 @@ void main() {
   vec3 c = vCol * diff * mix(0.35 + 0.65 * vY, 1.25, top);
   vec3 V = normalize(uCam - vW);
   c += vCol * pow(1.0 - max(dot(n, V), 0.0), 3.0) * 0.55;
+  if (top < 0.5) {
+    float y = vY * vH;
+    float seg = mod(atan(vLoc.x, vLoc.z) / 1.0471976 + 6.0, 6.0);
+    float face = floor(seg);
+    float u = fract(seg) * 2.0;
+    float f = (y - 0.12) / 0.3;
+    float fv = fract(f);
+    float fu = fract(u);
+    float win = step(0.2, fu) * step(fu, 0.8) * step(0.28, fv) * step(fv, 0.82) * step(0.0, f) * step(y, vH - 0.2);
+    float lit = step(hash(vec3(face * 5.0 + floor(u), floor(f), vSeed.x * 3.7 + vSeed.y * 1.3)), vDet.x);
+    float near = 1.0 - smoothstep(0.3, 0.7, fwidth(f));
+    vec3 warm = vec3(1.0, 0.85, 0.6);
+    c = mix(c, mix(c * 0.4, warm * 1.1, lit), win * near);
+    c += warm * vDet.x * 0.16 * (1.0 - near) * step(y, vH - 0.2);
+    // The crown: a band round the roof edge, dim at no traffic, bright white at the most.
+    float band = step(vH - 0.12, y) * step(0.3, vH);
+    c = mix(c, vec3(0.82, 0.93, 1.0) * (0.18 + 1.15 * vDet.y), band * 0.9);
+  }
   c += vCol * vFx.x * (0.35 + 0.25 * sin(uTime * 3.0));
   c *= mix(1.0, 0.45, vFx.y) * mix(1.0, 0.62, vDim);
   float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
@@ -196,6 +228,68 @@ const RINGS = {
   restarting: { col: [1, 0.3, 0.2], rate: 1.25, grow: 1.5, phases: [0, 0.5] },
   deployed: { col: [0.15, 0.85, 0.75], rate: 0.25, grow: 2.6, phases: [0] },
 } as const
+// The memory limit's scaffold: the column's edges from its roof up to the limit's height, dashed on the uprights.
+const SCAFFOLD_VS = `
+attribute vec2 aPos; attribute float aH; attribute float aTop; attribute float aNs;
+uniform float uSel; uniform float uSelAmt;
+varying float vA; varying vec3 vW; varying float vT;
+void main() {
+  vT = position.y;
+  vA = step(aH + 0.08, aTop) * mix(1.0, 0.4, uSelAmt * step(0.5, abs(aNs - uSel)));
+  vW = vec3(position.x * 1.01 + aPos.x, mix(aH, aTop, position.y), position.z * 1.01 + aPos.y);
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const SCAFFOLD_FS = `
+uniform vec3 uCam; uniform vec2 uFogRange; varying float vA; varying vec3 vW; varying float vT;
+void main() {
+  float dash = vT > 0.999 ? 1.0 : step(0.001, vT) * step(0.45, fract(vW.y * 3.0));
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(vec3(0.62, 0.78, 0.88) * 0.5 * vA * dash * (1.0 - fog), 1.0);
+}`
+// Roof parts, one draw: restart pips (stacked tiers), the spire for many restarts and the antenna masts.
+// aShape: radius, height, height above the roof, taper (1 = to a point).
+const ROOF_VS = `
+attribute vec2 aPos; attribute float aBase; attribute vec4 aShape; attribute vec3 aCol; attribute float aNs;
+uniform float uSel; uniform float uSelAmt;
+varying vec3 vCol; varying vec3 vN; varying vec3 vW; varying float vDim;
+void main() {
+  float r = aShape.x * (1.0 - position.y * aShape.w);
+  vW = vec3(position.x * r + aPos.x, aBase + aShape.z + position.y * aShape.y, position.z * r + aPos.y);
+  vCol = aCol; vN = normal;
+  vDim = uSelAmt * step(0.5, abs(aNs - uSel));
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const ROOF_FS = `
+uniform vec3 uCam; uniform vec3 uFog; uniform vec2 uFogRange;
+varying vec3 vCol; varying vec3 vN; varying vec3 vW; varying float vDim;
+void main() {
+  vec3 n = normalize(vN);
+  float diff = 0.45 + 0.55 * max(dot(n, normalize(vec3(0.45, 0.85, 0.3))), 0.0);
+  vec3 c = vCol * diff * mix(1.0, 0.6, vDim);
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(mix(c, uFog, fog), 1.0);
+}`
+// The antenna tips: small glowing points (additive), steady.
+const TIP_VS = `
+attribute vec2 aPos; attribute float aBase; attribute float aLen; attribute vec3 aCol;
+varying vec3 vCol; varying vec3 vW;
+void main() {
+  vCol = aCol;
+  vW = vec3(position.x * 0.24 + aPos.x, aBase + aLen + position.y * 0.24, position.z * 0.24 + aPos.y);
+  gl_Position = projectionMatrix * viewMatrix * vec4(vW, 1.0);
+}`
+const TIP_FS = `
+uniform vec3 uCam; uniform vec2 uFogRange; varying vec3 vCol; varying vec3 vW;
+void main() {
+  float fog = smoothstep(uFogRange.x, uFogRange.y, length(uCam - vW));
+  gl_FragColor = vec4(vCol * 1.3 * (1.0 - fog), 1.0);
+}`
+// Where on the roof the antenna stands (off centre, clear of the pips), and the pips' tier sizes.
+const MAST_AT = [0.47, -0.24]
+const PIP_R = [0.42, 0.36, 0.3, 0.24, 0.18]
+const PIP_RGB = [0.78, 0.83, 0.88]
+const MAST_RGB = [0.42, 0.46, 0.5]
+const PLAQUE_NEAR = 26
 const BEAM_VS = `
 attribute vec2 aPos; attribute float aBase; attribute vec3 aCol; attribute float aR;
 varying vec3 vCol; varying float vY;
@@ -289,6 +383,7 @@ let padBase: any = null
 let ringBase: any = null
 let beamBaseGeo: any = null
 let markerGeo: any = null
+let roofBase: any = null
 const mats: Record<string, any> = {}
 let selEdges: any = null
 let hoverEdges: any = null
@@ -307,6 +402,7 @@ type Built = {
   aH: Float32Array
   aCol: Float32Array
   aFx: Float32Array
+  aDet: Float32Array
   hTarget: Float32Array
   colTarget: Float32Array
   delay: Float32Array
@@ -315,8 +411,28 @@ type Built = {
   beamAttr: any
   markers: any[]
   anchors: { c: Cluster3D<any>; div: HTMLElement; pos: any; w: number; h: number; op: number }[]
+  /** Number plaques by cell index, made the first time one is shown. */
+  plaques: Map<number, { div: HTMLElement; html: string; w: number; h: number; op: number }>
 }
 let built: Built | null = null
+// The roof details (pips, spires, masts, tips): rebuilt on their own when the numbers change (every map
+// refresh, every log poll) without rebuilding the columns. follow: roof-standing parts whose base tracks aH.
+type Details = { objects: any[]; geos: any[]; follow: { idx: number[]; arr: Float32Array; attr: any }[] }
+let details: Details | null = null
+// Log counts per "namespace/pod" (/api/logs3d), null until the first answer or while OpenSearch is down.
+const podLogs = shallowRef<Map<string, PodLogs> | null>(null)
+// The building key's details: open on the kiosk and in full screen; on the page a click away (remembered).
+const KEY_KEY = 'map3d.key'
+const keyOpen = ref(false)
+const keyShown = computed(() => !!props.kiosk || !!props.fullscreen || keyOpen.value)
+function toggleKey() {
+  keyOpen.value = !keyOpen.value
+  try {
+    localStorage.setItem(KEY_KEY, keyOpen.value ? 'open' : 'closed')
+  } catch {}
+}
+// Live status counts for the HUD key's colour legend.
+const counts = computed(() => statusCounts((props.namespaces ?? []).flatMap((ns: any) => ns.pods)))
 const heightsByUid = new Map<string, number>()
 const labelOp = new Map<string, number>()
 
@@ -324,7 +440,15 @@ function layoutKey(list: any[]) {
   return list.map((ns) => `${ns.name}:${ns.pods.map((p: any) => p.uid).join(',')}`).join('|')
 }
 
+function clearDetails() {
+  if (!details) return
+  for (const o of details.objects) scene.remove(o)
+  for (const g of details.geos) g.dispose()
+  details = null
+}
+
 function clearBuilt() {
+  clearDetails()
   if (!built) return
   // Only the pods on screen now: replaced pods' heights would pile up over days on a kiosk.
   heightsByUid.clear()
@@ -353,14 +477,12 @@ function build() {
   const aH = new Float32Array(n)
   const aCol = new Float32Array(n * 3)
   const aFx = new Float32Array(n * 2)
+  const aDet = new Float32Array(n * 2)
   const hTarget = new Float32Array(n)
   const colTarget = new Float32Array(n * 3)
   const delay = new Float32Array(n)
   const aNs = new Float32Array(n)
-  const mem = makeScale(
-    list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((v: any): v is number => v != null),
-    'memory',
-  )
+  const mem = memoryScale(list.flatMap((ns: any) => ns.pods))
   const nodata = cssRgb(NO_DATA)
   cells.forEach((c, i) => {
     aPos[i * 2] = c.x
@@ -378,6 +500,9 @@ function build() {
     aH: new THREE.InstancedBufferAttribute(aH, 1),
     aCol: new THREE.InstancedBufferAttribute(aCol, 3),
     aFx: new THREE.InstancedBufferAttribute(aFx, 2),
+    aDet: new THREE.InstancedBufferAttribute(aDet, 2),
+    // The memory limit's height per column (-1: none), filled in by applyDetails.
+    aTop: new THREE.InstancedBufferAttribute(new Float32Array(n).fill(-1), 1),
   }
   const instanced = (base: any, names: string[], count = n) => {
     const g = keep(new THREE.InstancedBufferGeometry().copy(base))
@@ -391,8 +516,12 @@ function build() {
     objects.push(o)
     return o
   }
-  add(new THREE.Mesh(instanced(prism, ['aPos', 'aH', 'aCol', 'aFx', 'aNs']), mats.column))
+  add(new THREE.Mesh(instanced(prism, ['aPos', 'aH', 'aCol', 'aFx', 'aNs', 'aDet']), mats.column))
   add(new THREE.LineSegments(instanced(prismEdges, ['aPos', 'aH', 'aCol', 'aFx', 'aNs']), mats.edge))
+  // Scaffolds: built with the columns because they share the columns' attributes (disposing a geometry frees its
+  // attributes' GL buffers, so it must go with them); applyDetails only refills aTop. Collapsed (vA = 0) where
+  // there's no limit or it is no higher than the roof.
+  add(new THREE.LineSegments(instanced(prismEdges, ['aPos', 'aH', 'aNs', 'aTop']), mats.scaffold))
 
   // Floor pads: a faint hexagon under every pod, amber for namespaces alerts mentioned; and the outlines that
   // light up round the shown namespace's pads.
@@ -506,6 +635,7 @@ function build() {
     aH,
     aCol,
     aFx,
+    aDet,
     hTarget,
     colTarget,
     delay,
@@ -514,23 +644,122 @@ function build() {
     beamAttr,
     markers,
     anchors,
+    plaques: new Map(),
   }
   recolour(true)
+  applyDetails()
   layers?.setWorld(built)
   frameField()
   planWalk()
 }
 
-/** Colours (and the glow) follow the page's metric buttons; columns ease to the new colours. */
+/** Colour = status (utils/map3dCity.ts), the same whatever the page's metric; a failing pod's building pulses.
+ *  A building that changes status eases to its new colour. */
 function recolour(snap = false) {
   if (!built) return
   built.cells.forEach((c, i) => {
-    built!.colTarget.set(cssRgb(props.colorOf(c.pod)), i * 3)
-    built!.aFx[i * 2] = props.glowOf(c.pod) ? 1 : 0
+    const st = buildingStatus(c.pod)
+    built!.colTarget.set(cssRgb(STATUS_3D[st].color), i * 3)
+    built!.aFx[i * 2] = st === 'failing' ? 1 : 0
   })
   if (snap && built.cells.every((c) => heightsByUid.has(c.pod.uid))) built.aCol.set(built.colTarget)
   built.attrs.aFx.needsUpdate = true
   built.attrs.aCol.needsUpdate = true
+}
+
+/** The building details from the pods' numbers: windows, crown and scaffold heights (attributes of the columns'
+ *  draws), and the roof parts (their own instanced draws with their own attributes, rebuilt here). */
+function applyDetails() {
+  if (!built || !scene) return
+  clearDetails()
+  const b = built
+  const pods = b.cells.map((c) => c.pod)
+  const cpu = cpuScale(pods)
+  const netScale = makeScale(pods.map(netOf).filter((v): v is number => v != null && v > 0), 'network')
+  const mem = memoryScale(pods)
+  const logs = podLogs.value
+  const d: Details = { objects: [], geos: [], follow: [] }
+  const add = (o: any) => {
+    o.frustumCulled = false
+    scene.add(o)
+    d.objects.push(o)
+  }
+  const aTop = b.attrs.aTop.array as Float32Array
+  type Part = { i: number; x: number; z: number; shape: number[]; col: number[] }
+  const parts: Part[] = []
+  const tips: { i: number; x: number; z: number; len: number; col: number[] }[] = []
+  b.cells.forEach((c, i) => {
+    const p = c.pod
+    b.aDet[i * 2] = windowLevel(p.cpu_cores, cpu)
+    b.aDet[i * 2 + 1] = crownLevel(netOf(p), netScale)
+    aTop[i] = p.memory_limit_bytes > 0 ? columnHeight(position(p.memory_limit_bytes, mem)) : -1
+    const pip = restartPips(p)
+    for (let k = 0; k < pip.tiers; k++) parts.push({ i, x: c.x, z: c.z, shape: [PIP_R[k], 0.075, 0.02 + k * 0.1, 0], col: PIP_RGB })
+    if (pip.spire) parts.push({ i, x: c.x, z: c.z, shape: [0.16, 0.6, 0.02 + pip.tiers * 0.1, 0.92], col: [0.95, 0.97, 1] })
+    const lg = logs?.get(`${c.cluster.ns.name}/${p.name}`)
+    if (logs) {
+      const len = antennaHeight(lg?.lines_per_min ?? 0)
+      const x = c.x + MAST_AT[0]
+      const z = c.z + MAST_AT[1]
+      parts.push({ i, x, z, shape: [0.035, len, 0, 0], col: MAST_RGB })
+      const tip = tipKind(lg ?? { lines: 0, warnings: 0, errors: 0 })
+      if (tip !== 'off') tips.push({ i, x, z, len, col: TIP_RGB[tip] })
+    }
+  })
+  b.attrs.aDet.needsUpdate = true
+  b.attrs.aTop.needsUpdate = true
+
+  const aNs = b.attrs.aNs.array as Float32Array
+  if (parts.length) {
+    const m = parts.length
+    const pos = new Float32Array(m * 2)
+    const base = new Float32Array(m)
+    const shape = new Float32Array(m * 4)
+    const col = new Float32Array(m * 3)
+    const ns = new Float32Array(m)
+    parts.forEach((q, j) => {
+      pos.set([q.x, q.z], j * 2)
+      base[j] = b.aH[q.i]
+      shape.set(q.shape, j * 4)
+      col.set(q.col, j * 3)
+      ns[j] = aNs[q.i]
+    })
+    const g = new THREE.InstancedBufferGeometry().copy(roofBase)
+    const attr = new THREE.InstancedBufferAttribute(base, 1)
+    g.setAttribute('aPos', new THREE.InstancedBufferAttribute(pos, 2))
+    g.setAttribute('aBase', attr)
+    g.setAttribute('aShape', new THREE.InstancedBufferAttribute(shape, 4))
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(col, 3))
+    g.setAttribute('aNs', new THREE.InstancedBufferAttribute(ns, 1))
+    g.instanceCount = m
+    d.geos.push(g)
+    d.follow.push({ idx: parts.map((q) => q.i), arr: base, attr })
+    add(new THREE.Mesh(g, mats.roof))
+  }
+  if (tips.length) {
+    const m = tips.length
+    const pos = new Float32Array(m * 2)
+    const base = new Float32Array(m)
+    const len = new Float32Array(m)
+    const col = new Float32Array(m * 3)
+    tips.forEach((t, j) => {
+      pos.set([t.x, t.z], j * 2)
+      base[j] = b.aH[t.i]
+      len[j] = t.len
+      col.set(t.col, j * 3)
+    })
+    const g = new THREE.InstancedBufferGeometry().copy(markerGeo)
+    const attr = new THREE.InstancedBufferAttribute(base, 1)
+    g.setAttribute('aPos', new THREE.InstancedBufferAttribute(pos, 2))
+    g.setAttribute('aBase', attr)
+    g.setAttribute('aLen', new THREE.InstancedBufferAttribute(len, 1))
+    g.setAttribute('aCol', new THREE.InstancedBufferAttribute(col, 3))
+    g.instanceCount = m
+    d.geos.push(g)
+    d.follow.push({ idx: tips.map((t) => t.i), arr: base, attr })
+    add(new THREE.Mesh(g, mats.tip))
+  }
+  details = d
 }
 
 // ------------------------------------------------------------------ camera
@@ -851,6 +1080,10 @@ function advance(dt: number) {
       b.beamIdx.forEach((i, j) => (b.beamBase![j] = b.aH[i]))
       b.beamAttr.needsUpdate = true
     }
+    for (const f of details?.follow ?? []) {
+      f.idx.forEach((i, j) => (f.arr[j] = b.aH[i]))
+      f.attr.needsUpdate = true
+    }
   }
 }
 
@@ -916,6 +1149,75 @@ function placeLabels() {
     if (Math.abs(op - a.op) > 0.01) {
       a.op = op
       a.div.style.opacity = op.toFixed(2)
+    }
+  }
+  placePlaques(w, h, placed, focusName)
+}
+
+// Number plaques on the sides of the buildings: the namespace shown, then whatever is near the camera, nearest
+// first; never over a namespace label or another plaque. Phones get a few, and only from close by.
+const PLAQUES_MAX = 18
+const PLAQUES_MAX_LITE = 4
+const fmtNum = { cores, bytes }
+function placePlaques(w: number, h: number, placed: number[][], focusName: string | null) {
+  const b = built!
+  const max = props.lite ? PLAQUES_MAX_LITE : PLAQUES_MAX
+  const cx = camera.position.x
+  const cz = camera.position.z
+  const close = cam.dist < 46
+  const want: { i: number; d: number; focus: boolean }[] = []
+  b.cells.forEach((c, i) => {
+    const focus = c.cluster.ns.name === focusName
+    const d = Math.hypot(c.x - cx, c.z - cz)
+    if ((focus && d < 60) || (close && d < PLAQUE_NEAR && (!props.lite || cam.dist < 24))) want.push({ i, d, focus })
+  })
+  want.sort((p, q) => Number(q.focus) - Number(p.focus) || p.d - q.d)
+  const shown = new Set<number>()
+  for (const { i, d, focus } of want) {
+    if (shown.size >= max) break
+    const c = b.cells[i]
+    let pl = b.plaques.get(i)
+    if (!pl) {
+      const div = document.createElement('div')
+      div.className = 'm3-plaque'
+      div.style.opacity = '0'
+      labelsEl.value?.appendChild(div)
+      pl = { div, html: '', w: 0, h: 0, op: 0 }
+      b.plaques.set(i, pl)
+    }
+    const html = plaqueLines(c.pod, podLogs.value?.get(`${c.cluster.ns.name}/${c.pod.name}`), fmtNum)
+      .map(([k, val]) => `<span><i>${k}</i>${esc(val)}</span>`)
+      .join('')
+    if (html !== pl.html) {
+      pl.div.innerHTML = html
+      pl.html = html
+      pl.w = 0
+    }
+    if (!pl.w) {
+      pl.w = pl.div.offsetWidth
+      pl.h = pl.div.offsetHeight
+    }
+    // On the side that faces the camera, a little under half way up.
+    const k = 0.9 / Math.max(1e-6, Math.hypot(cx - c.x, cz - c.z))
+    v.set(c.x + (cx - c.x) * k, Math.max(0.25, b.aH[i] * 0.45), c.z + (cz - c.z) * k).project(camera)
+    if (v.z > 1 || Math.abs(v.x) > 1.05 || Math.abs(v.y) > 1.05) continue
+    const x = (v.x * 0.5 + 0.5) * w
+    const y = (-v.y * 0.5 + 0.5) * h
+    const r = [x - pl.w / 2 - 2, y - pl.h / 2 - 2, x + pl.w / 2 + 2, y + pl.h / 2 + 2]
+    if (placed.some((p) => r[0] < p[2] && p[0] < r[2] && r[1] < p[3] && p[1] < r[3])) continue
+    placed.push(r)
+    shown.add(i)
+    pl.div.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px) translate(-50%, -50%)`
+    const op = focus ? 1 : Math.max(0, Math.min(1, 1.6 - d / PLAQUE_NEAR))
+    if (Math.abs(op - pl.op) > 0.01) {
+      pl.op = op
+      pl.div.style.opacity = op.toFixed(2)
+    }
+  }
+  for (const [i, pl] of b.plaques) {
+    if (!shown.has(i) && pl.op !== 0) {
+      pl.op = 0
+      pl.div.style.opacity = '0'
     }
   }
 }
@@ -1078,6 +1380,18 @@ function countAlerts() {
     build()
   }
 }
+// Log counts per pod for the antennas (/api/logs3d, public, counts only): every minute, and only while the view
+// is drawing (not under the kiosk's 2D phase, off screen in the ambient display or in a hidden tab).
+const LOGS_MS = 60_000
+let logsAt = 0
+async function loadLogs() {
+  logsAt = Date.now()
+  try {
+    const r = await fetch('/api/logs3d', { cache: 'no-store' })
+    const body = r.ok ? await r.json() : null
+    if (renderer) podLogs.value = logIndex(body)
+  } catch {}
+}
 const alertTotal = computed(() => Object.values(alertsByNs.value).reduce((s, n) => s + n, 0))
 
 // ------------------------------------------------------------------ lifecycle
@@ -1091,6 +1405,7 @@ let ro: ResizeObserver | null = null
 let io: IntersectionObserver | null = null
 let alertTimer: ReturnType<typeof setInterval> | undefined
 let clockTimer: ReturnType<typeof setInterval> | undefined
+let logsTimer: ReturnType<typeof setInterval> | undefined
 // window.__map3d: what a soak test reads (renderer.info's live geometries, textures and shader programs too).
 const stats = { fps: 0, pods: 0, draws: 0, geometries: 0, textures: 0, programs: 0, frames: 0, ripple: null as ReturnType<typeof newRipple>['fired'], sim: 0, field: [0, 0] }
 
@@ -1147,6 +1462,7 @@ function frame(now: number) {
 function start() {
   if (running || !renderer || document.hidden || !visible || props.hidden || props.paused) return
   running = true
+  if (Date.now() - logsAt >= LOGS_MS) loadLogs()
   last = performance.now()
   fpsAt = last
   frames = 0
@@ -1179,6 +1495,8 @@ onMounted(() => {
   ringBase = new THREE.RingGeometry(0.92, 1.04, 6, 1, Math.PI / 2).rotateX(-Math.PI / 2)
   beamBaseGeo = new THREE.CylinderGeometry(1, 1, 1, 6, 1, true).translate(0, 0.5, 0)
   markerGeo = new THREE.OctahedronGeometry(0.55)
+  // A unit hexagonal prism (radius 1, y 0..1) for the roof parts, sized per instance in ROOF_VS.
+  roofBase = new THREE.CylinderGeometry(1, 1, 1, 6, 1).translate(0, 0.5, 0)
   const additive = { transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }
   mats.column = new THREE.ShaderMaterial({ vertexShader: COLUMN_VS, fragmentShader: COLUMN_FS, uniforms: common })
   mats.edge = new THREE.ShaderMaterial({ vertexShader: EDGE_VS, fragmentShader: EDGE_FS, uniforms: common, ...additive })
@@ -1192,6 +1510,9 @@ onMounted(() => {
   })
   mats.beam = new THREE.ShaderMaterial({ vertexShader: BEAM_VS, fragmentShader: BEAM_FS, uniforms: { uTime: common.uTime }, ...additive, side: THREE.DoubleSide })
   mats.outline = new THREE.ShaderMaterial({ vertexShader: OUTLINE_VS, fragmentShader: OUTLINE_FS, uniforms: common, ...additive, side: THREE.DoubleSide })
+  mats.scaffold = new THREE.ShaderMaterial({ vertexShader: SCAFFOLD_VS, fragmentShader: SCAFFOLD_FS, uniforms: common, ...additive })
+  mats.roof = new THREE.ShaderMaterial({ vertexShader: ROOF_VS, fragmentShader: ROOF_FS, uniforms: common })
+  mats.tip = new THREE.ShaderMaterial({ vertexShader: TIP_VS, fragmentShader: TIP_FS, uniforms: common, ...additive })
   mats.marker = new THREE.MeshBasicMaterial({ color: 0xffc24a, wireframe: true, transparent: true, opacity: 0.95 })
   mats.markerCore = new THREE.MeshBasicMaterial({ color: 0x7a4a00, ...additive })
   mats.sel = new THREE.LineBasicMaterial({ color: 0xc4b5fd, transparent: true, opacity: 1, depthTest: false })
@@ -1223,6 +1544,9 @@ onMounted(() => {
   floor.position.y = -SLAB_T
   scene.add(floor)
   if (!props.kiosk) {
+    try {
+      keyOpen.value = localStorage.getItem(KEY_KEY) === 'open'
+    } catch {}
     try {
       const saved = JSON.parse(localStorage.getItem(LAYERS_KEY) || 'null')
       if (saved && typeof saved === 'object') layerShow.value = { host: saved.host !== false, net: saved.net !== false, agents: saved.agents !== false }
@@ -1267,6 +1591,11 @@ onMounted(() => {
   ;(window as any).__map3d = stats
   // For screenshot scripts: stop the tour and glide to a view (target x, z; distance, elevation, turn).
   ;(window as any).__map3dLook = lookAt
+  // ... and where a namespace stands (its centre and radius), to aim __map3dLook at it.
+  ;(window as any).__map3dWhere = (ns: string) => {
+    const c = built?.clusters.find((x) => x.ns.name === ns)
+    return c ? { x: c.x, z: c.z, radius: c.radius } : null
+  }
   // For tests and screenshot scripts: feed the agents layer a list (as /api/agents3d would) and read it back.
   ;(window as any).__map3dAgents = { apply: (list: Agent[]) => layers?.agents.apply(list), list: () => agentsData.value, pick: showAgent, position: (n: string) => layers?.agents.position(n) }
   loadAlerts()
@@ -1275,6 +1604,7 @@ onMounted(() => {
     loadAlerts()
     loadDeploys()
   }, 60_000)
+  logsTimer = setInterval(() => running && loadLogs(), LOGS_MS)
   // "4h 12m ago" in the info panel moves on while a stop is up.
   clockTimer = setInterval(() => (infoNow.value = Date.now()), 10_000)
   place()
@@ -1286,6 +1616,7 @@ onBeforeUnmount(() => {
   stop()
   clearInterval(alertTimer)
   clearInterval(clockTimer)
+  clearInterval(logsTimer)
   document.removeEventListener('visibilitychange', onVis)
   ro?.disconnect()
   io?.disconnect()
@@ -1293,7 +1624,7 @@ onBeforeUnmount(() => {
   clearBuilt()
   layers?.dispose()
   layers = null
-  for (const g of [prism, prismEdges, padBase, ringBase, beamBaseGeo, markerGeo, floorGeo]) g?.dispose()
+  for (const g of [prism, prismEdges, padBase, ringBase, beamBaseGeo, markerGeo, roofBase, floorGeo]) g?.dispose()
   for (const m of Object.values(mats)) m.dispose()
   floorMat?.dispose()
   renderer.dispose()
@@ -1302,6 +1633,7 @@ onBeforeUnmount(() => {
   renderer = null
   if ((window as any).__map3d === stats) delete (window as any).__map3d
   if ((window as any).__map3dLook === lookAt) delete (window as any).__map3dLook
+  delete (window as any).__map3dWhere
   delete (window as any).__map3dAgents
 })
 
@@ -1320,13 +1652,14 @@ watch(
         return p.health !== c.pod.health || ringKind(p, props.map) !== ringKind(c.pod, props.map)
       })
       if (!changed) {
-        const mem = makeScale(list.flatMap((ns: any) => ns.pods.map((p: any) => p.memory_bytes)).filter((x: any) => x != null), 'memory')
+        const mem = memoryScale(list.flatMap((ns: any) => ns.pods))
         built.cells.forEach((c, i) => {
           c.pod = byUid.get(c.pod.uid)
           built!.hTarget[i] = columnHeight(c.pod.memory_bytes == null ? null : position(c.pod.memory_bytes, mem))
         })
         for (const cl of built.clusters) cl.ns = list.find((x: any) => x.name === cl.ns.name)
         recolour()
+        applyDetails()
         return
       }
     }
@@ -1334,11 +1667,8 @@ watch(
     countAlerts()
   },
 )
-// Rings don't depend on the colour view, so a new metric only recolours.
-watch(
-  () => props.metric,
-  () => recolour(),
-)
+// New log counts: only the antennas change.
+watch(podLogs, () => applyDetails())
 watch(
   () => props.selectedUid,
   (uid) => {
@@ -1483,15 +1813,30 @@ defineExpose({ resetView, toggleTour })
         </template>
       </aside>
     </Transition>
-    <div v-if="!lite && !walk" class="m3-hud m3-key">
-      <span><i>▮</i>height = memory (log scale)</span>
-      <span><i style="color: #ff5a3c">◎</i>fast red ring = restarting now</span>
-      <span><i style="color: #2fd9bf">◎</i>slow teal ring = deployed in the last 30 min</span>
-      <span v-if="metric === 'restarts'"><i>▮</i>colour = restarts, not counting the reboot's</span>
-      <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
-      <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
-      <span><i style="color: #4db8ff">⬡</i>blue floor + ripple = the namespace shown</span>
-      <span v-if="layerShow.agents"><i style="color: #4db8ff">✣</i>drone = a Claude Code session ({{ agentsData.length }})</span>
+    <!-- The building key: the status colours with live counts always; what each detail means in two columns
+         (always on the kiosk and in full screen, a click away on the page). -->
+    <div v-if="!lite && !walk" class="m3-hud m3-key" :class="{ big: kiosk || fullscreen }">
+      <div class="m3-status" aria-label="Building colour = status">
+        <span v-for="k in STATUS_ORDER" :key="k" :title="STATUS_3D[k].what"><b :style="{ background: STATUS_3D[k].color }" />{{ STATUS_3D[k].label }} {{ counts[k] }}</span>
+        <button v-if="!kiosk && !fullscreen" class="kt" :aria-expanded="keyShown" @click="toggleKey">{{ keyShown ? 'Hide key' : 'Building key' }}</button>
+      </div>
+      <div v-if="keyShown" class="rows">
+        <span><i>▮</i>height = memory in use</span>
+        <span><i class="sc">┆</i>dashed scaffold = memory limit</span>
+        <span><i style="color: #ffd89a">▦</i>lit windows = CPU (more lit = more)</span>
+        <span><i style="color: #c7d3e0">≡</i>roof pips = restarts (spire = 6+)</span>
+        <span><i style="color: #eaf2ff">↑</i>antenna = log lines/min (15 min)<template v-if="!podLogs"> · no data</template></span>
+        <span><i style="color: #eaf2ff">●</i>tip: white · <b class="w">amber</b> warnings · <b class="e">red</b> errors</span>
+        <span><i style="color: #d6eeff">▔</i>bright roof band = network traffic</span>
+        <span><i style="color: #e6f6ff">▭</i>plaques = CPU · MEM · restarts · logs</span>
+        <span><i style="color: #ff5a3c">◎</i>fast red ring = restarting now</span>
+        <span><i style="color: #2fd9bf">◎</i>slow teal ring = deployed, last 30 min</span>
+        <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
+        <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
+        <span><i style="color: #4db8ff">⬡</i>blue floor + ripple = namespace shown</span>
+        <span v-if="layerShow.agents"><i style="color: #4db8ff">✣</i>drone = a Claude Code session ({{ agentsData.length }})</span>
+        <span><i style="color: #ff6b5a">✷</i>pulsing building = failing</span>
+      </div>
     </div>
   </div>
 </template>
@@ -1566,6 +1911,51 @@ defineExpose({ resetView, toggleTour })
   color: #fff;
   text-shadow: 0 0 3px #000, 0 0 12px rgb(77 184 255 / 90%);
 }
+/* The numbers on a building's side: a small dark plate, one line per number. */
+.m3-labels :deep(.m3-plaque) {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  gap: 0;
+  padding: 2px 5px 3px;
+  font-family: 'JetBrains Mono Variable', 'SF Mono', Menlo, monospace;
+  font-size: 9.5px;
+  line-height: 1.25;
+  white-space: nowrap;
+  color: #f2f7fb;
+  background: rgb(4 10 14 / 78%);
+  border: 1px solid rgb(220 235 245 / 28%);
+  border-radius: 3px;
+  font-variant-numeric: tabular-nums;
+  will-change: transform, opacity;
+  transition: opacity 0.4s ease;
+}
+.m3-labels :deep(.m3-plaque i) {
+  font-style: normal;
+  color: #8fb3c4;
+  margin-right: 4px;
+}
+.m3-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 10px;
+}
+.m3-status b {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: -1px;
+}
+.m3-key b.w {
+  color: #ffb833;
+}
+.m3-key b.e {
+  color: #ff4030;
+}
 .m3-hud {
   position: absolute;
   pointer-events: none;
@@ -1596,13 +1986,47 @@ defineExpose({ resetView, toggleTour })
 .m3-key {
   left: 12px;
   bottom: 10px;
-  display: grid;
-  gap: 2px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
   background: rgb(2 12 16 / 72%);
   border: 1px solid rgb(90 220 255 / 30%);
   border-radius: 6px;
-  padding: 8px 10px;
+  padding: 6px 10px;
   color: #a9eefc;
+  font-size: 10.5px;
+}
+/* Kiosk and full screen: read from across the room, sized with the view (as the layer key is). */
+.m3-key.big {
+  font-size: max(10.5px, 1.2cqh);
+}
+.m3-key .rows {
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 1px 16px;
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid rgb(90 220 255 / 18%);
+}
+.m3-key .rows span {
+  white-space: nowrap;
+}
+.m3-key .kt {
+  pointer-events: auto;
+  margin-left: 4px;
+  background: none;
+  border: 1px solid rgb(90 220 255 / 35%);
+  border-radius: 999px;
+  color: #a9eefc;
+  font: inherit;
+  padding: 0 8px;
+  cursor: pointer;
+}
+.m3-key .kt:hover {
+  color: #fff;
+  border-color: rgb(90 220 255 / 70%);
+}
+.m3-key i.sc {
+  color: #9fc6d6;
 }
 .m3-key i {
   font-style: normal;

@@ -4,25 +4,31 @@ import assert from 'node:assert/strict'
 import { DWELL_S, cycleSchedule, cycles, modeRound, parseCycle, slotAt, tick, type CycleClock } from '../app/utils/kioskCycle.ts'
 import { alertLists, alertWhen } from '../app/utils/map3d.ts'
 
-test('by default every colour mode, Health in every other slot, 3D only, 25 s each', () => {
+test('by default the kiosk stays in 3D, where colours are status and never change: nothing cycles', () => {
   const cfg = parseCycle({})
   assert.equal(cfg.enabled, true)
   assert.equal(cfg.dwellS, DWELL_S)
   assert.deepEqual(cfg.views, ['3d'])
+  // The mode round itself is unchanged (the 2D rounds use it).
   const round = ['health', 'memory', 'health', 'cpu', 'health', 'network', 'health', 'restarts', 'health', 'deploy']
   assert.deepEqual(modeRound(cfg.modes), round)
   const s = cycleSchedule(cfg)
   assert.equal(s.length, 10)
-  assert.deepEqual(s.map((x) => x.metric), round)
+  assert.deepEqual(s.map((x) => x.metric), Array(10).fill('health'))
   assert.deepEqual(s.map((x) => x.view), Array(10).fill('3d'))
-  assert.equal(cycles(s), true)
+  assert.equal(cycles(s), false)
+  // Asking for other modes doesn't make 3D cycle either.
+  assert.equal(cycles(cycleSchedule(parseCycle({ modes: 'cpu,memory', views: '3d' }))), false)
 })
 
-test('&views=3d,2d still adds a 2D round after each 3D round', () => {
+test('&views=3d,2d still adds a 2D round after each 3D round; only the 2D slots change colours', () => {
   const s = cycleSchedule(parseCycle({ views: '3d,2d' }))
   assert.equal(s.length, 20)
   assert.deepEqual(s.slice(0, 10).map((x) => x.view), Array(10).fill('3d'))
+  assert.deepEqual(s.slice(0, 10).map((x) => x.metric), Array(10).fill('health'))
   assert.deepEqual(s.slice(10).map((x) => x.view), Array(10).fill('2d'))
+  assert.deepEqual(s.slice(10).map((x) => x.metric), ['health', 'memory', 'health', 'cpu', 'health', 'network', 'health', 'restarts', 'health', 'deploy'])
+  assert.equal(cycles(s), true)
 })
 
 test('URL parameters pick the modes, views and dwell; junk falls back to the defaults', () => {
@@ -30,7 +36,7 @@ test('URL parameters pick the modes, views and dwell; junk falls back to the def
   assert.deepEqual(cfg.modes, ['health', 'cpu'])
   assert.deepEqual(cfg.views, ['2d', '3d'])
   assert.equal(cfg.dwellS, 30)
-  assert.deepEqual(cycleSchedule(cfg).map((x) => `${x.metric}/${x.view}`), ['health/2d', 'cpu/2d', 'health/3d', 'cpu/3d'])
+  assert.deepEqual(cycleSchedule(cfg).map((x) => `${x.metric}/${x.view}`), ['health/2d', 'cpu/2d', 'health/3d', 'health/3d'])
   // Aliases, case, spaces, repeats and unknown words.
   assert.deepEqual(parseCycle({ modes: 'CPU, mem,since,cpu,bogus' }).modes, ['cpu', 'memory', 'deploy'])
   assert.deepEqual(parseCycle({ modes: 'bogus' }).modes.length, 6)
@@ -60,7 +66,7 @@ test('&cycle=0 turns it off; one view and one mode have nothing to cycle; no Web
 })
 
 test('slots wrap around', () => {
-  const s = cycleSchedule(parseCycle({ modes: 'health,cpu', views: '3d' }))
+  const s = cycleSchedule(parseCycle({ modes: 'health,cpu', views: '2d' }))
   assert.equal(slotAt(s, 0)?.metric, 'health')
   assert.equal(slotAt(s, 1)?.metric, 'cpu')
   assert.equal(slotAt(s, 2)?.metric, 'health')

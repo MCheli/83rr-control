@@ -351,3 +351,96 @@ def test_net3d_route():
         and body["routes_measured"] is True
         and len(body["links"]) == 3
     )
+
+
+# ------------------------------------------------------------------ /api/logs3d
+
+
+def logs_os(calls):
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "_shards": {"failed": 0},
+                "aggregations": {
+                    "ns": {
+                        "buckets": [
+                            {
+                                "key": "tasks",
+                                "pod": {
+                                    "buckets": [
+                                        {
+                                            "key": "tasks-api-7d9-abc",
+                                            "doc_count": 300,
+                                            "warnings": {"doc_count": 4},
+                                            "errors": {"doc_count": 1},
+                                        },
+                                        {
+                                            "key": "tasks-db-0",
+                                            "doc_count": 15,
+                                            "warnings": {"doc_count": 0},
+                                            "errors": {"doc_count": 0},
+                                        },
+                                    ]
+                                },
+                            },
+                            {
+                                "key": "edge",
+                                "pod": {"buckets": [{"key": "edge-1", "doc_count": 3}]},
+                            },
+                        ]
+                    }
+                },
+            },
+        )
+
+    return handler
+
+
+def test_logs3d_counts_per_pod_without_log_lines():
+    calls = []
+    body = scene(os_=logs_os(calls)).logs3d()
+    assert body["measured"] is True and body["window_minutes"] == 15
+    pods = {(p["namespace"], p["pod"]): p for p in body["pods"]}
+    api = pods[("tasks", "tasks-api-7d9-abc")]
+    assert (api["lines"], api["warnings"], api["errors"], api["lines_per_min"]) == (300, 4, 1, 20)
+    # A bucket without the level sub-aggregations counts as none of either.
+    assert pods[("edge", "edge-1")]["warnings"] == 0 and pods[("edge", "edge-1")]["errors"] == 0
+    # Sorted by namespace then pod; counts only, never a log line.
+    assert [p["namespace"] for p in body["pods"]] == ["edge", "tasks", "tasks"]
+    assert set(api) == {"namespace", "pod", "lines", "warnings", "errors", "lines_per_min"}
+    # One size-0 search on the pods' index: k8s_namespace -> k8s_pod terms, the last 15 minutes.
+    assert len(calls) == 1 and calls[0].url.path.startswith("/logs-homelab-*")
+    q = json.loads(calls[0].content)
+    assert q["size"] == 0
+    assert q["aggs"]["ns"]["terms"]["field"] == "k8s_namespace"
+    assert q["aggs"]["ns"]["aggs"]["pod"]["terms"]["field"] == "k8s_pod"
+    assert {"range": {"@timestamp": {"gte": "now-15m"}}} in q["query"]["bool"]["filter"]
+
+
+def test_logs3d_is_cached():
+    calls = []
+    s = scene(os_=logs_os(calls))
+    s.logs3d()
+    s.logs3d()
+    assert len(calls) == 1
+
+
+def test_logs3d_without_opensearch_hides_the_exception():
+    def down(request):
+        return httpx.Response(500, text="secret internals")
+
+    body = scene(os_=down).logs3d()
+    assert body["measured"] is False and body["pods"] == []
+    assert body["source"]["available"] is False
+    assert body["source"]["error"] == "OpenSearch did not answer"
+
+
+def test_logs3d_route_is_public():
+    dash = make_dashboard(kube=NetKube(POLICIES), prom=host_prom)
+    s = DataSettings(history_db="")
+    os_ = OpenSearchSource(s, httpx.Client(transport=httpx.MockTransport(logs_os([]))))
+    client = TestClient(create_app(dash, DataBoard(dash, settings=s, opensearch=os_)))
+    r = client.get("/api/logs3d")
+    assert r.status_code == 200 and len(r.json()["pods"]) == 3
