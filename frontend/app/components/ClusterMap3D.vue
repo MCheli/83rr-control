@@ -32,6 +32,7 @@ import { alertCounts, alertLists, alertWhen, cameraStops, columnHeight, cssRgb, 
 import { deployTimes, isLiveDrone, newTour, nextStop } from '~/utils/tour'
 import { clusterInfo, namespaceInfo } from '~/utils/nsInfo'
 import { KIOSK_IDLE_MS } from '~/utils/mapView'
+import { timeAt, walkAt, walkPlan, walkRoute, type WalkPlan } from '~/utils/walkthrough'
 import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRipple } from '~/utils/ripple'
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
 import { SLAB_T } from '~/utils/map3dHost'
@@ -60,6 +61,11 @@ const props = defineProps<{
   map?: any
   /** Signed in: a drone's panel links to its session page (/sessions/<name>). */
   signedIn?: boolean
+  /** Walkthrough (utils/walkthrough.ts): one building at a time through the whole city, with the R630's CPU and
+   *  memory on screen (Map3DWalkHud). Replaces the auto tour while on; input holds it for WALK_IDLE_MS. */
+  walk?: boolean
+  /** The Walkthrough button's state (on or off), or null when the URL turned the walk on and there is no button. */
+  walkButton?: boolean | null
 }>()
 const emit = defineEmits<{
   select: [pod: any]
@@ -70,6 +76,8 @@ const emit = defineEmits<{
   fullscreen: []
   // The auto tour went on or off (the page's mode cycle runs alongside it).
   touring: [on: boolean]
+  // The Walkthrough button: the page turns the walk on (and full screen) or off.
+  walk: []
 }>()
 
 const root = ref<HTMLElement | null>(null)
@@ -284,6 +292,7 @@ let markerGeo: any = null
 const mats: Record<string, any> = {}
 let selEdges: any = null
 let hoverEdges: any = null
+let walkEdges: any = null
 
 // ------------------------------------------------------------------ what one refresh of the data builds
 type Built = {
@@ -509,6 +518,7 @@ function build() {
   recolour(true)
   layers?.setWorld(built)
   frameField()
+  planWalk()
 }
 
 /** Colours (and the glow) follow the page's metric buttons; columns ease to the new colours. */
@@ -558,7 +568,7 @@ function frameField() {
   overviewDistPanel = (Math.max(fw / freeAspect, fh) / (2 * tanHalf)) * 1.05 + 8
   common.uFogRange.value.set(overviewDist * 0.9, overviewDist * 2.4)
   floorMat.uniforms.uFar.value = overviewDist * 1.6
-  if (stopIdx < 0) {
+  if (stopIdx < 0 && !props.walk) {
     Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88 })
     Object.assign(cam, { x: 0, z: 0, dist: overviewDist * 1.25, el: 0.9, az: goal.az })
   }
@@ -670,7 +680,7 @@ function focusPod(uid: string | null) {
 /** The namespace being shown: the tour's stop, else the picked pod's namespace (its index in the layout, or -1). */
 function shownNs(): number {
   if (!built) return -1
-  const name = touring.value ? trackName.value : props.selectedUid ? built.cells.find((c) => c.pod.uid === props.selectedUid)?.cluster.ns.name : null
+  const name = touring.value || walkOn() ? trackName.value : props.selectedUid ? built.cells.find((c) => c.pod.uid === props.selectedUid)?.cluster.ns.name : null
   return name ? built.clusters.findIndex((c) => c.ns.name === name) : -1
 }
 function placeSelection(dt: number) {
@@ -683,11 +693,88 @@ function placeSelection(dt: number) {
 let lastInput = 0
 function touched() {
   lastInput = performance.now()
+  if (props.walk) walkHeld = walkHeldShown.value = true
 }
+
+// ------------------------------------------------------------------ walkthrough
+// The route is planned again on every rebuild; the walk carries on from the building it was at. A tap, drag or
+// scroll holds it (the camera is the user's) and an open details panel too; it picks up WALK_IDLE_MS after both.
+const WALK_IDLE_MS = 30_000
+const WALK_DIST = 16
+const WALK_EL = 0.55
+let walkPlanV: WalkPlan | null = null
+let walkClock = 0
+let walkHeld = false
+const walkHeldShown = ref(false)
+const walkUid = ref<string | null>(null)
+let lastWalkNs: string | null = null
+const walkIndex = ref(-1)
+const walkLap = ref(0)
+const walkTotal = ref(0)
+function walkOn() {
+  return !!props.walk && !walkHeld && !!walkPlanV
+}
+function planWalk() {
+  walkPlanV = built ? walkPlan(walkRoute(built.clusters)) : null
+  walkTotal.value = walkPlanV?.stops.length ?? 0
+  if (!walkPlanV) return
+  // Same building as before the rebuild, else the start of the lap.
+  const t = walkUid.value ? timeAt(walkPlanV, walkUid.value) : null
+  walkClock = t ?? 0
+}
+function stepWalk(dt: number) {
+  if (walkHeld && !pointers.size && !props.selectedUid && performance.now() - lastInput > WALK_IDLE_MS) walkHeld = walkHeldShown.value = false
+  if (!walkOn()) return
+  walkClock += dt
+  const p = walkAt(walkPlanV!, walkClock)
+  if (!p) return
+  const ov = p.overview
+  goal.x = p.x * (1 - ov)
+  goal.z = p.z * (1 - ov)
+  goal.dist = WALK_DIST + (overviewDist - WALK_DIST) * ov
+  goal.el = WALK_EL + (0.88 - WALK_EL) * ov
+  goal.az += dt * 0.05
+  walkLap.value = p.lap
+  const near = p.near >= 0 ? walkPlanV!.stops[p.near] : null
+  const uid = near && ov < 0.5 ? near.uid : null
+  if (uid !== walkUid.value || walkIndex.value !== (near ? p.near : -1)) {
+    walkUid.value = uid
+    walkIndex.value = uid ? p.near : -1
+    trackName.value = uid ? near!.ns : null
+    // A new namespace: its floor lights up and the ripple runs out from its middle, as on the tour.
+    const c = near && near.ns !== lastWalkNs ? built?.clusters.find((x) => x.ns.name === near.ns) : null
+    if (c) rippleTo(c.ns.name, c.x, c.z)
+    if (near) lastWalkNs = near.ns
+  }
+}
+// The building the walk is at, as /api/map has it now (the panel's figures follow each refresh).
+const walkStop = computed(() => {
+  const uid = walkUid.value
+  if (!uid) return null
+  for (const ns of props.namespaces ?? []) for (const p of ns.pods ?? []) if (p.uid === uid) return { pod: p, ns: ns.name }
+  return null
+})
+watch(
+  () => props.walk,
+  (on) => {
+    if (on) {
+      stopTour()
+      walkHeld = walkHeldShown.value = false
+      lookYGoal = 1.2
+      planWalk()
+    } else {
+      walkUid.value = null
+      walkIndex.value = -1
+      trackName.value = null
+      Object.assign(goal, { x: 0, z: 0, dist: overviewDist, el: 0.88 })
+    }
+  },
+)
 
 function advance(dt: number) {
   sim += dt
-  if (props.kiosk && !touring.value && !pointers.size && performance.now() - lastInput > KIOSK_IDLE_MS) toggleTour()
+  if (props.kiosk && !props.walk && !touring.value && !pointers.size && performance.now() - lastInput > KIOSK_IDLE_MS) toggleTour()
+  if (props.walk) stepWalk(dt)
   if (touring.value) {
     tourClock += dt
     const k = Math.floor(tourClock / FOCUS_S)
@@ -731,11 +818,12 @@ function advance(dt: number) {
     }
     goal.az += dt * 0.045
   }
-  const r = follow
+  // The walk's path is already eased: follow it closely so the camera is on the building it names.
+  const r = walkOn() ? 2.5 : follow
   cam.x = smooth(cam.x, goal.x, 0.75 * r, dt)
   cam.z = smooth(cam.z, goal.z, 0.75 * r, dt)
   cam.dist = smooth(cam.dist, goal.dist, 0.6 * r, dt)
-  cam.el = smooth(cam.el, goal.el + (touring.value ? 0.08 * Math.sin(sim * 0.09) : 0), 0.5 * r, dt)
+  cam.el = smooth(cam.el, goal.el + (touring.value || walkOn() ? 0.08 * Math.sin(sim * 0.09) : 0), 0.5 * r, dt)
   cam.az = smooth(cam.az, goal.az, 0.9 * r, dt)
   lookY = smooth(lookY, touring.value && !tourDrone.value ? 1.2 : lookYGoal, 0.8, dt)
   stepRipple(ripple, cam, sim)
@@ -1034,6 +1122,7 @@ function frame(now: number) {
   place()
   placeOutline(selEdges, props.selectedUid)
   placeOutline(hoverEdges, hoverUid !== props.selectedUid ? hoverUid : null)
+  placeOutline(walkEdges, walkOn() && walkUid.value !== props.selectedUid ? walkUid.value : null)
   if (layers) {
     layers.setWorld(built)
     layers.update(dt, camera, viewW, viewH, overviewDist * 1.5)
@@ -1107,10 +1196,12 @@ onMounted(() => {
   mats.markerCore = new THREE.MeshBasicMaterial({ color: 0x7a4a00, ...additive })
   mats.sel = new THREE.LineBasicMaterial({ color: 0xc4b5fd, transparent: true, opacity: 1, depthTest: false })
   mats.hover = new THREE.LineBasicMaterial({ color: 0x9be7ff, transparent: true, opacity: 0.6, depthTest: false })
+  mats.walk = new THREE.LineBasicMaterial({ color: 0x4db8ff, transparent: true, opacity: 1, depthTest: false })
   selEdges = new THREE.LineSegments(prismEdges, mats.sel)
   hoverEdges = new THREE.LineSegments(prismEdges, mats.hover)
-  selEdges.renderOrder = hoverEdges.renderOrder = 10
-  scene.add(selEdges, hoverEdges)
+  walkEdges = new THREE.LineSegments(prismEdges, mats.walk)
+  selEdges.renderOrder = hoverEdges.renderOrder = walkEdges.renderOrder = 10
+  scene.add(selEdges, hoverEdges, walkEdges)
 
   floorGeo = new THREE.PlaneGeometry(1, 1)
   floorMat = new THREE.ShaderMaterial({
@@ -1151,7 +1242,7 @@ onMounted(() => {
     onAgents: (a) => (agentsData.value = a),
   })
   layers.setVisible(layerShow.value.host, layerShow.value.net, layerShow.value.agents)
-  if (calm) touring.value = false
+  if (calm || props.walk) touring.value = false
   resize()
   build()
   if (props.selectedUid) focusPod(props.selectedUid)
@@ -1274,18 +1365,23 @@ defineExpose({ resetView, toggleTour })
     <div ref="labelsEl" class="m3-labels" />
     <div class="m3-fx" />
     <div class="m3-hud m3-tl">
-      <template v-if="touring">AUTO TOUR ▸ {{ tourDrone ? (privacy ? 'A SESSION' : `SESSION ${tourDrone.toUpperCase()}`) : trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
+      <template v-if="walk && walkTotal">WALKTHROUGH ▸ {{ walkHeldShown ? 'PAUSED, CARRIES ON 30 S AFTER YOUR LAST TOUCH' : trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
+      <template v-else-if="touring">AUTO TOUR ▸ {{ tourDrone ? (privacy ? 'A SESSION' : `SESSION ${tourDrone.toUpperCase()}`) : trackName ? trackName.toUpperCase() : 'ALL NAMESPACES' }}<span class="cur" /></template>
       <template v-else>DRAG TO TURN · {{ lite ? 'PINCH' : 'SCROLL' }} TO ZOOM · {{ lite ? 'TAP' : 'CLICK' }} A COLUMN</template>
     </div>
     <div v-if="!kiosk" class="m3-ctrl">
-      <button :class="{ on: touring }" :aria-pressed="touring" @click="toggleTour">{{ touring ? 'Stop tour' : 'Auto tour' }}</button>
+      <button v-if="!walk" :class="{ on: touring }" :aria-pressed="touring" @click="toggleTour">{{ touring ? 'Stop tour' : 'Auto tour' }}</button>
+      <button v-if="walkButton != null" :class="{ on: !!walkButton }" :aria-pressed="!!walkButton" title="Go through every building one at a time, full screen, with the server's CPU and memory" @click="emit('walk')">
+        {{ walkButton ? 'Stop walkthrough' : 'Walkthrough' }}
+      </button>
       <button @click="resetView">Reset view</button>
       <button v-if="canFullscreen" :class="{ on: fullscreen }" :aria-pressed="!!fullscreen" :title="fullscreen ? 'Exit full screen (Esc)' : 'Full screen'" @click="emit('fullscreen')">
         {{ fullscreen ? 'Exit full screen' : 'Full screen' }}
       </button>
     </div>
+    <Map3DWalkHud v-if="walk" :host="layerData.host" :stop="walkStop" :index="walkIndex" :total="walkTotal" :lap="walkLap" :held="walkHeldShown" :lite="lite" :low="!kiosk" />
     <Map3DLayerKey
-      v-if="!lite"
+      v-if="!lite && !walk"
       :show-host="layerShow.host"
       :show-net="layerShow.net"
       :show-agents="layerShow.agents"
@@ -1387,7 +1483,7 @@ defineExpose({ resetView, toggleTour })
         </template>
       </aside>
     </Transition>
-    <div v-if="!lite" class="m3-hud m3-key">
+    <div v-if="!lite && !walk" class="m3-hud m3-key">
       <span><i>▮</i>height = memory (log scale)</span>
       <span><i style="color: #ff5a3c">◎</i>fast red ring = restarting now</span>
       <span><i style="color: #2fd9bf">◎</i>slow teal ring = deployed in the last 30 min</span>

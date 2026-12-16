@@ -65,6 +65,24 @@ function toggleFullscreen() {
 // Esc (the browser's own) or the button: either way this follows.
 function onFullscreenChange() {
   fullscreen.value = !!mapTab.value && document.fullscreenElement === mapTab.value
+  // A walkthrough started with the button is a full-screen thing: it ends with full screen.
+  if (!fullscreen.value) walkButton.value = false
+}
+
+// Walkthrough (utils/walkthrough.ts): the camera goes through every building in turn, with the R630's CPU and
+// memory on screen. &walk=1 on the URL (with &kiosk=1 for the screen by the server), or the 3D view's Walkthrough
+// button, which goes full screen with it. The colour mode cycle stays off while it runs.
+const walkQuery = computed(() => isKiosk(route.query.walk))
+const walkButton = ref(false)
+const walk = computed(() => walkQuery.value || walkButton.value)
+function toggleWalk() {
+  if (walkButton.value) {
+    walkButton.value = false
+    if (fullscreen.value) toggleFullscreen()
+    return
+  }
+  walkButton.value = true
+  if (!fullscreen.value && canFullscreen.value) toggleFullscreen()
 }
 
 // Mode cycle (utils/kioskCycle.ts): on the kiosk page, and in Full screen while the auto tour is on, the bare map
@@ -74,7 +92,7 @@ function onFullscreenChange() {
 const tourOn = ref(false)
 const cycleCfg = computed(() => parseCycle(route.query, webgl.value))
 const schedule = computed(() => cycleSchedule(cycleCfg.value))
-const cycling = computed(() => cycleCfg.value.enabled && cycles(schedule.value) && (kiosk.value || (fullscreen.value && tourOn.value)))
+const cycling = computed(() => !walk.value && cycleCfg.value.enabled && cycles(schedule.value) && (kiosk.value || (fullscreen.value && tourOn.value)))
 // The 3D scene stays alive (hidden, not drawing) under the 2D phase instead of being rebuilt every few minutes.
 const keep3d = computed(() => cycling.value && webgl.value && schedule.value.some((x) => x.view === '3d'))
 const show3d = computed(() => !!data.value && (view.value === '3d' || keep3d.value))
@@ -682,12 +700,15 @@ function grafana(p: any): string {
           :privacy="embed.privacy"
           :map="data"
           :signed-in="actions.signedIn.value"
+          :walk="walk"
+          :walk-button="walkQuery ? null : walkButton"
           @select="select"
           @deselect="close"
           @hover="onHover3d"
           @unsupported="no3d"
           @fullscreen="toggleFullscreen"
           @touring="tourOn = $event"
+          @walk="toggleWalk"
         />
         <div v-if="view !== '3d' || !data" class="honeycomb" @click="onMapClick">
           <figure v-for="c in clusters" :key="c.name" class="cluster">
