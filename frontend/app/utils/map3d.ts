@@ -23,7 +23,13 @@ export interface PackOptions {
   gapY?: number
   captionH?: number
   textWidth?: (name: string) => number
+  /** A namespace to put in the middle: the row nearest the middle top to bottom, the slot that balances its row. */
+  centre?: string
 }
+
+/** The namespace the edge nginx runs in: every request comes in through it, so the 3D city has it in the middle and
+ *  the network layer's uplink and routes fan out from there (backend scene3d.py EDGE_NAMESPACE). */
+export const EDGE_NAMESPACE = 'edge'
 
 export interface Packed<N> {
   width: number
@@ -33,7 +39,7 @@ export interface Packed<N> {
 
 /** One hex spiral per namespace, packed into rows of the given width that share a baseline. */
 export function pack<N extends { name: string; pods: any[] }>(namespaces: N[], size: number, width: number, opts: PackOptions = {}): Packed<N> {
-  const { gapX = size * 0.9, gapY = size * 0.4, captionH = 0, textWidth = () => 0 } = opts
+  const { gapX = size * 0.9, gapY = size * 0.4, captionH = 0, textWidth = () => 0, centre } = opts
   const pad = size * 1.12
   const items = namespaces.map((ns) => {
     const centers = spiral(ns.pods.length).map(([q, r]) => cellCenter(q, r, size))
@@ -46,21 +52,27 @@ export function pack<N extends { name: string; pods: any[] }>(namespaces: N[], s
     const w = Math.max(hexW, textWidth(ns.name) + size * 0.4)
     return { ns, centers, minX, minY, hexW, hexH, w, h: hexH + captionH }
   })
+  const mid = centre ? items.find((it) => it.ns.name === centre) : undefined
   const rows: { items: typeof items; w: number }[] = []
   for (const it of items) {
+    if (it === mid) continue
     const row = rows[rows.length - 1]
     if (row && row.w + gapX + it.w <= width) {
       row.items.push(it)
       row.w += gapX + it.w
     } else rows.push({ items: [it], w: it.w })
   }
+  if (mid) placeMiddle(rows, mid, gapX, gapY)
+  // A row the centre namespace made wider than asked for widens the whole field (rows stay centred in it).
+  const fieldW = Math.max(width, ...rows.map((r) => r.w))
   const clusters: Packed<N>['clusters'] = []
   let y = 0
   for (const row of rows) {
     const rowH = Math.max(...row.items.map((it) => it.h))
-    let x = (width - row.w) / 2
+    let x = (fieldW - row.w) / 2
     for (const it of row.items) {
-      const top = y + rowH - it.h
+      // The row shares a baseline; the centre namespace sits in the row's middle instead (still inside the row).
+      const top = it === mid ? y + (rowH - it.h) / 2 : y + rowH - it.h
       const ox = x + (it.w - it.hexW) / 2 - it.minX
       const oy = top - it.minY
       clusters.push({ ns: it.ns, cells: it.ns.pods.map((pod, i) => ({ pod, cx: it.centers[i][0] + ox, cy: it.centers[i][1] + oy })) })
@@ -68,7 +80,46 @@ export function pack<N extends { name: string; pods: any[] }>(namespaces: N[], s
     }
     y += rowH + gapY
   }
-  return { clusters, width, height: Math.max(0, y - gapY) }
+  return { clusters, width: fieldW, height: Math.max(0, y - gapY) }
+}
+
+/**
+ * Puts `mid` in the row whose middle is nearest the middle of all the rows top to bottom, at the slot where the widths
+ * on its left and right come closest to even. Rows keep their order, so the layout stays the same between reloads.
+ */
+function placeMiddle<T extends { w: number; h: number }>(rows: { items: T[]; w: number }[], mid: T, gapX: number, gapY: number) {
+  if (!rows.length) {
+    rows.push({ items: [mid], w: mid.w })
+    return
+  }
+  const hs = rows.map((r) => Math.max(...r.items.map((it) => it.h)))
+  const total = hs.reduce((a, h) => a + h, 0) + gapY * (rows.length - 1)
+  let best = 0
+  let bestD = Infinity
+  let top = 0
+  hs.forEach((h, k) => {
+    const d = Math.abs(top + h / 2 - total / 2)
+    if (d < bestD - 1e-9) {
+      best = k
+      bestD = d
+    }
+    top += h + gapY
+  })
+  const row = rows[best]
+  const w = row.w + gapX + mid.w
+  let slot = 0
+  let slotD = Infinity
+  let left = 0
+  for (let k = 0; k <= row.items.length; k++) {
+    const d = Math.abs(left + mid.w / 2 - w / 2)
+    if (d < slotD - 1e-9) {
+      slot = k
+      slotD = d
+    }
+    if (k < row.items.length) left += row.items[k].w + gapX
+  }
+  row.items.splice(slot, 0, mid)
+  row.w = w
 }
 
 export interface Cell {
@@ -89,15 +140,21 @@ export interface World<N> {
   clusters: Cluster3D<N>[]
 }
 
-/** The honeycomb packed with hexagon radius 1 into roughly a 4:3 field, centred on the origin (x, z). */
-export function worldLayout<N extends { name: string; pods: any[] }>(namespaces: N[]): World<N> {
-  const opts: PackOptions = { gapX: 1.6, gapY: 1.6, captionH: 0.6, textWidth: (name) => Math.min(6, name.length * 0.32) }
+/**
+ * The honeycomb packed with hexagon radius 1 into roughly a 4:3 field, centred on the origin (x, z), with the `centre`
+ * namespace (the edge, by default) as near the middle as the packing allows: among footprints of about the same
+ * shape the one with it nearest the middle wins.
+ */
+export function worldLayout<N extends { name: string; pods: any[] }>(namespaces: N[], centre: string | null = EDGE_NAMESPACE): World<N> {
   const list = namespaces.filter((ns) => ns.pods.length)
+  const mid = centre && list.some((ns) => ns.name === centre) ? centre : undefined
+  const opts: PackOptions = { gapX: 1.6, gapY: 1.6, captionH: 0.6, textWidth: (name) => Math.min(6, name.length * 0.32), centre: mid }
   let best: (Packed<N> & { score: number }) | null = null
   for (let w = 16; w <= 140; w += 2) {
     const p = pack(list, 1, w, opts)
-    const score = Math.abs(Math.log((p.height || 1) / w / 0.75))
-    if (!best || score < best.score) best = { ...p, score }
+    let score = Math.abs(Math.log((p.height || 1) / (mid ? p.width : w) / 0.75))
+    if (mid) score += 0.6 * offCentre(p, mid)
+    if (!best || score < best.score - 1e-9) best = { ...p, score }
   }
   const ox = best!.width / 2
   const oz = best!.height / 2
@@ -112,6 +169,15 @@ export function worldLayout<N extends { name: string; pods: any[] }>(namespaces:
       return { ns: c.ns, cells, x, z, radius }
     }),
   }
+}
+
+/** How far the named cluster's centre is from the field's middle, as a share of the field (0 = dead centre). */
+function offCentre<N extends { name: string }>(p: Packed<N>, name: string): number {
+  const c = p.clusters.find((x) => x.ns.name === name)
+  if (!c || !c.cells.length) return 0
+  const x = c.cells.reduce((a, q) => a + q.cx, 0) / c.cells.length
+  const y = c.cells.reduce((a, q) => a + q.cy, 0) / c.cells.length
+  return Math.abs(x - p.width / 2) / (p.width || 1) + Math.abs(y - p.height / 2) / (p.height || 1)
 }
 
 type RingPod = {
