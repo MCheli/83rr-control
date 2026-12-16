@@ -19,6 +19,7 @@ import { KIOSK_IDLE_MS, KIOSK_RELOAD_MS, VIEW_KEY, initialView, isKiosk, isPhone
 import { cycleSchedule, cycles, parseCycle, slotAt, tick, type CycleClock } from '~/utils/kioskCycle'
 import { describeNamespace } from '~/utils/namespaceDescriptions'
 import { countedRestarts } from '~/utils/map3d'
+import { STATUS_3D, STATUS_ORDER, statusCounts } from '~/utils/map3dCity'
 import { embedFromQuery, embedMessage, type EmbedState } from '~/utils/embed'
 
 const REFRESH_MS = 12_000
@@ -382,7 +383,11 @@ function setMetric(m: Metric) {
   } catch {}
 }
 
-const metricInfo = computed(() => METRICS.find((m) => m.key === metric.value)!)
+// The 3D view's colour is each pod's status, steady (utils/map3dCity.ts): there the side list, tooltip and legend
+// follow status too, while the metric picked for the 2D honeycomb is kept for when it comes back.
+const shownMetric = computed<Metric>(() => (view.value === '3d' ? 'health' : metric.value))
+const metricInfo = computed(() => METRICS.find((m) => m.key === shownMetric.value)!)
+const counts3d = computed(() => statusCounts(allPods.value))
 const allPods = computed<any[]>(() => (data.value?.namespaces ?? []).flatMap((ns: any) => ns.pods))
 const selected = computed(() => allPods.value.find((p) => p.uid === selectedUid.value) ?? null)
 
@@ -433,43 +438,43 @@ function inScale(p: any, m: Metric) {
 }
 
 const scale = computed<Scale | null>(() => {
-  if (metric.value === 'health') return null
+  if (shownMetric.value === 'health') return null
   const vals = allPods.value
-    .filter((p) => inScale(p, metric.value))
-    .map((p) => valueOf(p, metric.value))
+    .filter((p) => inScale(p, shownMetric.value))
+    .map((p) => valueOf(p, shownMetric.value))
     .filter((v): v is number => v != null)
-  return makeScale(vals, metric.value)
+  return makeScale(vals, shownMetric.value)
 })
 
 function tileT(p: any): number | null {
   if (!scale.value) return null
-  const v = valueOf(p, metric.value)
+  const v = valueOf(p, shownMetric.value)
   if (v == null) return null
-  if (!inScale(p, metric.value)) return 1
+  if (!inScale(p, shownMetric.value)) return 1
   return position(v, scale.value)
 }
 
 function tileFill(p: any): string {
-  if (metric.value === 'health') return STATUS[p.health] ?? NO_DATA
+  if (shownMetric.value === 'health') return STATUS[p.health] ?? NO_DATA
   const t = tileT(p)
   if (t == null) return NO_DATA
-  return rampColor(metric.value === 'deploy' ? FRESH : HEAT, t)
+  return rampColor(shownMetric.value === 'deploy' ? FRESH : HEAT, t)
 }
 
 function glows(p: any): boolean {
-  if (metric.value === 'health') return p.health === 'bad'
+  if (shownMetric.value === 'health') return p.health === 'bad'
   const t = tileT(p)
-  return t != null && t >= 0.88 && inScale(p, metric.value)
+  return t != null && t >= 0.88 && inScale(p, shownMetric.value)
 }
 
 const legendStops = computed(() => {
-  const ramp = metric.value === 'deploy' ? FRESH : HEAT
+  const ramp = shownMetric.value === 'deploy' ? FRESH : HEAT
   return `linear-gradient(90deg, ${ramp.join(', ')})`
 })
 const legendTicks = computed(() => {
   const s = scale.value
   if (!s) return []
-  return [0, 0.5, 1].map((t) => fmt(valueAt(t, s), metric.value))
+  return [0, 0.5, 1].map((t) => fmt(valueAt(t, s), shownMetric.value))
 })
 
 // ---------------------------------------------------------------- layout
@@ -515,14 +520,14 @@ const clusters = computed(() => {
 // ---------------------------------------------------------------- side lists
 
 const ranked = computed(() => {
-  if (metric.value === 'health') {
+  if (shownMetric.value === 'health') {
     const order: Record<string, number> = { bad: 0, warn: 1 }
     return allPods.value
       .filter((p) => p.health === 'bad' || p.health === 'warn')
       .sort((a, b) => order[a.health] - order[b.health] || a.name.localeCompare(b.name))
       .slice(0, 10)
   }
-  const m = metric.value
+  const m = shownMetric.value
   // Restarts lists only pods with a restart that counts (not the one a node boot caused).
   const measured = allPods.value.filter((p) => valueOf(p, m) != null && (m !== 'restarts' || valueOf(p, m)! > 0))
   measured.sort((a, b) =>
@@ -640,7 +645,8 @@ function grafana(p: any): string {
         </div>
       </div>
 
-      <div class="metric-bar" role="tablist" aria-label="Colour tiles by">
+      <!-- 2D only: in 3D the colour is always status (the other numbers are drawn on the buildings). -->
+      <div v-if="view !== '3d'" class="metric-bar" role="tablist" aria-label="Colour tiles by">
         <button
           v-for="m in METRICS"
           :key="m.key"
@@ -653,13 +659,17 @@ function grafana(p: any): string {
         </button>
       </div>
 
-      <div class="legend-row">
+      <div class="legend-row" :class="{ 'hud-has-it': bare && view === '3d' && !phone && !walk }">
         <!-- Bare map: which colours these are (the metric buttons are hidden), and how long until the next ones. -->
         <div v-if="bare" class="mode-name">
-          {{ metricInfo.label.toUpperCase() }}<span class="dim"> · {{ view === '3d' ? '3D' : '2D' }}</span>
+          {{ view === '3d' ? 'STATUS' : metricInfo.label.toUpperCase() }}<span class="dim"> · {{ view === '3d' ? '3D' : '2D' }}</span>
           <span v-if="cycling" class="mode-bar" aria-hidden="true"><i :style="{ width: `${(slotProgress * 100).toFixed(1)}%` }" /></span>
         </div>
-        <div class="legend" v-if="metric === 'health'">
+        <!-- 3D: one steady colour per status, each named with its live count. -->
+        <div class="legend" v-if="view === '3d'">
+          <template v-for="k in STATUS_ORDER" :key="k"><span class="sw" :style="{ background: STATUS_3D[k].color }" /> {{ STATUS_3D[k].label }} {{ counts3d[k] }}</template>
+        </div>
+        <div class="legend" v-else-if="shownMetric === 'health'">
           <span class="sw" :style="{ background: STATUS.ok }" /> Healthy {{ counts.ok }}
           <span class="sw" :style="{ background: STATUS.warn }" /> Not ready {{ counts.warn }}
           <span class="sw" :style="{ background: STATUS.bad }" /> Failing {{ counts.bad }}
@@ -671,14 +681,14 @@ function grafana(p: any): string {
             <div class="ticks"><span v-for="(t, i) in legendTicks" :key="i">{{ t }}</span></div>
           </div>
           <span class="sw nodata" /> <span class="dim">no data</span>
-          <template v-if="metric === 'network'"><span class="sw hatched" /> <span class="dim">host network (node-wide)</span></template>
+          <template v-if="shownMetric === 'network'"><span class="sw hatched" /> <span class="dim">host network (node-wide)</span></template>
         </div>
-        <div class="legend-what dim">{{ metricInfo.what }}</div>
+        <div class="legend-what dim">{{ view === '3d' ? 'Building colour = status, and it stays put. Height = memory, lit windows = CPU, roof pips = restarts, antenna = log lines, roof crown = network.' : metricInfo.what }}</div>
       </div>
 
       <div v-if="fetchError" class="map-banner bad">{{ fetchError }}</div>
       <div v-for="n in notes" :key="n" class="map-banner">{{ n }}</div>
-      <div v-if="data && metric !== 'health' && metric !== 'restarts' && metric !== 'deploy' && !data.metrics_available" class="map-banner">
+      <div v-if="data && shownMetric !== 'health' && shownMetric !== 'restarts' && shownMetric !== 'deploy' && !data.metrics_available" class="map-banner">
         No usage metrics from Prometheus right now, so tiles show no data for this view.
       </div>
 
@@ -687,9 +697,6 @@ function grafana(p: any): string {
           v-if="show3d"
           v-show="view === '3d'"
           :namespaces="data.namespaces"
-          :metric="metric"
-          :color-of="tileFill"
-          :glow-of="glows"
           :selected-uid="selectedUid"
           :lite="phone"
           :kiosk="kiosk"
@@ -736,8 +743,8 @@ function grafana(p: any): string {
                   class="hex"
                   :class="{ nodata: tileFill(t.pod) === NO_DATA }"
                 />
-                <polygon v-if="metric === 'network' && t.pod.host_network" :points="t.points" fill="url(#hatch)" pointer-events="none" />
-                <circle v-if="t.pod.health === 'bad' && metric !== 'health'" :cx="t.cx" :cy="t.cy" :r="size * 0.22" class="alarm" pointer-events="none" />
+                <polygon v-if="shownMetric === 'network' && t.pod.host_network" :points="t.points" fill="url(#hatch)" pointer-events="none" />
+                <circle v-if="t.pod.health === 'bad' && shownMetric !== 'health'" :cx="t.cx" :cy="t.cy" :r="size * 0.22" class="alarm" pointer-events="none" />
               </g>
             </svg>
             <figcaption>
@@ -753,25 +760,28 @@ function grafana(p: any): string {
         <div v-if="bare && data" class="bare-status" :class="{ off: fetchError }">
           <span class="live-dot" :class="fetchError ? 'tone-bad' : 'tone-ok'" />
           <template v-if="fetchError">offline · showing the map from {{ ago(new Date(lastGood ?? lastUpdated ?? now).toISOString(), now) }}</template>
+          <template v-else-if="view === '3d'">{{ data.totals.pods }} pods · <b :class="{ bad: counts3d.failing }">{{ counts3d.failing }} failing</b> · <b :class="{ warn: counts3d.notready }">{{ counts3d.notready }} not ready</b> · {{ counts3d.starting }} starting · updated {{ ago(new Date(lastUpdated ?? now).toISOString(), now) }}</template>
           <template v-else>{{ data.totals.pods }} pods · <b :class="{ bad: counts.bad }">{{ counts.bad }} failing</b> · <b :class="{ warn: counts.warn }">{{ counts.warn }} not ready</b> · updated {{ ago(new Date(lastUpdated ?? now).toISOString(), now) }}</template>
         </div>
 
         <aside class="ranked">
           <div class="ranked-title">
-            {{ metric === 'health' ? 'Needs attention' : metric === 'deploy' ? 'Most recently deployed' : `Biggest by ${metricInfo.label.toLowerCase()}` }}
+            {{ shownMetric === 'health' ? 'Needs attention' : shownMetric === 'deploy' ? 'Most recently deployed' : `Biggest by ${metricInfo.label.toLowerCase()}` }}
           </div>
           <ol v-if="ranked.length">
             <li v-for="p in ranked" :key="p.uid" @click="select(p)" :class="{ sel: p.uid === selectedUid }">
               <span class="sw" :style="{ background: tileFill(p) }" />
               <span class="rn" :title="podKey(p)">{{ label(p).main }}<span v-if="rankedSuffix[p.uid]" class="mono suffix"> {{ rankedSuffix[p.uid] }}</span><span v-if="label(p).sub" class="dim"> · {{ label(p).sub }}</span></span>
-              <span class="rv">{{ metric === 'health' ? p.status : fmt(valueOf(p, metric), metric) }}<span v-if="metric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
+              <span class="rv">{{ shownMetric === 'health' ? p.status : fmt(valueOf(p, shownMetric), shownMetric) }}<span v-if="shownMetric === 'network' && p.host_network" class="dim" title="Host network: node-wide traffic"> *</span></span>
             </li>
           </ol>
-          <div v-else class="dim small">{{ metric === 'health' ? 'Every pod is healthy.' : metric === 'restarts' ? 'No restarts apart from the node boot.' : 'No data yet.' }}</div>
-          <div v-if="metric === 'network' && ranked.some((p) => p.host_network)" class="dim small" style="margin-top: 6px">* host-network pod: the number is the whole node’s traffic.</div>
+          <div v-else class="dim small">{{ shownMetric === 'health' ? 'Every pod is healthy.' : shownMetric === 'restarts' ? 'No restarts apart from the node boot.' : 'No data yet.' }}</div>
+          <div v-if="shownMetric === 'network' && ranked.some((p) => p.host_network)" class="dim small" style="margin-top: 6px">* host-network pod: the number is the whole node’s traffic.</div>
           <p v-if="view === '3d'" class="explain dim small">
-            Each column is a <strong>pod</strong>, grouped by <strong>namespace</strong>. Its height is memory in use, its
-            colour the view picked above. Drag to turn, {{ phone ? 'pinch' : 'scroll' }} to zoom, {{ phone ? 'tap' : 'click' }} a column for details.
+            Each building is a <strong>pod</strong>, grouped by <strong>namespace</strong>. Its colour is its status and
+            stays put; its height is memory in use (the wire scaffold above it is the memory limit), lit windows are CPU,
+            the pips on the roof restarts, the antenna its log lines a minute (tip amber for warnings, red for errors) and
+            the band round the roof network traffic. Drag to turn, {{ phone ? 'pinch' : 'scroll' }} to zoom, {{ phone ? 'tap' : 'click' }} a building for details.
           </p>
           <p v-else class="explain dim small">
             Each hexagon is a <strong>pod</strong>: one running copy of an app. Pods are grouped by
@@ -784,9 +794,9 @@ function grafana(p: any): string {
       <div v-if="hover" class="tip" :style="tipStyle">
         <div class="tip-name">{{ label(hover.pod).main }} <span v-if="label(hover.pod).sub" class="dim">· {{ label(hover.pod).sub }}</span></div>
         <div class="mono dim tip-pod">{{ hover.pod.name }}</div>
-        <div class="tip-main" v-if="metric !== 'health'">
-          {{ metricInfo.label }}: <strong>{{ fmt(valueOf(hover.pod, metric), metric) }}</strong>
-          <span v-if="metric === 'network' && hover.pod.host_network" class="dim"> (node-wide)</span>
+        <div class="tip-main" v-if="shownMetric !== 'health'">
+          {{ metricInfo.label }}: <strong>{{ fmt(valueOf(hover.pod, shownMetric), shownMetric) }}</strong>
+          <span v-if="shownMetric === 'network' && hover.pod.host_network" class="dim"> (node-wide)</span>
         </div>
         <div class="tip-grid">
           <span>Status</span><span><span class="dot" :style="{ background: STATUS[hover.pod.health] }" /> {{ hover.pod.status }} · {{ hover.pod.ready }} ready</span>
@@ -1508,6 +1518,11 @@ function grafana(p: any): string {
 .map-tab.bare .map-head,
 .map-tab.bare .metric-bar,
 .map-tab.bare .ranked {
+  display: none;
+}
+/* Bare 3D on a big screen: the HUD key names the colours (with counts), so the floating legend stays away;
+   the walkthrough has no HUD key, so there the legend stays (status colours and counts). */
+.map-tab.bare .legend-row.hud-has-it {
   display: none;
 }
 /* The legend floats at the top in the middle, with the mode's name over it. */

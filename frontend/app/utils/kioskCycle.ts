@@ -1,6 +1,8 @@
-// The kiosk's (and Full screen's) mode cycle: besides the 3D camera tour, the bare map steps through the colour
-// modes, Health in every other slot. By default it stays in 3D; &views=3d,2d adds a round on the flat 2D honeycomb
-// after each 3D round. URL parameters:  &modes=health,cpu  &views=3d,2d  &dwell=30 (seconds per slot)  &cycle=0 (off).
+// The kiosk's (and Full screen's) mode cycle. The 3D view's colours are each pod's status and never cycle (its other
+// numbers are drawn on the buildings, utils/map3dCity.ts), so the 3D slots all show status; the flat 2D honeycomb
+// still steps through the colour modes, Health in every other slot. By default the kiosk stays in 3D, so nothing
+// cycles; &views=3d,2d adds a round on the 2D honeycomb after each 3D round (as long as one).
+// URL parameters:  &modes=health,cpu  &views=3d,2d  &dwell=30 (seconds per slot)  &cycle=0 (off).
 
 import type { Metric } from './honeycomb.ts'
 import type { MapView } from './mapView.ts'
@@ -63,10 +65,13 @@ export function modeRound(modes: Metric[]): Metric[] {
   return others.flatMap((m) => ['health', m] as Metric[])
 }
 
-/** Every slot of a whole cycle: one round of modes in each view in turn. */
+/** The colour the 3D view shows: status (the 'health' metric), whatever the slot's mode. */
+export const METRIC_3D: Metric = 'health'
+
+/** Every slot of a whole cycle: one round of modes in each view in turn; in 3D every slot is status. */
 export function cycleSchedule(cfg: Pick<CycleConfig, 'modes' | 'views'>): CycleSlot[] {
   const round = modeRound(cfg.modes)
-  return cfg.views.flatMap((view) => round.map((metric) => ({ metric, view })))
+  return cfg.views.flatMap((view) => round.map((metric) => ({ metric: view === '3d' ? METRIC_3D : metric, view })))
 }
 
 /** The slot `step` steps in (it wraps around). */
