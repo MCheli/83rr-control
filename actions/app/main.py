@@ -26,6 +26,7 @@ from .config import Settings, settings
 from .dispatch import USER as DISPATCH_USER
 from .dispatch import Dispatcher
 from .engine import Engine
+from .errors import PublicError
 from .kube import Kube
 from .net.cloudflare import CloudflareError
 from .net.gate import ChangeError
@@ -250,7 +251,11 @@ def create_app(cfg: Settings | None = None, engine: Engine | None = None,
             code = 400
         else:
             code = 502
-        return JSONResponse({"detail": str(exc)[:1000]}, status_code=code)
+        # The full text (transport and TLS detail included) goes to the log; the caller
+        # gets the message written for it.
+        log.warning("net error %s: %s", code, exc)
+        public = exc.public if isinstance(exc, PublicError) else "network request failed"
+        return JSONResponse({"detail": public[:1000]}, status_code=code)
 
     @app.get("/v1/net/status")
     async def net_status(request: Request):

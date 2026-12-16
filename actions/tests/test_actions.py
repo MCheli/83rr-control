@@ -313,6 +313,27 @@ def test_api_error_recorded():
     assert audit.get(r.audit_id)["result"] == "error"
 
 
+def test_error_text_stays_out_of_the_response():
+    # The client's exception text goes to the audit row and the log, never the caller.
+    _, kube, audit, engine = make([application(enabled=False)])  # already paused: one patch
+    kube.fail_patch = True
+    r = engine.run(USER, "tasks-demo", "rollback", {"revision_id": 1})
+    assert r.http == 502 and "forbidden" not in r.detail
+    assert "rollback sync failed (Kubernetes API answered HTTP 403)" in r.detail
+    assert "resume_autosync" in r.detail and f"audit {r.audit_id}" in r.detail
+    assert "Forbidden" in audit.get(r.audit_id)["detail"]
+
+    r = engine.run(USER, "tasks-demo", "rollback", {"revision_id": "x"})
+    assert r.http == 400 and r.detail == "revision_id must be an integer"
+
+
+def test_unknown_app_answers_without_exception_text():
+    _, kube, audit, engine = make(allowlist=("tasks-demo", "gone-demo"))
+    r = engine.run(USER, "gone-demo", "sync", {})
+    assert r.http == 404 and r.detail == "no Argo CD application gone-demo"
+    assert "Not Found" in audit.get(r.audit_id)["detail"]
+
+
 def test_catalog_lists_only_allowed():
     _, kube, _, engine = make([application(), application("cookbook-demo", enabled=False)],
                               allowlist=("tasks-demo", "cookbook-demo", "control-page"))

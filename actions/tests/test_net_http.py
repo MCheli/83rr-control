@@ -14,6 +14,7 @@ from app import signing
 from app.config import Settings
 from app.engine import Engine  # noqa: I001
 from app.main import create_app
+from app.net.unifi import UniFiError
 
 
 @pytest.fixture
@@ -95,6 +96,15 @@ def test_token_of_another_user_is_refused(http):
     r = call(http, "POST", "/v1/net/unifi/apply", {"confirm_token": out["confirm_token"]},
              user=settings_user)
     assert r.status_code == 401  # not an allowed email at all
+
+
+def test_read_error_returns_the_public_message_only(http, net, monkeypatch):
+    def boom(*a, **kw):
+        raise UniFiError("gateway unreachable", detail="ConnectError('internal detail')")
+
+    monkeypatch.setattr(net, "read", boom)
+    r = call(http, "GET", "/v1/net/unifi/read/clients")
+    assert r.status_code == 502 and r.json() == {"detail": "gateway unreachable"}
 
 
 def test_bad_body(http):

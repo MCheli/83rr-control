@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import PublicError
 from .redact import REDACTED, is_secret_key
 
 TOKEN_TTL = 600
@@ -29,7 +30,7 @@ VOLATILE_FIELDS = {"uptimeSec", "lastHeartbeatAt", "nextHeartbeatAt", "connected
                    "statistics", "modified_on"}
 
 
-class ChangeError(Exception):
+class ChangeError(PublicError):
     """A preview or apply that was refused; the message says why."""
 
 

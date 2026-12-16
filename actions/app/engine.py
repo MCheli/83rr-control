@@ -33,9 +33,22 @@ from .config import (
     RESPONDER_DB_PATTERN,
     Settings,
 )
-from .kube import api_error
+from .errors import PublicError
+from .kube import api_error, public_api_error
 
 log = logging.getLogger(__name__)
+
+
+class Refused(PublicError, ValueError):
+    """A request the engine refuses (HTTP 400); the message is written for the caller."""
+
+
+class ActionFailed(PublicError):
+    """A Kubernetes call failed part-way through an action.
+
+    `public` says what happened and what to do; str() adds the client's error text
+    for the log and the audit row.
+    """
 
 RESTART_ANNOTATION = "kubectl.kubernetes.io/restartedAt"
 WORKLOAD_KINDS = ("Deployment", "StatefulSet")
@@ -138,8 +151,9 @@ class Engine:
             try:
                 app = self.kube.get_app(name)
             except Exception as exc:  # noqa: BLE001 - one missing app never breaks the list
+                log.warning("catalog: reading %s failed: %s", name, api_error(exc)[1])
                 apps[name] = {"actions": [], "revisions": [], "autosync": None,
-                              "protected": False, "error": api_error(exc)[1]}
+                              "protected": False, "error": public_api_error(exc)[1]}
                 continue
             apps[name] = {
                 "actions": list(ACTIONS),
@@ -180,10 +194,14 @@ class Engine:
         # Set by the control-page backend (signed body) for the Alert responder's MCP key only.
         agent = RESPONDER_AGENT if params.get("agent") == RESPONDER_AGENT else ""
 
+        def refuse_with(http: int, audit_detail: str, public: str) -> Result:
+            # The audit row keeps the full text; the caller gets `public` only.
+            aid = self.audit.record(user, app_name, action, clean, reason, "refused",
+                                    audit_detail, agent=agent)
+            return Result(http, aid, "error", public)
+
         def refuse(http: int, detail: str) -> Result:
-            aid = self.audit.record(user, app_name, action, clean, reason, "refused", detail,
-                                    agent=agent)
-            return Result(http, aid, "error", detail)
+            return refuse_with(http, detail, detail)
 
         if action not in ACTIONS:
             return refuse(400, f"unknown action {action!r}")
@@ -203,8 +221,12 @@ class Engine:
             try:
                 app = self.kube.get_app(app_name)
             except Exception as exc:  # noqa: BLE001
-                code, text = api_error(exc)
-                return refuse(404 if code == 404 else 502, text)
+                code, public = public_api_error(exc)
+                full = api_error(exc)[1]
+                log.warning("%s %s/%s: reading the app failed: %s", user, app_name, action, full)
+                if code == 404:
+                    return refuse_with(404, full, f"no Argo CD application {app_name}")
+                return refuse_with(502, full, f"reading {app_name} failed: {public}")
             if operation_running(app):
                 return refuse(409, "an Argo CD operation is already running on this app")
 
@@ -217,13 +239,19 @@ class Engine:
             handler = getattr(self, f"_do_{action}")
             try:
                 detail, gate = handler(user, app_name, app, clean, reason)
-            except ValueError as exc:
-                return refuse(400, str(exc))
+            except Refused as exc:
+                return refuse(400, exc.public)
             except Exception as exc:  # noqa: BLE001
-                text = getattr(exc, "detail_text", None) or api_error(exc)[1]
-                aid = self.audit.record(user, app_name, action, clean, reason, "error", text,
+                if isinstance(exc, ActionFailed):
+                    public = exc.public
+                    full = str(exc)
+                else:
+                    public = f"{action} failed: {public_api_error(exc)[1]}"
+                    full = api_error(exc)[1]
+                log.warning("%s %s/%s failed: %s", user, app_name, action, full)
+                aid = self.audit.record(user, app_name, action, clean, reason, "error", full,
                                         agent=agent)
-                return Result(502, aid, "error", text)
+                return Result(502, aid, "error", f"{public} (details in audit {aid})")
 
             aid = self.audit.record(user, app_name, action, clean, reason, "pending", detail,
                                     agent=agent)
@@ -261,15 +289,15 @@ class Engine:
 
     def _do_rollback(self, user, name, app, params, reason):
         if "revision_id" not in params:
-            raise ValueError("rollback needs revision_id")
+            raise Refused("rollback needs revision_id")
         try:
             rid = int(params["revision_id"])
         except (TypeError, ValueError) as exc:
-            raise ValueError("revision_id must be an integer") from exc
+            raise Refused("revision_id must be an integer") from exc
         hist = (app.get("status") or {}).get("history") or []
         entry = next((h for h in hist if h.get("id") == rid), None)
         if entry is None:
-            raise ValueError(f"no history entry {rid} for {name}")
+            raise Refused(f"no history entry {rid} for {name}")
         if has_automated(app) and autosync_enabled(app):
             self.kube.patch_app(name, {"spec": {"syncPolicy": {"automated": {"enabled": False}}}})
         op = self._initiator(user, reason)
@@ -281,11 +309,11 @@ class Engine:
         try:
             self.kube.patch_app(name, {"operation": op})
         except Exception as exc:
-            exc.detail_text = (  # type: ignore[attr-defined]
-                f"auto-sync paused but the rollback sync failed: {api_error(exc)[1]};"
-                " run resume_autosync to undo the pause"
-            )
-            raise
+            raise ActionFailed(
+                f"auto-sync paused but the rollback sync failed ({public_api_error(exc)[1]});"
+                " run resume_autosync to undo the pause",
+                detail=api_error(exc)[1],
+            ) from exc
         image = history_image(entry) or "the image pinned in git at that revision"
         detail = (
             f"rolled back to history {rid} ({(entry.get('revision') or '')[:7]}, {image});"
@@ -295,16 +323,16 @@ class Engine:
 
     def _do_resume_autosync(self, user, name, app, params, reason):
         if not has_automated(app):
-            raise ValueError(f"{name} has no automated sync policy in git")
+            raise Refused(f"{name} has no automated sync policy in git")
         if autosync_enabled(app):
-            raise ValueError(f"auto-sync is already on for {name}")
+            raise Refused(f"auto-sync is already on for {name}")
         self.kube.patch_app(name, {"spec": {"syncPolicy": {"automated": {"enabled": None}}}})
         return "auto-sync resumed", lambda t0: self._gate_synced(name, t0)
 
     def _do_restart(self, user, name, app, params, reason):
         targets = workloads(app)
         if not targets:
-            raise ValueError(f"{name} has no Deployment or StatefulSet to restart")
+            raise Refused(f"{name} has no Deployment or StatefulSet to restart")
         stamp = _iso(self.clock())
         body = {"spec": {"template": {"metadata": {"annotations": {RESTART_ANNOTATION: stamp}}}}}
         done = []
@@ -312,11 +340,11 @@ class Engine:
             try:
                 self.kube.patch_workload(kind, ns, wname, body)
             except Exception as exc:
-                exc.detail_text = (  # type: ignore[attr-defined]
-                    f"restart of {kind.lower()} {ns}/{wname} failed: {api_error(exc)[1]}"
-                    + (f" (already restarted: {', '.join(done)})" if done else "")
-                )
-                raise
+                raise ActionFailed(
+                    f"restart of {kind.lower()} {ns}/{wname} failed ({public_api_error(exc)[1]})"
+                    + (f"; already restarted: {', '.join(done)}" if done else ""),
+                    detail=api_error(exc)[1],
+                ) from exc
             done.append(f"{ns}/{wname}")
         return f"rollout restart of {', '.join(done)}", lambda t0: self._gate_restart(
             name, targets, t0
