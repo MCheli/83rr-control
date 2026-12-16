@@ -14,6 +14,7 @@ import {
   memoryScale,
   netOf,
   plaqueLines,
+  podLogsOf,
   restartPips,
   statusCounts,
   tipKind,
@@ -123,4 +124,13 @@ test('plaque numbers', () => {
     ],
   )
   assert.deepEqual(plaqueLines({ restarts: 0 }, null, fmt).map((x) => x[1]), ['—', '—', '0', '—'])
+})
+
+test('a pod that logged nothing in the window shows 0/min, not "no data"', () => {
+  const idx = logIndex({ measured: true, pods: [{ namespace: 'a', pod: 'p', lines: 3, warnings: 0, errors: 0, lines_per_min: 0.2 }] })
+  assert.equal(podLogsOf(idx, 'a', 'p')?.lines, 3)
+  assert.deepEqual(podLogsOf(idx, 'a', 'quiet'), { lines: 0, warnings: 0, errors: 0, lines_per_min: 0 })
+  assert.equal(podLogsOf(null, 'a', 'p'), null)
+  const fmt = { cores: String, bytes: String }
+  assert.equal(plaqueLines({ restarts: 0 }, podLogsOf(idx, 'a', 'quiet'), fmt)[3][1], '0.0/min')
 })

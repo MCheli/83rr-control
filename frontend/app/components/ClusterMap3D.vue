@@ -47,7 +47,7 @@ import { RIPPLE_REACH, armRipple, cancelRipple, newRipple, rippleRadius, stepRip
 import { SceneLayers, type LayerData } from '~/utils/map3dLayers'
 import { SLAB_T } from '~/utils/map3dHost'
 import { PHASE_CSS, PHASE_WORD, PLACE_RGB, activity, agentFacts, type Agent } from '~/utils/map3dAgents'
-import { STATUS_3D, STATUS_ORDER, TIP_RGB, antennaHeight, buildingStatus, cpuScale, crownLevel, logIndex, memoryScale, netOf, plaqueLines, restartPips, statusCounts, tipKind, windowLevel, type PodLogs } from '~/utils/map3dCity'
+import { STATUS_3D, STATUS_ORDER, TIP_RGB, antennaHeight, buildingStatus, cpuScale, crownLevel, logIndex, podLogsOf, memoryScale, netOf, plaqueLines, restartPips, statusCounts, tipKind, windowLevel, type PodLogs } from '~/utils/map3dCity'
 
 const props = defineProps<{
   namespaces: any[]
@@ -696,7 +696,7 @@ function applyDetails() {
     const pip = restartPips(p)
     for (let k = 0; k < pip.tiers; k++) parts.push({ i, x: c.x, z: c.z, shape: [PIP_R[k], 0.075, 0.02 + k * 0.1, 0], col: PIP_RGB })
     if (pip.spire) parts.push({ i, x: c.x, z: c.z, shape: [0.16, 0.6, 0.02 + pip.tiers * 0.1, 0.92], col: [0.95, 0.97, 1] })
-    const lg = logs?.get(`${c.cluster.ns.name}/${p.name}`)
+    const lg = podLogsOf(logs, c.cluster.ns.name, p.name)
     if (logs) {
       const len = antennaHeight(lg?.lines_per_min ?? 0)
       const x = c.x + MAST_AT[0]
@@ -1185,7 +1185,7 @@ function placePlaques(w: number, h: number, placed: number[][], focusName: strin
       pl = { div, html: '', w: 0, h: 0, op: 0 }
       b.plaques.set(i, pl)
     }
-    const html = plaqueLines(c.pod, podLogs.value?.get(`${c.cluster.ns.name}/${c.pod.name}`), fmtNum)
+    const html = plaqueLines(c.pod, podLogsOf(podLogs.value, c.cluster.ns.name, c.pod.name), fmtNum)
       .map(([k, val]) => `<span><i>${k}</i>${esc(val)}</span>`)
       .join('')
     if (html !== pl.html) {
