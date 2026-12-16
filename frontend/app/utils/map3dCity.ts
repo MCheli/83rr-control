@@ -143,6 +143,13 @@ export function logIndex(body: any): Map<string, PodLogs> | null {
   return out
 }
 
+/** A pod's log counts: zeros when the counts were measured and it logged nothing in the window (OpenSearch has no
+ *  bucket for it), null when there are no counts at all (OpenSearch down). */
+export function podLogsOf(index: Map<string, PodLogs> | null | undefined, namespace: string, pod: string): PodLogs | null {
+  if (!index) return null
+  return index.get(`${namespace}/${pod}`) ?? { lines: 0, warnings: 0, errors: 0, lines_per_min: 0 }
+}
+
 /** The numbers on a building's plaque (CPU, MEM, restarts, logs/min); null fields show as a dash. */
 export function plaqueLines(
   p: { cpu_cores?: number | null; memory_bytes?: number | null; memory_limit_bytes?: number | null } & Parameters<typeof countedRestarts>[0],
