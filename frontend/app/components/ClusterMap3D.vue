@@ -700,8 +700,8 @@ function touched() {
 // The route is planned again on every rebuild; the walk carries on from the building it was at. A tap, drag or
 // scroll holds it (the camera is the user's) and an open details panel too; it picks up WALK_IDLE_MS after both.
 const WALK_IDLE_MS = 30_000
-const WALK_DIST = 15
-const WALK_EL = 0.42
+const WALK_DIST = 16
+const WALK_EL = 0.55
 let walkPlanV: WalkPlan | null = null
 let walkClock = 0
 let walkHeld = false
