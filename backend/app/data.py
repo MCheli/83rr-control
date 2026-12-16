@@ -67,7 +67,15 @@ BACKUP_CRON_JOBS = {
 
 
 class BadRequest(ValueError):
-    """A query parameter the API refuses (answered as HTTP 400)."""
+    """A query parameter the API refuses (answered as HTTP 400).
+
+    `public` is the message written for the caller; routes return it rather than
+    str(exc), so an exception's text never becomes a response body by accident.
+    """
+
+    def __init__(self, public: str):
+        super().__init__(public)
+        self.public = public
 
 
 def _now() -> float:

@@ -10,7 +10,7 @@ def data_router(board: DataBoard) -> APIRouter:
     router = APIRouter(prefix="/api")
 
     def bad(exc: BadRequest) -> JSONResponse:
-        return JSONResponse({"detail": str(exc)}, status_code=400)
+        return JSONResponse({"detail": exc.public}, status_code=400)
 
     @router.get("/metrics/series", response_model=None)
     def metrics_series(

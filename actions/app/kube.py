@@ -59,8 +59,20 @@ class Kube:
         fn(name, namespace, body, _content_type=MERGE)
 
 
+def public_api_error(exc: Exception) -> tuple[int, str]:
+    """(HTTP-ish status, text for the caller) for a Kubernetes client error.
+
+    Only the status code, never the exception text: api_error's fuller text goes to
+    the log and the audit row.
+    """
+    status = getattr(exc, "status", None)
+    if isinstance(status, int) and status:
+        return status, f"Kubernetes API answered HTTP {status}"
+    return 502, "Kubernetes API request failed"
+
+
 def api_error(exc: Exception) -> tuple[int, str]:
-    """(HTTP-ish status, short text) for a Kubernetes client error."""
+    """(HTTP-ish status, short text) for a Kubernetes client error (log and audit only)."""
     status = getattr(exc, "status", None)
     reason = getattr(exc, "reason", None) or type(exc).__name__
     if status:

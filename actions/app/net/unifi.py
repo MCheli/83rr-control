@@ -23,6 +23,8 @@ from typing import Any
 
 import httpx
 
+from ..errors import PublicError
+
 log = logging.getLogger(__name__)
 
 PAGE_LIMIT = 200  # the API's maximum page size
@@ -37,10 +39,8 @@ NOT_CONFIGURED = (
 )
 
 
-class UniFiError(Exception):
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
+class UniFiError(PublicError):
+    """`public` is the caller's message; TLS and transport detail stay in str(exc) and the log."""
 
 
 class NotConfigured(UniFiError):
@@ -115,12 +115,13 @@ class UniFiClient:
             resp = client.request(method, path, params=params, json=json,
                                   extensions={"sni_hostname": self._tls_name})
         except ssl.SSLError as e:
-            raise UniFiError(f"TLS to the gateway failed: {e}") from e
+            raise UniFiError("TLS to the gateway failed", detail=str(e)) from e
         except httpx.TransportError as e:
             cause = e.__cause__ or e.__context__
             if isinstance(cause, ssl.SSLError) or "CERTIFICATE" in str(e).upper():
-                raise UniFiError(f"TLS to the gateway failed (pinned certificate): {e}") from e
-            raise UniFiError(f"gateway unreachable: {type(e).__name__}") from e
+                raise UniFiError("TLS to the gateway failed (pinned certificate)",
+                                 detail=str(e)) from e
+            raise UniFiError("gateway unreachable", detail=repr(e)) from e
         if resp.status_code == 404 and allow_404:
             return None
         if resp.status_code >= 400:

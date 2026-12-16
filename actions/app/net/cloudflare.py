@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 
+from ..errors import PublicError
 from .gate import ChangeError, binding, diff_lines
 
 API = "https://api.cloudflare.com/client/v4"
@@ -59,10 +60,8 @@ SCOPE_FOR = {
 }
 
 
-class CloudflareError(Exception):
-    def __init__(self, message: str, status: int | None = None):
-        super().__init__(message)
-        self.status = status
+class CloudflareError(PublicError):
+    """`public` is the caller's message; the transport detail stays in str(exc) and the log."""
 
 
 class CloudflareClient:
@@ -97,7 +96,7 @@ class CloudflareClient:
         try:
             resp = self._http().request(method, path, params=params, json=json)
         except httpx.TransportError as e:
-            raise CloudflareError(f"Cloudflare API unreachable: {type(e).__name__}") from e
+            raise CloudflareError("Cloudflare API unreachable", detail=repr(e)) from e
         if resp.status_code == 404 and allow_404:
             return None
         try:
