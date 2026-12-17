@@ -7,9 +7,15 @@ MCP connector) is kept here too: each change writes its audit row ("alert-triage
 the current record and a history row in one transaction.
 The nonce table remembers every signed request's nonce so a captured request
 cannot be replayed, even across a restart.
+
+One connection, one lock: the alert dispatcher keeps its tables in the same file and
+reaches them through `AuditLog.db`, so no two connections in this process ever wait
+on SQLite's file lock (its busy wait polls and can starve one connection while the
+other commits back to back; that was the "database is locked" on requests).
 """
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -61,6 +67,15 @@ CREATE INDEX IF NOT EXISTS triage_history_incident ON triage_history (incident_i
 
 TRIAGE_STATUSES = ("open", "investigating", "resolved", "ignored")
 
+# Nonces older than this can't be replayed anyway (signatures are valid for 60 s).
+NONCE_KEEP_S = 600
+# Old nonces are cleared at most this often, not on every request.
+NONCE_PRUNE_EVERY_S = 60
+# Only another process (an operator's sqlite3 shell, a copy) can hold the file lock.
+BUSY_TIMEOUT_S = 30.0
+
+log = logging.getLogger("actions.audit")
+
 
 def _iso(ts: float | None = None) -> str:
     return datetime.fromtimestamp(time.time() if ts is None else ts, UTC).isoformat(
@@ -68,14 +83,49 @@ def _iso(ts: float | None = None) -> str:
     ).replace("+00:00", "Z")
 
 
+class Rows:
+    """A statement's result, read in full while the lock was held."""
+
+    def __init__(self, rows: list[sqlite3.Row], lastrowid: int | None) -> None:
+        self._rows = rows
+        self.lastrowid = lastrowid
+
+    def fetchone(self) -> sqlite3.Row | None:
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self) -> list[sqlite3.Row]:
+        return self._rows
+
+
+class SharedDB:
+    """The audit log's connection for other users of the same file (the dispatcher):
+    each statement runs, and its rows are read, under the audit log's lock."""
+
+    def __init__(self, conn: sqlite3.Connection, lock: threading.RLock) -> None:
+        self._conn = conn
+        self._lock = lock
+
+    def execute(self, sql: str, params: tuple | list = ()) -> Rows:
+        with self._lock:
+            cur = self._conn.execute(sql, params)
+            return Rows(cur.fetchall(), cur.lastrowid)
+
+    def executescript(self, script: str) -> None:
+        with self._lock:
+            self._conn.executescript(script)
+
+
 class AuditLog:
     def __init__(self, path: Path | str) -> None:
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self._db = sqlite3.connect(self.path, timeout=BUSY_TIMEOUT_S, check_same_thread=False,
+                                   isolation_level=None)
         self._db.row_factory = sqlite3.Row
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self.db = SharedDB(self._db, self._lock)
+        self._nonce_pruned = 0.0
         with self._lock:
             if self.path != ":memory:":
                 self._db.execute("PRAGMA journal_mode=WAL")
@@ -89,8 +139,13 @@ class AuditLog:
         """Record a nonce; False if it was seen before (a replay)."""
         now = int(time.time() if ts is None else ts)
         with self._lock:
-            # Nonces older than the replay window can't be replayed anyway.
-            self._db.execute("DELETE FROM nonces WHERE ts < ?", (now - 600,))
+            if now - self._nonce_pruned >= NONCE_PRUNE_EVERY_S:
+                self._nonce_pruned = now
+                try:
+                    self._db.execute("DELETE FROM nonces WHERE ts < ?", (now - NONCE_KEEP_S,))
+                except sqlite3.OperationalError as exc:
+                    # Housekeeping only: the INSERT below is the replay check.
+                    log.warning("nonce cleanup skipped: %s", exc)
             try:
                 self._db.execute("INSERT INTO nonces (nonce, ts) VALUES (?, ?)", (nonce, now))
             except sqlite3.IntegrityError:
