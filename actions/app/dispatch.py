@@ -372,11 +372,8 @@ class Dispatcher:
         self.sleep = sleep
         self.tz = ZoneInfo(self.cfg.tz)
         self._lock = threading.RLock()
-        self._db = sqlite3.connect(audit.path, check_same_thread=False, isolation_level=None)
-        self._db.row_factory = sqlite3.Row
-        if audit.path != ":memory:":
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA busy_timeout=10000")
+        # The audit log's own connection and lock (one writer in the process, see audit.py).
+        self._db = audit.db
         self._db.executescript(SCHEMA)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
