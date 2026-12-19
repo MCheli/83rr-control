@@ -40,10 +40,15 @@ _RULES: list[tuple[re.Pattern[str], str]] = [
     # PEM private keys, whole block (or the rest of the line if the block is cut).
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
                 re.S), f"-----BEGIN PRIVATE KEY----- {REDACTED}"),
-    # Authorization headers and bearer/basic tokens.
-    (re.compile(r"(?i)\b(authorization\s*[:=]\s*)(\"?)(bearer|basic|token)?\s*[^\s\",;]+"),
-     rf"\1\2\3 {REDACTED}"),
+    # Authorization headers, plain or as a JSON field, with any scheme word (Bearer, Basic,
+    # Token, ApiKey...): the scheme stays, the credential goes.
+    (re.compile(r"(?i)\b(authorization\"?\s*[:=]\s*)(\"?)((?:[A-Za-z][A-Za-z0-9_-]{0,19}\s+)?)"
+                r"[^\s\",;]+"),
+     rf"\1\2\3{REDACTED}"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {REDACTED}"),
+    # Cookie and Set-Cookie headers: every pair, so the whole value (to the end of the line).
+    (re.compile(r"(?i)\b((?:set-)?cookie\"?\s*[:=]\s*)(\"[^\"]*\"|[^\r\n]+)"),
+     rf"\1{REDACTED}"),
     # Credentials inside URLs: scheme://user:secret@host
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+@"), rf"\1{REDACTED}@"),
     # key=value / key: value / "key": "value" for secret-looking keys.

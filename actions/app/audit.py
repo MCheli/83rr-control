@@ -74,7 +74,25 @@ NONCE_PRUNE_EVERY_S = 60
 # Only another process (an operator's sqlite3 shell, a copy) can hold the file lock.
 BUSY_TIMEOUT_S = 30.0
 
+PARAMS_MAX = 2000
+PARAM_VALUE_MAX = 200
+
 log = logging.getLogger("actions.audit")
+
+
+def _params_json(params: dict) -> str:
+    """`params` as JSON of at most PARAMS_MAX characters that still parses: long values are
+    cut one by one (a cut through the middle of the text would leave a row no reader can load)."""
+    text = json.dumps(params, sort_keys=True, default=str)
+    if len(text) <= PARAMS_MAX:
+        return text
+    short = {}
+    for key, value in params.items():
+        as_text = value if isinstance(value, str) else json.dumps(value, default=str)
+        short[str(key)[:60]] = value if len(as_text) <= PARAM_VALUE_MAX else (
+            as_text[:PARAM_VALUE_MAX] + "…")
+    text = json.dumps(short, sort_keys=True, default=str)
+    return text if len(text) <= PARAMS_MAX else json.dumps({"truncated": True})
 
 
 def _iso(ts: float | None = None) -> str:
@@ -160,7 +178,7 @@ class AuditLog:
                 " finished_at, agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     _iso(), user[:200], app[:100], action[:50],
-                    json.dumps(params, sort_keys=True)[:2000], reason[:500], result,
+                    _params_json(params), reason[:500], result,
                     detail[:2000], None if result == "pending" else _iso(), agent[:50],
                 ),
             )
@@ -229,7 +247,7 @@ class AuditLog:
                 cur = self._db.execute(
                     "INSERT INTO audit (at, user, app, action, params, reason, result, detail,"
                     " finished_at) VALUES (?, ?, 'alerts', 'alert-triage', ?, ?, 'ok', ?, ?)",
-                    (at, user[:200], json.dumps(params, sort_keys=True)[:2000], reason[:500],
+                    (at, user[:200], _params_json(params), reason[:500],
                      detail[:2000], at),
                 )
                 aid = int(cur.lastrowid)
@@ -310,7 +328,13 @@ def _triage(row: sqlite3.Row, hist: list[sqlite3.Row]) -> dict:
 
 
 def _row(row: sqlite3.Row) -> dict:
-    params = json.loads(row["params"] or "{}")
+    try:
+        params = json.loads(row["params"] or "{}")
+    except ValueError:
+        # A row written before params were cut value by value: one bad row never hides the log.
+        params = {"unreadable": (row["params"] or "")[:PARAM_VALUE_MAX]}
+    if not isinstance(params, dict):
+        params = {"value": params}
     if row["reason"]:
         params = {**params, "reason": row["reason"]}
     return {

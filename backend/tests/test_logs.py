@@ -52,6 +52,11 @@ def os_logs(seen):
     ("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----",
      "b3BlbnNzaC1rZXk"),
     ("xoxb-1234567890-abcdefghij", "xoxb-1234567890"),
+    ("Authorization: ApiKey zz-11223344", "zz-11223344"),
+    ('{"authorization": "Token zz-55667788", "path": "/x"}', "zz-55667788"),
+    ("Cookie: theme=dark; sid=zz99aa88bb77", "zz99aa88bb77"),
+    ("Set-Cookie: sid=zz11cc22dd33; Path=/; HttpOnly", "zz11cc22dd33"),
+    ('{"cookie": "a=1; sid=zz44ee55ff66", "status": 200}', "zz44ee55ff66"),
 ])
 def test_redact_removes_secrets(text, leak):
     out = logs.redact(text)
