@@ -305,6 +305,17 @@ def test_health_timeout_recorded():
     assert row["result"] == "error" and "timed out" in row["detail"]
 
 
+def test_long_params_stay_readable():
+    audit = AuditLog(":memory:")
+    aid = audit.record(USER, "unifi", "unifi-preview", {"id": "x" * 5000, "operation": "update"},
+                       "", "refused", "too long")
+    row = audit.get(aid)
+    assert row["params"]["operation"] == "update" and len(row["params"]["id"]) < 300
+    # A row cut mid-JSON by an older version is still listed.
+    audit.db.execute("UPDATE audit SET params = ? WHERE id = ?", ('{"id": "xxxx', aid))
+    assert audit.recent(5)[0]["params"] == {"unreadable": '{"id": "xxxx'}
+
+
 def test_api_error_recorded():
     _, kube, audit, engine = make()
     kube.fail_patch = True
