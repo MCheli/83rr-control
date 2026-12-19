@@ -35,16 +35,22 @@ _NAME = re.compile(r"^[A-Za-z0-9_.@/:-]{1,200}$")
 _UNIT_MINUTES = {"m": 1, "h": 60, "d": 1440}
 
 REDACTED = "[REDACTED]"
+_AUTH_SCHEMES = "bearer|basic|token|apikey|api-key"
 # (pattern, replacement): keep the key or scheme so a reader still sees what it was.
 _RULES: list[tuple[re.Pattern[str], str]] = [
     # PEM private keys, whole block (or the rest of the line if the block is cut).
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)",
                 re.S), f"-----BEGIN PRIVATE KEY----- {REDACTED}"),
-    # Authorization headers, plain or as a JSON field, with any scheme word (Bearer, Basic,
-    # Token, ApiKey...): the scheme stays, the credential goes.
-    (re.compile(r"(?i)\b(authorization\"?\s*[:=]\s*)(\"?)((?:[A-Za-z][A-Za-z0-9_-]{0,19}\s+)?)"
-                r"[^\s\",;]+"),
-     rf"\1\2\3{REDACTED}"),
+    # Authorization headers, plain or as a JSON field. A known one-word scheme (Bearer, Basic,
+    # Token, ApiKey) stays and its credential goes. Anything else (a bare credential, Digest,
+    # a signature with several parts, an unknown scheme) goes whole: the quoted value, or the
+    # rest of the line, since nothing says which word is the credential.
+    (re.compile(rf"(?i)\b(authorization\"?\s*[:=]\s*\"?(?:{_AUTH_SCHEMES})[ \t]+)[^\s\",;]+"),
+     rf"\1{REDACTED}"),
+    (re.compile(rf"(?i)\b(authorization\"?\s*[:=])"
+                rf"(?!\s*\"?(?:{_AUTH_SCHEMES})[ \t]+{re.escape(REDACTED)})"
+                rf"(\s*)(\"[^\"]*\"|[^\r\n]+)"),
+     rf"\1\2{REDACTED}"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {REDACTED}"),
     # Cookie and Set-Cookie headers: every pair, so the whole value (to the end of the line).
     (re.compile(r"(?i)\b((?:set-)?cookie\"?\s*[:=]\s*)(\"[^\"]*\"|[^\r\n]+)"),
