@@ -27,7 +27,10 @@ RUN --mount=from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f
 # ---- Stage 3: runtime (no compiler, no curl; runs with a read-only root fs) ----
 # Same tag and digest as python-deps; bump them together.
 FROM python:3.11.18-slim@sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf AS runtime
-ENV PYTHONDONTWRITEBYTECODE=1 \
+# Two malloc arenas: glibc otherwise keeps one per thread ever running at once, and after a
+# burst of threads RSS ratchets up and stays (OOMKilled Dec 22); see backend/tests/test_image_memory.py.
+ENV MALLOC_ARENA_MAX=2 \
+    PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PATH=/opt/venv/bin:$PATH \
     CONTROL_STATIC_DIR=/app/static
