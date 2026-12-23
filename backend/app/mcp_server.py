@@ -326,7 +326,10 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
             s = await anyio.to_thread.run_sync(issues.session_state)
             if not s["available"]:
                 return {"available": False, "error": s["error"]}
-            return {"available": True, "link": f"{ISSUES_SITE}/sessions/checks",
+            # stale: session-dispatch is slow or failing, these are the last known steps.
+            fresh = {"stale": True, "error": s["error"], "as_of": s["as_of"]} if s.get(
+                "stale") else {"stale": False}
+            return {"available": True, **fresh, "link": f"{ISSUES_SITE}/sessions/checks",
                     **session_checks.permission_checks(s["state"])}
 
         server.add_tool(control_issues, annotations=READ, description=(
@@ -356,7 +359,9 @@ def build_server(dashboard: Dashboard, data: DataBoard, actions: ActionsClient,
             "permissions, failed, not run), ok, allowed, exit, result, error (the output when it "
             "didn't pass), last_run_at, last_passed_at and failing_since. failing: the ids that "
             "didn't pass. recent_runs: the last 14 runs, newest first. running_now: a run in "
-            "progress. available=false with error when session-dispatch doesn't answer. "
+            "progress. stale=true (with error and as_of) when session-dispatch is slow or failing "
+            "and these are the last known steps; available=false with error when it doesn't "
+            "answer and nothing is cached. "
             "Read-only."))
 
     if ntfy is not None:

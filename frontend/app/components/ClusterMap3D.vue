@@ -122,6 +122,7 @@ const info = computed(() => {
 const agoIso = (iso: string | null | undefined) => ago(iso, infoNow.value)
 // The agents layer (utils/map3dAgents.ts): its sessions as the last poll saw them, and the drone picked (its panel).
 const agentsData = shallowRef<Agent[]>([])
+const agentsNote = ref('')
 const agentSel = ref<string | null>(null)
 const placeCss = (p: string) => `rgb(${(PLACE_RGB[p] ?? PLACE_RGB['mac-mini']).map((v) => Math.round(v * 255)).join(' ')})`
 
@@ -1563,7 +1564,11 @@ onMounted(() => {
     privacy: () => !!props.privacy,
     selectedAgent: () => agentSel.value,
     hoveredAgent: () => hoverAgent,
-    onAgents: (a) => (agentsData.value = a),
+    onAgents: (a, available, stale) => {
+      agentsData.value = a
+      // Never show old or missing sessions as current (#559).
+      agentsNote.value = !available ? 'session-dispatch not answering' : stale ? 'last known, session-dispatch slow' : ''
+    },
   })
   layers.setVisible(layerShow.value.host, layerShow.value.net, layerShow.value.agents)
   if (calm || props.walk) touring.value = false
@@ -1834,7 +1839,7 @@ defineExpose({ resetView, toggleTour })
         <span><i style="color: #ffc24a">┃</i>beam = not ready or failing</span>
         <span><i style="color: #ffc24a">◆</i>alerts naming it, 24 h<template v-if="alertTotal"> ({{ alertTotal }})</template></span>
         <span><i style="color: #4db8ff">⬡</i>blue floor + ripple = namespace shown</span>
-        <span v-if="layerShow.agents"><i style="color: #4db8ff">✣</i>drone = a Claude Code session ({{ agentsData.length }})</span>
+        <span v-if="layerShow.agents"><i style="color: #4db8ff">✣</i>drone = a Claude Code session ({{ agentsData.length }})<template v-if="agentsNote"> · <b style="color: #ffc24a">{{ agentsNote }}</b></template></span>
         <span><i style="color: #ff6b5a">✷</i>pulsing building = failing</span>
       </div>
     </div>

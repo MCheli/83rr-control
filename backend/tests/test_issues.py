@@ -207,7 +207,9 @@ def test_board_everything_has_the_session_banner_with_since_and_masks():
         "shown_on": "Sessions page banner",
     }
     assert e["count"] == len(e["issues"]) == e["bad"] + e["warn"]
-    assert e["sessions_source"] == {"available": True, "error": None}
+    assert e["sessions_source"] == {"available": True, "stale": False, "error": None,
+                                    "as_of": None}
+    assert "sessions_source" not in {i["key"] for i in e["issues"]}
     assert "panel_warnings" in e and isinstance(e["panel_errors"], dict)
     assert GH not in json.dumps(board.session_state())
     c = board.counts()
@@ -225,5 +227,12 @@ def test_board_without_session_dispatch_still_reports_health():
     e = app.state.issues.everything(include_panels=False)
     assert e["sessions_source"]["available"] is False
     assert "ConnectError" in e["sessions_source"]["error"]
-    assert all(i["area"] == "health" for i in e["issues"])
+    # Missing session data is never shown as all clear: one warning says it can't be checked.
+    assert [i for i in e["issues"] if i["area"] != "health"] == [{
+        "area": "sessions", "key": "sessions_source", "severity": "warn",
+        "title": "Session data unavailable",
+        "detail": "session-dispatch unavailable: ConnectError. The session banners can't be "
+                  "checked.",
+        "since": None, "link": "https://server.ops.markcheli.com/sessions",
+        "shown_on": "Sessions page"}]
     assert "panel_warnings" not in e

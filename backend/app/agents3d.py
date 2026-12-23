@@ -40,10 +40,12 @@ from zoneinfo import ZoneInfo
 import httpx
 from fastapi import Request
 
-from .cache import SourceCache
+from .cache import WAIT_S, SourceCache
 from .sessions_api import DETAIL_TIMEOUT, SESSION_NAME, SessionsClient, mask
 
 TTL_S = 5.0
+# After a failed /api/state call, wait this long before calling session-dispatch again (#559).
+RETRY_S = 30.0
 CAP = 48
 # Finished sessions on the landing pad at most (the newest; the map shows "+N" past its spots).
 LANDED_CAP = 24
@@ -506,7 +508,7 @@ class Agents3D:
         self.client = client
         self.namespaces = namespaces
         self.clock = clock
-        self.cache = SourceCache(ttl, clock=clock)
+        self.cache = SourceCache(ttl, clock=clock, retry_after=RETRY_S, wait=WAIT_S)
         self.activity = activity or Activity(client, clock=clock)
 
     def _fetch(self) -> Any:
@@ -517,8 +519,14 @@ class Agents3D:
 
     def agents3d(self) -> dict:
         res = self.cache.get("agents.state", self._fetch)
-        if not res.ok:
+        if res.data is None:
             return {"available": False, "agents": []}
+        # Slow or down: the last good drones, said to be stale (with when they were read).
+        stale = {"stale": False} if res.ok else {
+            "stale": True,
+            "as_of": datetime.fromtimestamp(res.data_at or 0, ZoneInfo("UTC")).isoformat(
+                timespec="seconds"),
+        }
         try:
             ns = set(self.namespaces())
         except Exception:  # noqa: BLE001 - the namespace fallback is a nicety
@@ -535,7 +543,7 @@ class Agents3D:
         self.activity.schedule(active, {str(r["name"]) for r in rows}, blocked)
         extra = self.activity.snapshot()
         agents = agents_from_state(res.data, ns, self.clock(), extra)
-        return mask({"available": True, "agents": agents})
+        return mask({"available": True, **stale, "agents": agents})
 
 
 def namespaces_from(dashboard: Any) -> Callable[[], set[str]]:
