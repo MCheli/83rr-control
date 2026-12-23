@@ -287,7 +287,7 @@ export interface LayerOptions {
   selectedAgent?: () => string | null
   /** The drone under the mouse (a landed drone's name shows only then or when picked). */
   hoveredAgent?: () => string | null
-  onAgents?: (agents: Agent[], available: boolean) => void
+  onAgents?: (agents: Agent[], available: boolean, stale: boolean) => void
 }
 
 const ease = (cur: number, target: number, rate: number, dt: number) => cur + (target - cur) * (1 - Math.exp(-rate * dt))

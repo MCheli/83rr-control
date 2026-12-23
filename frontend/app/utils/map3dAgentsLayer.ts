@@ -240,7 +240,8 @@ export interface AgentsOptions {
   selected: () => string | null
   /** The drone under the mouse (a landed drone's name tag shows only then, or when picked). */
   hovered?: () => string | null
-  onData?: (agents: Agent[], available: boolean) => void
+  /** stale: the last known sessions, session-dispatch being slow or down (/api/agents3d's `stale`). */
+  onData?: (agents: Agent[], available: boolean, stale: boolean) => void
   px: { value: number }
 }
 
@@ -275,6 +276,7 @@ export class AgentsLayer {
   readonly group: any
   agents: Agent[] = []
   available = false
+  stale = false
   private T: any
   private opts: AgentsOptions
   private cap: number
@@ -483,15 +485,16 @@ export class AgentsLayer {
       d = r.ok ? await r.json() : null
     } catch {}
     if (this.disposed || !d) return
-    this.apply(Array.isArray(d.agents) ? d.agents : [], d.available !== false)
+    this.apply(Array.isArray(d.agents) ? d.agents : [], d.available !== false, d.stale === true)
   }
 
   /** New data (also for tests and screenshot scripts through window.__map3dAgents). */
-  apply(list: Agent[], available = true) {
+  apply(list: Agent[], available = true, stale = false) {
     const all = list.filter((a) => a && typeof a.name === 'string')
     const agents = all.slice(0, this.cap)
     this.agents = agents
     this.available = available
+    this.stale = stale
     // Beams for the tool calls since the last poll (unless one just went), then remember the counts.
     for (const name of toolBursts(this.toolsSeen, agents)) {
       const i = this.slots.indexOf(name)
@@ -537,7 +540,7 @@ export class AgentsLayer {
     }
     this.layout(prev)
     this.setPadCaption()
-    this.opts.onData?.(this.agents, available)
+    this.opts.onData?.(this.agents, available, stale)
   }
 
   /**
@@ -570,7 +573,7 @@ export class AgentsLayer {
     this.pad = slab ? padLayout(slab, this.opts.lite) : null
     this.placePad()
     // The pad's spots may have changed: hand them out again.
-    if (this.agents.length) this.apply(this.agents, this.available)
+    if (this.agents.length) this.apply(this.agents, this.available, this.stale)
     else this.layout(this.slots)
   }
 

@@ -25,12 +25,19 @@ from typing import Any
 import httpx
 
 from . import session_checks
+from .cache import REFRESHING, WAIT_S, SourceCache
 
 log = logging.getLogger(__name__)
 
 SITE = os.environ.get("CONTROL_SITE_URL", "https://server.ops.markcheli.com").rstrip("/")
 SESSIONS_TIMEOUT = 6.0
 SESSIONS_TTL = 20.0
+# After a failed /api/state call, wait this long before calling session-dispatch again (#559).
+SESSIONS_RETRY = 30.0
+
+
+class SessionsUnavailable(Exception):
+    """session-dispatch didn't give a usable /api/state; str() is the page's wording."""
 
 
 def pct(n: float) -> str:
@@ -289,7 +296,10 @@ class IssueBoard:
         self.incidents = incidents
         self.sessions_client = sessions_client
         self.clock = clock
-        self._sessions: tuple[float, dict] | None = None
+        # One /api/state call at a time; while it runs (or after a failure) callers get the
+        # last good state marked stale instead of waiting (cache.py, #559).
+        self.cache = SourceCache(SESSIONS_TTL, clock=lambda: self.clock(),
+                                 retry_after=SESSIONS_RETRY, wait=WAIT_S)
 
     def _incidents(self) -> list[dict]:
         if self.incidents is None:
@@ -317,38 +327,54 @@ class IssueBoard:
         issues = health_issues(summary, host, incidents, self.clock(), apps, pods)
         return {"generated_at": summary.get("generated_at"), **verdict(issues), "issues": issues}
 
-    def session_state(self) -> dict:
-        """session-dispatch's state (masked, cached ~20 s): {available, state|error}."""
+    def _fetch_state(self, client) -> dict:
         from .sessions_api import mask  # sessions_api imports session_checks, not this module
 
-        now = self.clock()
-        if self._sessions and now - self._sessions[0] < SESSIONS_TTL:
-            return self._sessions[1]
-        client = self.sessions_client() if self.sessions_client else None
-        if client is None:
-            return {"available": False, "error": "session-dispatch not configured"}
         try:
             status, data = client.call("GET", "/api/state", timeout=SESSIONS_TIMEOUT)
         except httpx.HTTPError as exc:
-            out = {"available": False, "error": f"session-dispatch unavailable: "
-                                                f"{type(exc).__name__}"}
+            raise SessionsUnavailable(
+                f"session-dispatch unavailable: {type(exc).__name__}") from exc
+        if status != 200 or not isinstance(data, dict):
+            raise SessionsUnavailable(f"session-dispatch answered HTTP {status}")
+        return mask(data)
+
+    def session_state(self) -> dict:
+        """session-dispatch's state (masked, cached ~20 s): {available, stale, state|error}.
+
+        stale: the last good state, because session-dispatch is slow or failing right now
+        (error says which, as_of when that state was read). Never waits for a slow call.
+        """
+        client = self.sessions_client() if self.sessions_client else None
+        if client is None:
+            return {"available": False, "error": "session-dispatch not configured"}
+        res = self.cache.get("sessions.state", lambda: self._fetch_state(client))
+        if res.ok:
+            return {"available": True, "stale": False, "state": res.data}
+        prefix = f"{SessionsUnavailable.__name__}: "
+        error = res.error or "session-dispatch unavailable"
+        if error == REFRESHING:
+            error = "session-dispatch is slow to answer (a call is still running)"
+        elif error.startswith(prefix):
+            error = error[len(prefix):]
         else:
-            out = ({"available": True, "state": mask(data)} if status == 200 and
-                   isinstance(data, dict) else
-                   {"available": False, "error": f"session-dispatch answered HTTP {status}"})
-        self._sessions = (now, out)
-        return out
+            error = f"session-dispatch unavailable: {error}"
+        if res.data is None:
+            return {"available": False, "error": error}
+        return {"available": True, "stale": True, "error": error,
+                "as_of": _iso(res.data_at), "state": res.data}
 
     def sessions(self) -> dict:
         s = self.session_state()
         if not s["available"]:
-            return {"available": False, "error": s["error"], "problems": []}
+            return {"available": False, "stale": False, "error": s["error"], "problems": []}
         state = s["state"]
         probs = session_checks.problems(state)
         for p in probs:
             if p["key"] == "permissions":
                 p["since"] = session_checks.failing_since(state)
-        return {"available": True, "problems": probs}
+        return {"available": True, "stale": s["stale"], "error": s.get("error"),
+                "as_of": s.get("as_of"), "problems": probs}
 
     def panels(self) -> tuple[list[dict], dict]:
         now = self.clock()
@@ -383,6 +409,17 @@ class IssueBoard:
                         "detail": f"{p['text']} {p['fix']}".strip(), "to": p["to"],
                         "since": p.get("since")}, "sessions", "Sessions page banner")
                   for p in sess["problems"]]
+        if sess["stale"] or not sess["available"]:
+            # Old or missing session data is never shown as all clear.
+            items.append(_mcp({
+                "key": "sessions_source", "tone": "warn",
+                "text": ("Session data is stale" if sess["stale"]
+                         else "Session data unavailable"),
+                "detail": (f"{sess['error']}. The session banners are from the last answer "
+                           f"({sess['as_of']})." if sess["stale"]
+                           else f"{sess['error']}. The session banners can't be checked."),
+                "to": "/sessions", "since": sess.get("as_of"),
+            }, "sessions", "Sessions page"))
         items.sort(key=lambda i: 0 if i["severity"] == "bad" else 1)
         out = {
             "count": len(items),
@@ -390,7 +427,8 @@ class IssueBoard:
             "warn": sum(1 for i in items if i["severity"] == "warn"),
             "pill": {"level": health["level"], "headline": health["headline"]},
             "issues": items,
-            "sessions_source": {"available": sess["available"], "error": sess.get("error")},
+            "sessions_source": {"available": sess["available"], "stale": sess["stale"],
+                                "error": sess.get("error"), "as_of": sess.get("as_of")},
         }
         if include_panels:
             panels, errors = self.panels()
@@ -404,7 +442,8 @@ class IssueBoard:
         return {"count": e["count"], "bad": e["bad"], "warn": e["warn"],
                 "headline": e["pill"]["headline"],
                 "titles": [i["title"] for i in e["issues"]],
-                "sessions_available": e["sessions_source"]["available"]}
+                "sessions_available": e["sessions_source"]["available"],
+                "sessions_stale": e["sessions_source"]["stale"]}
 
 
 def _mcp(i: dict, area: str, shown_on: str) -> dict:

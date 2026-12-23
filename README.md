@@ -515,7 +515,12 @@ browser ──▶ NodePort 30220 ──▶ control-page pod (FastAPI, uvicorn, u
 - `backend/app/sources.py`: one reader per source; raises on failure.
 - `backend/app/cache.py`: per-source TTL cache. A failing source becomes
   `"available": false` with the error (or the last good data marked
-  `"stale": true`); it never takes the page down.
+  `"stale": true`); it never takes the page down. One refresh per source at
+  a time, in its own thread. For session-dispatch (`/api/agents3d`, the
+  connector's session banners) callers wait at most 0.3 s for it, then get
+  the last good data marked stale (or `available: false` on a cold start),
+  and a failure is kept 30 s before session-dispatch is called again, so a
+  slow session-dispatch never ties up the worker threads (#559).
 - `backend/app/views.py`: pure transforms from raw JSON to API payloads.
 - `backend/app/dashboard.py`: combines them; `backend/app/main.py`: routes,
   and serves the generated Nuxt site.
@@ -571,7 +576,7 @@ carries a `source` (or `sources`) block: `{available, stale, error, fetched_at}`
 | `/api/host3d` | the 3D map's host layer: `cpu {count, cores: [busy 0..1 per core], busy, temp_c, load1}`, `memory {total, apps, cache, free, available}_bytes`, `nic {rx,tx}_bytes_per_s`, `disks [{mount, used_percent, device, read/write_bytes_per_s}]`, `raid`, `ups`, `edac`, `uptime_seconds`; cached ~10 s |
 | `/api/net3d` | the network layer: `routes [{host, namespace \| lan, requests_per_min}]` (measured over `rate_window_minutes`, null when OpenSearch is down; `routes_measured`), `links [{kind app\|ns\|lan, from {namespace, uids, internet}, to {namespace, uids, whole} \| {lan}, ports, policies}]` from the NetworkPolicies (`sources.policies.from` live or snapshot), `lan [{id, name, cidr}]`, `pod_to_pod_flows: false`; cached ~60 s |
 | `/api/logs3d` | the building antennas: `{measured, window_minutes: 15, pods: [{namespace, pod, lines, warnings, errors, lines_per_min}]}`, one OpenSearch terms aggregation on `k8s_namespace` / `k8s_pod` over `logs-homelab-*`. Counts only, never a log line; `measured: false` with no pods when OpenSearch is down (the error text stays in the server log). Polled every 60 s by the 3D view, only while it is drawing; cached ~60 s |
-| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`, and `about` (one line of at most 140 characters on what it is working on: the first sentence of its task, no file paths, masked; hidden on screen in privacy mode). Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, more of the prompt than that one line, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus the ones that finished (finished, resolved, stopped, ended) today, local day in `CONTROL_TZ` (America/New_York), by last activity else start; at most 48, every live one first, then at most 24 finished ones, newest first; no `perm-check-*`. It can only list what session-dispatch's `/api/state` still lists; `available: false` with no agents (200) when session-dispatch is down; cached ~5 s |
+| `/api/agents3d` | the agents layer: `{available, agents: [{name, phase running\|waiting\|blocked\|resolved\|finished\|stopped\|ended, place mac-mini\|k3s\|cloud\|local, repo, app, model opus\|sonnet\|haiku\|fable\|local\|other, started_at}]}` plus, once the activity worker has read them, `last_at`, `tool_calls`, `recent_tools` (tool calls a minute), `tokens` (input + output), `denied`, `errors`, and `about` (one line of at most 140 characters on what it is working on: the first sentence of its task, no file paths, masked; hidden on screen in privacy mode). Public on the LAN like the rest of the read API, so it is deliberately minimal: the repo's folder name, never workdir paths, more of the prompt than that one line, reports, task ids, branches, tool names or logs (those stay behind sign-in in `/api/sessions`), credential masking on top. Live and blocked sessions plus the ones that finished (finished, resolved, stopped, ended) today, local day in `CONTROL_TZ` (America/New_York), by last activity else start; at most 48, every live one first, then at most 24 finished ones, newest first; no `perm-check-*`. It can only list what session-dispatch's `/api/state` still lists; `stale: false`, or `stale: true` with `as_of` (the last good list, drawn with a "last known" note on the map) while session-dispatch is slow or failing; `available: false` with no agents (200) when it is down with nothing cached yet; cached ~5 s, a failure kept 30 s |
 | `/api/metrics/series?metric=cpu\|memory\|disk_io\|net\|load\|pod_cpu\|pod_memory&range=1h\|6h\|24h\|7d[&app=NS]` | `{series: [{name, points: [[unix_ts, value]]}], unit, step}`; `pod_*` without `app` = top 10 namespaces, with `app` = that namespace's pods |
 | `/api/uptime` | Kuma monitors `{name, group, status up\|down\|pending\|maintenance\|paused, uptime_24h, uptime_30d, latency_ms, latency_avg_ms, latency: [[ts, ms]]}`, down first |
 | `/api/certs` | `{host, issuer, not_after, days_left, covers_host, error}`, soonest first |
@@ -933,8 +938,12 @@ the page itself stays LAN-only on server.ops.
   draws it (`issues.py`, `session_checks.py`): the status pill's issues
   (area `health`) and the Sessions page's "Broken" / "Needs a look" banners
   (area `sessions`), each with severity, title, detail, since, link and
-  where it shows; plus `panel_warnings`, what the other tabs colour red or
-  amber (monitors down, backups late, certificates near expiry, findings,
+  where it shows. While session-dispatch is slow or failing the session
+  banners are the last known ones, `sessions_source` says `stale: true`
+  (with `as_of` and the error), and a warning "Session data is stale" (or
+  "Session data unavailable" when nothing is cached) is added, so old or
+  missing session data never reads as all clear; plus `panel_warnings`,
+  what the other tabs colour red or amber (monitors down, backups late, certificates near expiry, findings,
   error spikes, firing alerts, sources not connected).
   `control_permission_checks` is the Permission checks page: the verdict,
   the latest run, each step (outcome, error text, last passed, failing
