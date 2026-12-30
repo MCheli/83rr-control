@@ -19,5 +19,7 @@ FROM gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8
 COPY --from=build /out/timelock /out/gocryptfs /usr/local/bin/
 # Runs as root on purpose: it mounts FUSE filesystems, sets chattr +i and mlocks
 # its memory. The Deployment makes it a privileged pod (see README.md).
+# nosemgrep: missing-user-entrypoint -- root is required (FUSE mounts, chattr +i, mlockall)
 ENTRYPOINT ["/usr/local/bin/timelock"]
+# nosemgrep: missing-user -- root is required (FUSE mounts, chattr +i, mlockall)
 CMD ["serve"]

@@ -105,10 +105,11 @@ func runWithSecret(args []string, lines ...[]byte) error {
 		return classify(err)
 	}
 	for _, l := range lines {
-		if _, err := stdin.Write(l); err != nil {
+		// the password, written to gocryptfs's stdin pipe (no shell; never user input)
+		if _, err := stdin.Write(l); err != nil { // nosemgrep: dangerous-command-write
 			break
 		}
-		if _, err := stdin.Write([]byte{'\n'}); err != nil {
+		if _, err := stdin.Write([]byte{'\n'}); err != nil { // nosemgrep: dangerous-command-write
 			break
 		}
 	}
@@ -205,8 +206,8 @@ func MountVault(label, cipherDir, conf, mountpoint string, k *Key) (*Mount, erro
 		stdin.Close()
 		return nil, classify(err)
 	}
-	_, _ = stdin.Write(k.Bytes())
-	_, _ = stdin.Write([]byte{'\n'})
+	_, _ = stdin.Write(k.Bytes()) // nosemgrep: dangerous-command-write -- the password on gocryptfs's stdin, no shell
+	_, _ = stdin.Write([]byte{'\n'}) // nosemgrep: dangerous-command-write
 	stdin.Close()
 	m := &Mount{Label: label, Mountpoint: mountpoint, staging: staging, cmd: cmd, exited: make(chan struct{})}
 	var waitErr error
