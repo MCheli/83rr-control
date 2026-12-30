@@ -33,3 +33,4 @@ jobs:
       images: |
         ghcr.io/mcheli/83rr-control:latest
         ghcr.io/mcheli/83rr-control-actions:latest
+        ghcr.io/mcheli/83rr-timelock:latest

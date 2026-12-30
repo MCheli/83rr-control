@@ -21,6 +21,7 @@ from .dashboard import Dashboard
 from .data import DataBoard
 from .incidents import IncidentBoard
 from .issues import IssueBoard
+from .lock import register as register_lock
 from .mcp_server import mount as mount_mcp
 from .network import NetBoard, network_router
 from .routes_data import data_router
@@ -111,6 +112,9 @@ def create_app(dashboard: Dashboard | None = None, data: DataBoard | None = None
 
     # Google sign-in + the session-protected actions API (auth.py, actions_api.py).
     register_auth(app)
+
+    # lock.ops.markcheli.com: the time-locked folders' page and its sign-in handoff (lock.py).
+    register_lock(app)
 
     # The Sessions section: session-dispatch's status API, signed-in only (sessions_api.py).
     register_sessions(app)
