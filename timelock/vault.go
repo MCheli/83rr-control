@@ -206,7 +206,7 @@ func MountVault(label, cipherDir, conf, mountpoint string, k *Key) (*Mount, erro
 		stdin.Close()
 		return nil, classify(err)
 	}
-	_, _ = stdin.Write(k.Bytes()) // nosemgrep: dangerous-command-write -- the password on gocryptfs's stdin, no shell
+	_, _ = stdin.Write(k.Bytes())    // nosemgrep: dangerous-command-write -- the password on gocryptfs's stdin, no shell
 	_, _ = stdin.Write([]byte{'\n'}) // nosemgrep: dangerous-command-write
 	stdin.Close()
 	m := &Mount{Label: label, Mountpoint: mountpoint, staging: staging, cmd: cmd, exited: make(chan struct{})}
