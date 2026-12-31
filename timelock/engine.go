@@ -421,6 +421,9 @@ func (e *Engine) testCorrupt(cipher *os.File) {
 	if !e.test {
 		return
 	}
+	if info, err := cipher.Stat(); err != nil || info.Size() == 0 {
+		return // nothing to flip in an empty file: the next copy
+	}
 	if err := os.Remove(e.p("test-corrupt-once")); err != nil {
 		return
 	}
