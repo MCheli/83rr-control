@@ -1,5 +1,2 @@
 *
-!go.mod
-!go.sum
-!*.go
-*_test.go
+!dist/

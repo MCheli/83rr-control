@@ -216,11 +216,14 @@ per 15-20 hours in; a quiet night is the best time.
 
 ## Tests
 
+Image: `./build-dist.sh` builds `dist/` (static binary + the checksummed
+gocryptfs release), then `docker build timelock` (distroless static only).
+
 `go test ./...` (drand checks run online; `TIMELOCK_OFFLINE=1` skips them;
 `TIMELOCK_GOCRYPTFS=/path/to/gocryptfs` runs the re-key tests). The end-to-end
 proofs (kill loops, streaming, library-app behaviour) were run on throwaway folders on the R630
 on 2026-12-30; see the PR that added this folder.
 
-Versions (checked at the source 2026-12-30): Go 1.27.5, gocryptfs v2.7.0
-(release asset sha256 `3e2e2a52…8dcf`), tlock v1.2.0, drand v2.1.10, base
-images pinned by digest in the `Dockerfile`.
+Versions (checked at the source 2026-12-30): Go 1.27.5 (go.mod), gocryptfs
+v2.7.0 (release asset sha256 `3e2e2a52…8dcf`, in `build-dist.sh`), tlock v1.2.0,
+drand v2.1.10, distroless static-debian13 pinned by digest in the `Dockerfile`.
