@@ -24,6 +24,41 @@ func writeRandom(t *testing.T, p string, n int) []byte {
 	return b
 }
 
+// diskDir: a temporary folder on a filesystem whose page cache can be dropped
+// (not tmpfs, where FADV_DONTNEED keeps the pages and the mover rightly halts):
+// the test temp dir, else one beside the checkout.
+func diskDir(t *testing.T) string {
+	t.Helper()
+	for _, base := range []string{"", "."} {
+		var d string
+		if base == "" {
+			d = t.TempDir()
+		} else {
+			var err error
+			if d, err = os.MkdirTemp(base, ".test-disk-"); err != nil {
+				continue
+			}
+			t.Cleanup(func() { os.RemoveAll(d) })
+		}
+		p := filepath.Join(d, ".probe")
+		if os.WriteFile(p, make([]byte, 1<<20), 0o600) != nil {
+			continue
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		err = evict(int(f.Fd()), 1<<20)
+		f.Close()
+		os.Remove(p)
+		if err == nil {
+			return d
+		}
+	}
+	t.Skip("no folder here whose page cache can be dropped")
+	return ""
+}
+
 // testMover: a mover over two plain folders (no vault: the destination itself is
 // synced, evicted and read back).
 func testMover(t *testing.T) (*mover, *migration, string, string) {
@@ -33,11 +68,15 @@ func testMover(t *testing.T) (*mover, *migration, string, string) {
 	m := &migration{stop: make(chan struct{}), done: make(chan struct{}), dir: state}
 	m.run.Folders = []FolderRun{{Label: "A"}}
 	mv := &mover{m: m, e: e, stateDir: state, mounted: func() bool { return true }}
-	return mv, m, t.TempDir(), t.TempDir()
+	base := diskDir(t)
+	src, dst := filepath.Join(base, "src"), filepath.Join(base, "dst")
+	os.Mkdir(src, 0o755)
+	os.Mkdir(dst, 0o755)
+	return mv, m, src, dst
 }
 
 func TestEvictProvesPagesAreGone(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "f")
+	p := filepath.Join(diskDir(t), "f")
 	writeRandom(t, p, 3<<20)
 	f, _ := os.Open(p)
 	defer f.Close()
