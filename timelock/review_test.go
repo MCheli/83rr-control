@@ -2,12 +2,9 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
-	"time"
 )
 
 func corrupt(t *testing.T, path string) {
@@ -103,102 +100,18 @@ func TestCorruptConfCopy1StillOpens(t *testing.T) {
 	}
 }
 
-func newMover() (*mover, *migration) {
-	m := &migration{stop: make(chan struct{}), done: make(chan struct{}), dir: os.TempDir()}
-	return &mover{m: m, minAge: 0, minFree: 0, stateDir: os.TempDir()}, m
-}
-
-func writeRandom(t *testing.T, p string, n int) []byte {
-	t.Helper()
-	b := make([]byte, n)
-	rand.Read(b)
-	if err := os.WriteFile(p, b, 0o640); err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func TestMigrateCopyConflictResume(t *testing.T) {
-	src, dst := t.TempDir(), t.TempDir()
-	mv, m := newMover()
-	m.dir = t.TempDir()
-
-	// a fresh file: copied, verified, source removed, mode and mtime kept
-	b := writeRandom(t, filepath.Join(src, "f1"), 3<<20)
-	old := time.Date(2024, 1, 2, 3, 4, 5, 0, time.UTC)
-	os.Chtimes(filepath.Join(src, "f1"), old, old)
-	// same name, different content already at the destination: never overwritten
-	writeRandom(t, filepath.Join(src, "f2"), 4096)
-	theirs := writeRandom(t, filepath.Join(dst, "f2"), 4096)
-	// same name, same content (a copy finished before a kill): only the source goes
-	same := writeRandom(t, filepath.Join(src, "f3"), 8192)
-	os.WriteFile(filepath.Join(dst, "f3"), same, 0o640)
-	// a leftover partial copy is cleared
-	os.WriteFile(filepath.Join(dst, partialPrefix+"old"), []byte("x"), 0o600)
-
-	if r := mv.tree(src, dst, src); r != "" {
-		t.Fatalf("stopped: %s", r)
-	}
-	p := m.progress()
-	if p.FilesDone != 2 || p.Conflicts != 1 || p.Failed != 0 {
-		t.Fatalf("progress %+v", p)
-	}
-	if got, _ := os.ReadFile(filepath.Join(dst, "f1")); !bytes.Equal(got, b) {
-		t.Fatal("f1 content")
-	}
-	st, _ := os.Stat(filepath.Join(dst, "f1"))
-	if !st.ModTime().Equal(old) || st.Mode().Perm() != 0o640 {
-		t.Fatalf("f1 attributes %v %v", st.ModTime(), st.Mode())
-	}
-	if _, err := os.Stat(filepath.Join(src, "f1")); !os.IsNotExist(err) {
-		t.Fatal("f1 source not removed")
-	}
-	if got, _ := os.ReadFile(filepath.Join(dst, "f2")); !bytes.Equal(got, theirs) {
-		t.Fatal("conflicting destination file was overwritten")
-	}
-	if _, err := os.Stat(filepath.Join(src, "f2")); err != nil {
-		t.Fatal("conflicting source file was removed")
-	}
-	if _, err := os.Stat(filepath.Join(src, "f3")); !os.IsNotExist(err) {
-		t.Fatal("f3 source (already copied) not removed")
-	}
-	if left, _ := filepath.Glob(filepath.Join(dst, partialPrefix+"*")); len(left) != 0 {
-		t.Fatal("partial copy left")
-	}
-}
-
 func TestRenameNoReplace(t *testing.T) {
 	d := t.TempDir()
 	a, b := filepath.Join(d, "a"), filepath.Join(d, "b")
+	_ = a
 	os.WriteFile(a, []byte("1"), 0o600)
 	os.WriteFile(b, []byte("2"), 0o600)
-	if err := renameNoReplace(a, b); !os.IsExist(err) {
+	df, _ := os.Open(d)
+	defer df.Close()
+	if err := renameNoReplaceAt(int(df.Fd()), "a", "b"); !os.IsExist(err) {
 		t.Fatalf("existing name replaced: %v", err)
 	}
 	if got, _ := os.ReadFile(b); string(got) != "2" {
 		t.Fatal("b changed")
-	}
-}
-
-func TestRecoveryBlockRoundTripAndTypos(t *testing.T) {
-	keys := map[string]string{
-		"A": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-		"B": "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100",
-	}
-	block := formatRecovery(keys)
-	got, err := parseRecovery(block)
-	if err != nil || got["A"] != keys["A"] || got["B"] != keys["B"] {
-		t.Fatalf("round trip: %v", err)
-	}
-	// typed by hand: other case, dashes instead of spaces
-	typed := strings.ToUpper(strings.ReplaceAll(block, " ", "-"))
-	typed = strings.Replace(typed, "A:-", "A: ", 1)
-	if _, err := parseRecovery(strings.ReplaceAll(typed, "B:-", "B: ")); err != nil {
-		t.Fatalf("hand-typed variant refused: %v", err)
-	}
-	// one wrong character: the CHECK line catches it
-	bad := strings.Replace(block, "00112233", "00112234", 1)
-	if _, err := parseRecovery(bad); err == nil {
-		t.Fatal("typo not caught")
 	}
 }

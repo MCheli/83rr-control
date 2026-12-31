@@ -186,13 +186,14 @@ def test_lock_service_down_is_502(env):
     assert r.status_code == 502 and "unavailable" in r.json()["error"]
 
 
-def test_recovery_routes_need_csrf_and_are_not_cached(env):
+def test_migration_pause_resume_need_csrf(env):
     server, lockc, google, tl, _ = env
     handoff(server, lockc, google)
-    assert lockc.post("/api/lock/recovery/reveal").status_code == 403
+    assert lockc.post("/api/lock/migration/pause").status_code == 403
+    assert lockc.post("/api/lock/migration/resume").status_code == 403
     csrf = lockc.get("/api/lock/me").json()["csrf_token"]
-    r = lockc.post("/api/lock/recovery/reveal", headers={"X-CSRF-Token": csrf})
+    r = lockc.post("/api/lock/migration/pause", headers={"X-CSRF-Token": csrf})
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
-    assert tl.calls[-1][:2] == ("POST", "/v1/recovery/reveal")
-    r = lockc.post("/api/lock/recovery/confirm", headers={"X-CSRF-Token": csrf})
-    assert tl.calls[-1][:2] == ("POST", "/v1/recovery/confirm")
+    assert tl.calls[-1][:3] == ("POST", "/v1/migration/pause", EMAIL)
+    lockc.post("/api/lock/migration/resume", headers={"X-CSRF-Token": csrf})
+    assert tl.calls[-1][:2] == ("POST", "/v1/migration/resume")

@@ -20,8 +20,8 @@ Sign-in handoff (no change in the Google console: Google only knows server.ops's
     POST /api/lock/start      {"confirm": true}  (X-CSRF-Token); the service checks the time itself
     POST /api/lock/end        End now               (X-CSRF-Token)
     POST /api/lock/settings   {"period_s", "session_s"} (X-CSRF-Token) from the next session on
-    POST /api/lock/recovery/reveal   setting up only: the optional recovery key, until confirmed
-    POST /api/lock/recovery/confirm  "I wrote it down": never shown again
+    POST /api/lock/migration/pause   pause the move into the vaults (X-CSRF-Token)
+    POST /api/lock/migration/resume  resume it after a pause (a stop at a problem needs the CLI)
     POST /auth/lock/logout
 
 Configuration: CONTROL_LOCK_HOST (default lock.ops.markcheli.com), TIMELOCK_URL (default the
@@ -288,17 +288,16 @@ def lock_end(request: Request):
     return _proxy(request, "POST", "/v1/session/end", sess["e"])
 
 
-@router.post("/api/lock/recovery/reveal")
-def lock_recovery_reveal(request: Request):
-    """Setting up only: the recovery key block, once, never cached or logged."""
+@router.post("/api/lock/migration/pause")
+def lock_migration_pause(request: Request):
     sess = require_lock_session(request, csrf=True)
-    return _proxy(request, "POST", "/v1/recovery/reveal", sess["e"])
+    return _proxy(request, "POST", "/v1/migration/pause", sess["e"])
 
 
-@router.post("/api/lock/recovery/confirm")
-def lock_recovery_confirm(request: Request):
+@router.post("/api/lock/migration/resume")
+def lock_migration_resume(request: Request):
     sess = require_lock_session(request, csrf=True)
-    return _proxy(request, "POST", "/v1/recovery/confirm", sess["e"])
+    return _proxy(request, "POST", "/v1/migration/resume", sess["e"])
 
 
 @router.post("/api/lock/settings")

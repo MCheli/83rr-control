@@ -34,6 +34,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/drand/tlock"
@@ -80,6 +81,9 @@ type Engine struct {
 	lastRelock  time.Time
 	stepHook    func(string) // tests: called at each named step of a sequence
 	mig         *migration
+	// shuttingDown: SIGTERM arrived. A vault mount lost now (a reboot or a pod
+	// stop can end gocryptfs at the same moment) is not a halt: the run resumes.
+	shuttingDown atomic.Bool
 }
 
 var ErrTooEarly = errors.New("too early")
@@ -103,7 +107,20 @@ func NewEngine(dir string) (*Engine, error) {
 		if v, err := strconv.Atoi(os.Getenv("TIMELOCK_TEST_STEP_PAUSE_MS")); err == nil && v > 0 {
 			pause = time.Duration(v) * time.Millisecond // widens each step so kill tests can land inside it
 		}
-		e.stepHook = func(s string) { logf("step %s", s); time.Sleep(pause) }
+		only := os.Getenv("TIMELOCK_TEST_STEP_PAUSE_ONLY") // e.g. "s-": pause only at those steps
+		e.stepHook = func(s string) {
+			logf("step %s", s)
+			if strings.HasPrefix(s, only) {
+				time.Sleep(pause)
+			}
+		}
+		// throwaway runs beside a real instance: their own staging folder and a fake sysfs
+		if v := os.Getenv("TIMELOCK_TEST_STAGING_ROOT"); v != "" {
+			stagingRoot = v
+		}
+		if v := os.Getenv("TIMELOCK_TEST_SYSFS_ROOT"); v != "" {
+			sysfsRoot = v
+		}
 		if v := os.Getenv("TIMELOCK_TEST_CLOCK_OFFSET"); v != "" {
 			if off, err := time.ParseDuration(v); err == nil {
 				e.clockOffset = off
@@ -207,8 +224,21 @@ func (e *Engine) Boot() {
 		e.events.Add("boot", "not_set_up")
 		return
 	}
+	st0 := loadState(e.dir)
 	for _, en := range e.cfg.Entries {
 		_ = detachAll(filepath.Join(stagingRoot, en.Label))
+		if st0.Switch[en.Label] == SwitchSwitching {
+			// a crash during an in-place folder's switch
+			if err := e.resolveSwitchLocked(en); err != nil {
+				logf("switch %s: %s", en.Label, safeErr(err))
+				e.haltMigration(HaltSwitch)
+				continue
+			}
+		}
+		// an in-place folder before its turn is the user's folder: never touched
+		if !e.entryReady(en, loadState(e.dir)) {
+			continue
+		}
 		if err := prepareMountpoint(en.Mountpoint); err != nil {
 			e.broken("mountpoint " + en.Label + ": " + safeErr(err))
 			return
@@ -245,8 +275,9 @@ func (e *Engine) Boot() {
 		}
 		e.phase = PhaseSettingUp
 		e.events.Add("boot", "setting_up")
+		// resume by itself after a restart, crash or power cut, unless paused or halted
 		st := loadState(e.dir)
-		if st.Migrating != "" && e.cfg.Approved {
+		if st.Migrating != "" && e.cfg.Approved && !st.Paused && st.Halted == "" {
 			e.startMigrationLocked(st.Migrating)
 		}
 	default:
@@ -311,32 +342,17 @@ func (e *Engine) mountWithSetupKey() error {
 	return e.mountAll(gdir, meta, k)
 }
 
+// mountAll mounts every ready entry's vault (an in-place folder before its turn
+// is left alone; switch.go mounts it at its turn).
 func (e *Engine) mountAll(gdir string, meta *Meta, k *Key) error {
 	var ms []*Mount
-	for _, en := range e.cfg.Entries {
-		var m *Mount
-		conf, _, err := genFile(gdir, meta, en.Label+".conf")
+	for _, en := range e.readyEntries() {
+		m, err := e.mountOne(gdir, meta, k, en)
 		if err != nil {
 			for _, x := range ms {
 				_ = x.Kill()
 			}
-			return fmt.Errorf("vault %s: %w", en.Label, err)
-		}
-		for try := 0; try < 3; try++ {
-			if err = prepareMountpoint(en.Mountpoint); err != nil {
-				continue
-			}
-			m, err = MountVault(en.Label, e.p("vaults", en.Label), conf, en.Mountpoint, k)
-			if err == nil {
-				break
-			}
-			time.Sleep(time.Second)
-		}
-		if err != nil {
-			for _, x := range ms {
-				_ = x.Kill()
-			}
-			return fmt.Errorf("vault %s: %w", en.Label, err)
+			return err
 		}
 		ms = append(ms, m)
 	}
@@ -347,6 +363,83 @@ func (e *Engine) mountAll(gdir string, meta *Meta, k *Key) error {
 	return nil
 }
 
+func (e *Engine) mountOne(gdir string, meta *Meta, k *Key, en Entry) (*Mount, error) {
+	conf, _, err := genFile(gdir, meta, en.Label+".conf")
+	if err != nil {
+		return nil, fmt.Errorf("vault %s: %w", en.Label, err)
+	}
+	var m *Mount
+	for try := 0; try < 3; try++ {
+		if err = prepareMountpoint(en.Mountpoint); err != nil {
+			continue
+		}
+		m, err = MountVault(en.Label, e.p("vaults", en.Label), conf, en.Mountpoint, k)
+		if err == nil {
+			return m, nil
+		}
+		time.Sleep(time.Second)
+	}
+	return nil, fmt.Errorf("vault %s: %w", en.Label, err)
+}
+
+// mountEntryLocked mounts one vault while setting up (its folder's turn came).
+func (e *Engine) mountEntryLocked(en Entry) error {
+	gdir, meta, err := e.readCurrent()
+	if err != nil {
+		return err
+	}
+	k, err := e.readSetupKey()
+	if err != nil {
+		return err
+	}
+	defer k.Destroy()
+	m, err := e.mountOne(gdir, meta, k, en)
+	if err != nil {
+		return err
+	}
+	e.mounts = append(e.mounts, m)
+	go e.watch(m)
+	return nil
+}
+
+// vaultSide: where a mounted vault's ciphertext is, and its control socket.
+func (e *Engine) vaultSide(label string) *vaultSide {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, m := range e.mounts {
+		if m.Label == label && m.ctlSock != "" {
+			return &vaultSide{cipherDir: e.p("vaults", label), sock: m.ctlSock}
+		}
+	}
+	return nil
+}
+
+// testCorrupt (test mode only): if <state>/test-corrupt-once exists, it is removed
+// and one byte of this ciphertext file is flipped on the disk, between the copy's
+// fsync and its read-back.
+func (e *Engine) testCorrupt(cipher *os.File) {
+	if !e.test {
+		return
+	}
+	if err := os.Remove(e.p("test-corrupt-once")); err != nil {
+		return
+	}
+	f, err := os.OpenFile(cipher.Name(), os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, _ := f.Stat()
+	off := info.Size() / 2
+	b := []byte{0}
+	if _, err := f.ReadAt(b, off); err == nil {
+		b[0] ^= 0x01
+		_, _ = f.WriteAt(b, off)
+		_ = f.Sync()
+		logf("test: one ciphertext byte flipped on the disk")
+	}
+}
+
 // watch ends the session (or flags the setup) if a gocryptfs dies on its own.
 func (e *Engine) watch(m *Mount) {
 	<-m.Exited()
@@ -355,6 +448,9 @@ func (e *Engine) watch(m *Mount) {
 	for _, x := range e.mounts {
 		if x == m {
 			logf("vault %s: gocryptfs exited", m.Label)
+			if e.shuttingDown.Load() {
+				return
+			}
 			if e.phase == PhaseOpen {
 				e.endLocked("gocryptfs_exited")
 			} else if e.phase == PhaseSettingUp {
@@ -374,7 +470,7 @@ func (e *Engine) killMountsLocked() error {
 		}
 	}
 	e.mounts = nil
-	for _, en := range e.cfg.Entries {
+	for _, en := range e.readyEntries() {
 		if err := detachAll(en.Mountpoint); err != nil && first == nil {
 			first = err
 		}
@@ -611,9 +707,7 @@ func (e *Engine) SetSettings(s Settings) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	st := loadState(e.dir)
-	st.Settings = s
-	if err := saveState(e.dir, st); err != nil {
+	if err := updateState(e.dir, func(st *StateFile) { st.Settings = s }); err != nil {
 		return err
 	}
 	e.events.Add("settings_changed", fmt.Sprintf("period %s, session %s (from the next session)", human(s.PeriodSeconds), human(s.SessionSeconds)))
@@ -719,13 +813,21 @@ func (e *Engine) Setup() error {
 // FinishSetup is the first lock: unmount, seal a fresh key for now + period,
 // destroy the setup generation and setup.key.
 func (e *Engine) FinishSetup(ctx context.Context) (time.Time, error) {
+	return e.finishSetup(ctx, false)
+}
+
+// finishSetup; fromMigration: called by the migration itself (lock_when_done).
+func (e *Engine) finishSetup(ctx context.Context, fromMigration bool) (time.Time, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.phase != PhaseSettingUp || e.busy != "" {
 		return time.Time{}, ErrWrongPhase
 	}
-	if e.mig != nil && e.mig.running() {
-		return time.Time{}, errors.New("a migration is running; wait for it or stop it first")
+	if !fromMigration && e.mig != nil && e.mig.running() {
+		return time.Time{}, errors.New("a migration is running; wait for it or pause it first")
+	}
+	if len(e.readyEntries()) != len(e.cfg.Entries) {
+		return time.Time{}, errors.New("a folder has not been switched into its vault yet")
 	}
 	gdir, meta, err := e.readCurrent()
 	if err != nil || !meta.Setup {
@@ -755,8 +857,7 @@ func (e *Engine) FinishSetup(ctx context.Context) (time.Time, error) {
 	}
 	newK.Destroy()
 	e.destroySetupKey()
-	st.Migrating = ""
-	_ = saveState(e.dir, st)
+	_ = updateState(e.dir, func(s *StateFile) { s.Migrating, s.Paused = "", false })
 	e.phase = PhaseLocked
 	e.events.Add("setup_finished", "")
 	e.events.Add("locked", "first_lock")
@@ -766,24 +867,22 @@ func (e *Engine) FinishSetup(ctx context.Context) (time.Time, error) {
 // ---- status ----------------------------------------------------------------
 
 type Status struct {
-	Phase          Phase      `json:"phase"`
-	Note           string     `json:"note,omitempty"`
-	Busy           string     `json:"busy,omitempty"`
-	Vaults         int        `json:"vaults"`
-	OpensAt        *time.Time `json:"opens_at,omitempty"`
-	CanStart       bool       `json:"can_start"`
-	SessionEndsAt  *time.Time `json:"session_ends_at,omitempty"`
-	SecondsLeft    int64      `json:"seconds_left,omitempty"`
-	Settings       Settings   `json:"settings"`
-	NextLockUntil  *time.Time `json:"next_lock_until,omitempty"` // if a session started now
-	Drand          DrandInfo  `json:"drand"`
-	Migration      *Progress  `json:"migration,omitempty"`
-	TestMode       bool       `json:"test_mode,omitempty"`
-	ServerTime     time.Time  `json:"server_time"`
-	SwapLimit      string     `json:"swap_limit"`
-	RelockFailures int        `json:"relock_failures"`
-	// The recovery key can still be shown (setting up, not yet confirmed).
-	RecoveryAvailable bool `json:"recovery_available"`
+	Phase          Phase            `json:"phase"`
+	Note           string           `json:"note,omitempty"`
+	Busy           string           `json:"busy,omitempty"`
+	Vaults         int              `json:"vaults"`
+	OpensAt        *time.Time       `json:"opens_at,omitempty"`
+	CanStart       bool             `json:"can_start"`
+	SessionEndsAt  *time.Time       `json:"session_ends_at,omitempty"`
+	SecondsLeft    int64            `json:"seconds_left,omitempty"`
+	Settings       Settings         `json:"settings"`
+	NextLockUntil  *time.Time       `json:"next_lock_until,omitempty"` // if a session started now
+	Drand          DrandInfo        `json:"drand"`
+	Migration      *MigrationStatus `json:"migration,omitempty"`
+	TestMode       bool             `json:"test_mode,omitempty"`
+	ServerTime     time.Time        `json:"server_time"`
+	SwapLimit      string           `json:"swap_limit"`
+	RelockFailures int              `json:"relock_failures"`
 }
 
 type DrandInfo struct {
@@ -825,13 +924,7 @@ func (e *Engine) Status() Status {
 	}
 	nl := e.now().Add(time.Duration(st.Settings.PeriodSeconds) * time.Second).UTC()
 	s.NextLockUntil = &nl
-	s.RecoveryAvailable = e.phase == PhaseSettingUp && !st.RecoveryConfirmed
-	if e.mig != nil {
-		p := e.mig.progress()
-		s.Migration = &p
-	} else if p, ok := readProgress(e.dir); ok {
-		s.Migration = &p
-	}
+	s.Migration = e.migrationStatusLocked(st)
 	return s
 }
 
