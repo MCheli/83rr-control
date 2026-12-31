@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1.7
 # timelock: the Go service plus gocryptfs, on distroless static (no shell, no libc).
-# Versions checked at the source on 2026-12-30: Go 1.27.5 (go.dev/dl), gocryptfs v2.7.0
+# Versions checked at the source on 2026-12-31: Go 1.27.5 (go.dev/dl; alpine build stage, CGO off), gocryptfs v2.7.0
 # (GitHub release asset digest), base digests from the registries. Bump them together.
 
-FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS build
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
