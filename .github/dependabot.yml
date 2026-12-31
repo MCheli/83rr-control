@@ -16,6 +16,7 @@ updates:
     directories:
       - "/"
       - "/actions"
+      - "/timelock"
     schedule:
       interval: weekly
     ignore:
@@ -43,6 +44,15 @@ updates:
   # The npm ecosystem reads frontend/pnpm-lock.yaml.
   - package-ecosystem: npm
     directory: "/frontend"
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  # timelock/ (Go). A bumped image is still rolled by hand (homelab-k8s apps/timelock pins a digest).
+  - package-ecosystem: gomod
+    directory: "/timelock"
     schedule:
       interval: weekly
     groups:

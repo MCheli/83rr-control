@@ -16,6 +16,7 @@ test: lint
 	cmp backend/app/signing.py actions/app/signing.py
 	@for s in $(SERVICES); do (cd $$s && uv run --frozen pytest -q) || exit 1; done
 	cd frontend && pnpm test
+	cd timelock && test -z "$$(gofmt -l .)" && go vet ./... && go test -count=1 ./...
 
 lint:
 	@for s in $(SERVICES); do (cd $$s && uv run --frozen ruff check .) || exit 1; done

@@ -182,6 +182,110 @@ jobs:
           cache-from: type=gha,scope=actions
           cache-to: type=gha,mode=max,scope=actions
 
+  # timelock/ (Go): the time-locked folders' service. Unit tests include live drand checks;
+  # TIMELOCK_GOCRYPTFS runs the re-key tests against the same gocryptfs release as the image.
+  timelock:
+    runs-on: ${{ github.event.pull_request.head.repo.fork == true && 'ubuntu-latest' || 'r630' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: timelock/go.mod
+          cache-dependency-path: timelock/go.sum
+      - name: gocryptfs v2.7.0 (release asset, checksum pinned)
+        run: |
+          curl -fsSL -o /tmp/gc.tgz https://github.com/rfjakob/gocryptfs/releases/download/v2.7.0/gocryptfs_v2.7.0_linux-static_amd64.tar.gz
+          echo "3e2e2a5270921e01bfbb46ebc39b614d0146d6961a28de4ba9cc5d43534b8dcf  /tmp/gc.tgz" | sha256sum -c
+          tar -xzf /tmp/gc.tgz -C /tmp gocryptfs
+      - name: vet, format, tests
+        working-directory: timelock
+        env:
+          TIMELOCK_GOCRYPTFS: /tmp/gocryptfs
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -count=1 ./...
+
+  timelock-docker:
+    runs-on: ${{ github.event.pull_request.head.repo.fork == true && 'ubuntu-latest' || 'r630' }}
+    needs: [timelock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: timelock/go.mod
+          cache-dependency-path: timelock/go.sum
+      - name: Binaries for the image (timelock + checksummed gocryptfs release)
+        run: timelock/build-dist.sh ci-${{ github.sha }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build timelock image (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: timelock
+          push: false
+          tags: ghcr.io/mcheli/83rr-timelock:ci-${{ github.sha }}
+          pull: ${{ github.event_name == 'schedule' }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: type=gha,scope=timelock
+          cache-to: type=gha,mode=max,scope=timelock
+          load: true
+      - name: Smoke test (not set up, healthz 200, unsigned API 401, gocryptfs inside)
+        env:
+          IMAGE: ghcr.io/mcheli/83rr-timelock:ci-${{ github.sha }}
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/gocryptfs "$IMAGE" -version
+          docker run -d --name tl --privileged --memory 512m --memory-swap 512m -e TIMELOCK_STATE_DIR=/state --tmpfs /state -p 8080:8080 "$IMAGE"
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:8080/healthz && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8080/healthz | grep -q '"phase":"not_set_up"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v1/status)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8080/v1/session/start)" = 401
+          curl -fsS http://127.0.0.1:8080/metrics | grep -q '^timelock_up 1'
+          docker logs tl
+
+  # Publishes ghcr.io/mcheli/83rr-timelock:<sha> and :latest. Nothing follows :latest:
+  # homelab-k8s apps/timelock pins a digest and is rolled by PR (a restart ends a session).
+  release-timelock:
+    needs: [timelock, timelock-docker]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ${{ github.event.pull_request.head.repo.fork == true && 'ubuntu-latest' || 'r630' }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: timelock/go.mod
+          cache-dependency-path: timelock/go.sum
+      - name: Binaries for the image (timelock + checksummed gocryptfs release)
+        run: timelock/build-dist.sh ${{ github.sha }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/mcheli/83rr-timelock
+          tags: |
+            type=sha,prefix=
+            type=raw,value=latest,enable={{is_default_branch}}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: timelock
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          pull: ${{ github.event_name == 'schedule' }}
+          no-cache: ${{ github.event_name == 'schedule' }}
+          cache-from: type=gha,scope=timelock
+          cache-to: type=gha,mode=max,scope=timelock
+      - name: Digest to pin in homelab-k8s apps/timelock
+        run: echo "ghcr.io/mcheli/83rr-timelock@${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+
   # Publish only after every check above passed, and never for pull requests.
   release:
     needs: [backend, frontend, docker]
