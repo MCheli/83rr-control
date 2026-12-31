@@ -166,6 +166,17 @@ const migLeft = computed(() => {
   return `${fmtRange(m.eta_low_s, m.eta_high_s)} left`
 })
 const pct = (done: number, total: number) => (total > 0 ? Math.min(100, (done / total) * 100) : 0)
+// The overall percent from the same numbers as the folder lines (finished files' bytes), not the
+// service's percent: that one also counts the file in progress and, after a restart, keeps the
+// highest value shown, so it could read 19% while the folders add up to 1.5%.
+const migPct = computed(() => {
+  const m = mig.value
+  if (!m) return 0
+  const fs = m.folders || []
+  const done = fs.length ? fs.reduce((a, f) => a + f.bytes_done, 0) : m.bytes_done
+  const total = fs.length ? fs.reduce((a, f) => a + f.bytes_total, 0) : m.bytes_total
+  return total > 0 ? pct(done, total) : m.state === 'done' ? 100 : 0
+})
 const fmtPct = (p: number) => `${p >= 99.95 && p < 100 ? '99.9' : p < 10 ? p.toFixed(1) : Math.floor(p)}%`
 const folderWord: Record<string, string> = { waiting: 'Waiting its turn', moving: 'Moving', done: 'Done' }
 const periodWords = computed(() => fmtDuration((status.value?.settings.period_s || 0) * 1000, true))
@@ -237,7 +248,7 @@ onBeforeUnmount(() => {
               <span>{{ mig.direction === 'out' ? 'Moving the files back out' : 'Encrypting the folders' }} · {{ migInfo.title }}</span>
             </div>
             <div class="flex flex-wrap items-end justify-between gap-x-4 gap-y-1">
-              <div class="tnum text-[44px] leading-none font-semibold" data-testid="mig-pct">{{ fmtPct(mig.percent) }}</div>
+              <div class="tnum text-[44px] leading-none font-semibold" data-testid="mig-pct">{{ fmtPct(migPct) }}</div>
               <div class="text-right">
                 <div class="text-[20px] leading-tight font-semibold" data-testid="mig-left">{{ migLeft }}</div>
                 <div v-if="mig.state === 'running' && mig.finish_at && !mig.estimating" class="text-[12.5px] text-fg-2">
@@ -245,8 +256,8 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </div>
-            <div class="h-3 overflow-hidden rounded-full bg-surface-3" role="progressbar" :aria-valuenow="Math.floor(mig.percent)" aria-valuemin="0" aria-valuemax="100">
-              <div class="h-full rounded-full bg-accent transition-[width] duration-700" :style="{ width: mig.percent + '%' }" />
+            <div class="h-3 overflow-hidden rounded-full bg-surface-3" role="progressbar" :aria-valuenow="Math.floor(migPct)" aria-valuemin="0" aria-valuemax="100">
+              <div class="h-full rounded-full bg-accent transition-[width] duration-700" :style="{ width: migPct + '%' }" />
             </div>
             <div class="tnum text-[13px] text-fg-2">
               {{ mig.files_done.toLocaleString('en-US') }} of {{ mig.files_total.toLocaleString('en-US') }} files ·
@@ -270,7 +281,7 @@ onBeforeUnmount(() => {
               The server's RAID array is running its regular check. Moving waits and goes on by itself when the check is over.
             </p>
             <p v-else-if="mig.state === 'running' && mig.waiting_files" class="text-[13.5px] text-fg-2">
-              {{ mig.waiting_files }} {{ mig.waiting_files === 1 ? 'file is' : 'files are' }} in use or changed recently; tried again
+              {{ mig.waiting_files }} {{ mig.waiting_files === 1 ? 'file is' : 'files are' }} in use or changed recently; tries again
               {{ mig.next_retry_at ? 'at ' + fmtETShort(mig.next_retry_at) : 'soon' }}.
             </p>
 
@@ -443,7 +454,7 @@ onBeforeUnmount(() => {
           <ul class="divide-y divide-line">
             <li v-for="(e, i) in events.slice(0, 40)" :key="i" class="flex items-baseline gap-3 px-4 py-2 text-[13.5px]">
               <span class="tnum w-44 shrink-0 text-muted">{{ fmtET(e.t) }}</span>
-              <span>{{ describeEvent(e) }}</span>
+              <span>{{ describeEvent(e, events[i - 1]) }}</span>
             </li>
             <li v-if="!events.length" class="px-4 py-3 text-[13px] text-muted">Nothing yet.</li>
           </ul>

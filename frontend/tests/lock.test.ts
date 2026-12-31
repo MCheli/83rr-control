@@ -57,3 +57,16 @@ test('move states', () => {
   assert.equal(migrationState({ state: 'stopped' } as any).tone, 'bad')
   assert.equal(migrationState({ state: 'done', locked: true } as any).title, 'Done, and locked')
 })
+
+test('a move stopped by a restart says so; a real pause stays a pause', () => {
+  const ended = { t: '', kind: 'migration_ended', detail: 'in paused' }
+  const restart = 'Move stopped for a restart (resumes by itself)'
+  assert.equal(describeEvent(ended, { t: '', kind: 'boot', detail: 'setting_up' }), restart)
+  assert.equal(describeEvent(ended, { t: '', kind: 'locked', detail: 'shutdown' }), restart)
+  assert.equal(describeEvent({ t: '', kind: 'migration_ended', detail: 'shutdown' }), restart)
+  assert.equal(describeEvent(ended, { t: '', kind: 'migration_paused' }), 'Move ended (paused)')
+  // nothing after it yet: can't tell, so no claim either way
+  assert.equal(describeEvent(ended), 'Move ended (paused)')
+  // a finished move is never called a restart
+  assert.equal(describeEvent({ t: '', kind: 'migration_ended', detail: 'in done' }, { t: '', kind: 'boot', detail: 'locked' }), 'Move ended (finished)')
+})

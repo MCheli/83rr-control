@@ -182,7 +182,18 @@ const REASONS: Record<string, string> = {
   out: 'back out',
 }
 
-export function describeEvent(e: LockEvent): string {
+/** A move that ended because the service was stopped (pod restart, reboot), not paused by a person:
+ *  the service says so ("shutdown"), or the next newer event is the service starting again (or the
+ *  lock it does on the way down). A real pause is followed by "migration_paused" instead. */
+function endedForRestart(e: LockEvent, newer?: LockEvent): boolean {
+  if (e.detail === 'shutdown') return true
+  if (!/^(in|out) paused$/.test(e.detail || '') || !newer) return false
+  return newer.kind === 'boot' || (newer.kind === 'locked' && newer.detail === 'shutdown')
+}
+
+/** One history line. `newer` is the event right after it (the one above it in the newest-first list). */
+export function describeEvent(e: LockEvent, newer?: LockEvent): string {
+  if (e.kind === 'migration_ended' && endedForRestart(e, newer)) return 'Move stopped for a restart (resumes by itself)'
   if (e.kind === 'migration_halted' || e.kind === 'migration_halt_cleared') return `${EVENTS[e.kind]}: ${haltText(e.detail)}`
   if (e.kind === 'migration_folder_done' || e.kind === 'folder_switched') return `${EVENTS[e.kind]} (folder ${e.detail})`
   if (e.kind === 'locked') return `Locked (${REASONS[e.detail || ''] || e.detail || 'locked'})`
