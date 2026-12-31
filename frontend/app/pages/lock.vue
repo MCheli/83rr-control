@@ -5,7 +5,9 @@ import { Lock, LockOpen, Hourglass, Settings2, History, Sun, Moon, LogOut, Trian
 import { describeEvent, fmtBytes, fmtDuration, fmtET, phaseInfo, settingsForm, type LockEvent, type LockStatus } from '~/utils/lock'
 
 definePageMeta({ layout: false })
-useHead({ title: 'Lock', meta: [{ name: 'apple-mobile-web-app-title', content: 'Lock' }] })
+const theme = useTheme()
+// nuxt.config sets data-theme="dark" as a head attribute; bind it here so light mode sticks.
+useHead({ title: 'Lock', htmlAttrs: { 'data-theme': () => theme.value }, meta: [{ name: 'apple-mobile-web-app-title', content: 'Lock' }] })
 
 interface LockMe {
   signed_in: boolean
@@ -24,7 +26,6 @@ const confirming = ref<'start' | 'end' | null>(null)
 const notice = ref<string | null>(null)
 const now = ref(Date.now())
 const skew = ref(0) // server clock minus browser clock, ms
-const theme = useTheme()
 // The optional recovery key: only in "setting up", shown until "I wrote it down".
 const recoveryKey = ref<string | null>(null)
 const recoveryMsg = ref<string | null>(null)
@@ -132,6 +133,7 @@ async function revealRecovery() {
 async function confirmRecovery() {
   const r = await post('/api/lock/recovery/confirm')
   recoveryKey.value = null
+  if (r.ok && status.value) status.value.recovery_available = false
   recoveryMsg.value = r.ok ? 'Done. It can never be shown again.' : r.data?.error || 'Not saved.'
   await Promise.all([loadStatus(), loadEvents()])
 }
@@ -308,7 +310,7 @@ onBeforeUnmount(() => {
           <header class="card-h"><Settings2 class="h-4 w-4 text-muted" /><span>Settings</span></header>
           <form class="flex flex-col gap-3 p-4" @submit.prevent="saveSettings" @input="formDirty = true">
             <label class="flex flex-wrap items-center gap-2 text-[14px]">
-              <span class="w-36 text-fg-2">Locked for</span>
+              <span class="w-full text-fg-2 sm:w-36">Locked for</span>
               <input v-model.number="form.period" type="number" min="1" step="1" class="field w-24" data-testid="period" />
               <select v-model="form.periodUnit" class="field">
                 <option v-if="status.test_mode" value="seconds">seconds</option>
@@ -318,7 +320,7 @@ onBeforeUnmount(() => {
               <span class="text-[12px] text-muted">1 to 35 days</span>
             </label>
             <label class="flex flex-wrap items-center gap-2 text-[14px]">
-              <span class="w-36 text-fg-2">Session length</span>
+              <span class="w-full text-fg-2 sm:w-36">Session length</span>
               <input v-model.number="form.session" type="number" min="1" step="any" class="field w-24" data-testid="session" />
               <select v-model="form.sessionUnit" class="field">
                 <option v-if="status.test_mode" value="seconds">seconds</option>

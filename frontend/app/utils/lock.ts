@@ -134,6 +134,10 @@ export function describeEvent(e: LockEvent): string {
   if (e.kind === 'locked') return `Locked (${REASONS[e.detail || ''] || e.detail || 'locked'})`
   if (e.kind === 'boot') return `Service started: ${REASONS[e.detail || ''] || e.detail || ''}`
   if (e.kind === 'sealed') return `Next lock sealed, ${(e.detail || '').replace(/^until /, 'until ').replace(/(\d{4}-\d\d-\d\dT[\d:]+Z)/, (m) => fmtET(m))}`
+  if (e.kind === 'migration_ended') {
+    const m = /^(in|out) files=(\d+) bytes=(\d+) skipped=(\d+) conflicts=(\d+) failed=(\d+)/.exec(e.detail || '')
+    if (m) return `Move ${m[1] === 'in' ? 'in' : 'out'} ended: ${m[2]} files, ${fmtBytes(+m[3])}, ${m[4]} skipped, ${m[5]} conflicts, ${m[6]} failed`
+  }
   const base = EVENTS[e.kind] || e.kind
   const d = e.detail ? REASONS[e.detail] || e.detail : ''
   return d ? `${base} (${d})` : base
