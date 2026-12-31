@@ -1,6 +1,6 @@
-// Screenshots of the lock page's move card with made-up numbers (no backend): running, paused,
-// stopped at a problem, done; at 390 px and desktop, light and dark. Also fails if the page is
-// wider than the viewport.
+// Screenshots of the lock page's move card with made-up numbers (no backend): running, just
+// restarted, retry pending, paused, stopped at a problem, done; at 390 px and desktop, light and
+// dark, each with its history. Also fails if the page is wider than the viewport.
 //
 //   pnpm build && node tests/e2e/lock-shots.mjs SHOTS=../docs/screenshots/lock
 import { createReadStream, existsSync, mkdirSync, statSync } from 'node:fs'
@@ -55,6 +55,18 @@ const STATES = {
   },
 }
 STATES.locked = { ...STATES.done, locked: true, lock_when_done: true }
+// Just after a pod restart: the service keeps the overall percent it showed before (72.4, which
+// counted the big file in progress) while the bytes done went back to the finished files only.
+STATES.restarted = { ...base, state: 'running', percent: 72.4, bytes_done: 2100 * GB, folders: [base.folders[0], { ...base.folders[1], bytes_done: 690 * GB }],
+  estimating: true, speed_now_bps: 0, current: { label: 'B', display: 'Folder B', index: 313, of: 880, size: 28.4 * GB, stage: 'copying', percent: 0.4 } }
+STATES.retry = { ...base, state: 'running', waiting_files: 3, next_retry_at: iso(9 * 60e3) }
+const EV = (s, kind, detail) => ({ t: iso(-s * 1000), kind, ...(detail ? { detail } : {}) })
+const EVENTS = {
+  // newest first, as the service sends them
+  restarted: [EV(55, 'migration_started', 'in'), EV(60, 'boot', 'setting_up'), EV(90, 'migration_ended', 'in paused'), EV(86400, 'migration_started', 'in')],
+  paused: [EV(600, 'migration_paused'), EV(600, 'migration_ended', 'in paused'), EV(86400, 'migration_started', 'in')],
+  running: [EV(86400, 'migration_started', 'in'), EV(86460, 'setup_started')],
+}
 function status(name) {
   const m = STATES[name]
   const done = name === 'locked'
@@ -93,7 +105,7 @@ for (const [w, h, size] of [[390, 844, 'phone'], [1280, 900, 'desktop']]) {
       const page = await ctx.newPage()
       await page.route('**/api/lock/me', (r) => r.fulfill({ json: { signed_in: true, email: 'me@example.com', csrf_token: 'x', sign_in_url: '#' } }))
       await page.route('**/api/lock/status', (r) => r.fulfill({ json: status(name) }))
-      await page.route('**/api/lock/events', (r) => r.fulfill({ json: { events: [] } }))
+      await page.route('**/api/lock/events', (r) => r.fulfill({ json: { events: EVENTS[name] || [] } }))
       await page.goto(`${BASE}/lock`)
       await page.waitForSelector(name === 'locked' ? '[data-testid=state]' : '[data-testid=migration]')
       const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
@@ -101,7 +113,7 @@ for (const [w, h, size] of [[390, 844, 'phone'], [1280, 900, 'desktop']]) {
         console.log(`OVERFLOW ${size} ${theme} ${name}: ${over}px`)
         bad++
       }
-      if (SHOTS) await page.screenshot({ path: join(SHOTS, `${size}-${theme}-${name}.png`), fullPage: size === 'phone' })
+      if (SHOTS) await page.screenshot({ path: join(SHOTS, `${size}-${theme}-${name}.png`), fullPage: true })
       await ctx.close()
     }
   }
