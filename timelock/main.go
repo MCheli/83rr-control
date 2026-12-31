@@ -29,14 +29,14 @@ func usage() {
   timelock serve                 run the service (state dir from TIMELOCK_STATE_DIR, default /storage/.timelock)
   timelock ctl status|events     ask the running service (root, inside the pod)
   timelock ctl setup             create the vaults from config.json and mount them (setting up, not locked yet)
-  timelock ctl migrate-in        move the plain folders into the vaults (needs "approved": true)
+  timelock ctl migrate-in        move the plain folders into the vaults (needs "approved": true);
+                                 also resumes after a stop at a problem, once a person looked
   timelock ctl migrate-out       move everything back out to the restore folders (needs "approved": true)
-  timelock ctl migrate-stop      stop a running move after the current file
+  timelock ctl migrate-pause     pause the move within seconds (a partial copy is dropped)
+  timelock ctl migrate-resume    resume after a pause (a stop at a problem needs migrate-in)
+  timelock ctl migrate-stop      the same as migrate-pause
   timelock ctl finish-setup      the first lock: destroy the setup key, seal for now + period
   timelock ctl start|end         start or end a session (same checks as the page)
-  timelock ctl recovery-reveal   show the recovery key (setting up only; the page is the usual place)
-  timelock ctl recovery-confirm  "I wrote it down": it can't be shown again
-  timelock ctl recover < block   open with the recovery key (if one was written down during setup)
   timelock version`)
 	os.Exit(2)
 }
@@ -86,9 +86,6 @@ func serve() {
 	if v := os.Getenv("TIMELOCK_GOCRYPTFS"); v != "" {
 		gocryptfsBin = v
 	}
-	if v := os.Getenv("TIMELOCK_GOCRYPTFS_XRAY"); v != "" {
-		xrayBin = v
-	}
 	e, err := NewEngine(dir)
 	if err != nil {
 		log.Fatalf("config: %s", safeErr(err))
@@ -129,7 +126,21 @@ func serve() {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	<-sig
 	// A drain or pod delete: lock before going.
+	e.shuttingDown.Store(true)
 	log.Printf("stopping: locking first")
+	// A running migration stops first (its partial copy dropped, the source kept,
+	// no halt), so the next start resumes it by itself.
+	e.mu.Lock()
+	m := e.mig
+	e.mu.Unlock()
+	if m != nil {
+		m.cancel()
+		select {
+		case <-m.done:
+		case <-time.After(20 * time.Second):
+			log.Printf("migration did not stop in time")
+		}
+	}
 	e.mu.Lock()
 	if e.phase == PhaseOpen {
 		_ = e.endLocked("shutdown")
@@ -166,15 +177,8 @@ func ctl(cmd string) int {
 	switch cmd {
 	case "status", "events":
 		method, path = "GET", "/"+cmd
-	case "setup", "finish-setup", "start", "end", "migrate-stop", "recovery-reveal", "recovery-confirm":
+	case "setup", "finish-setup", "start", "end", "migrate-stop", "migrate-pause", "migrate-resume":
 		path = "/" + cmd
-	case "recover":
-		// the recovery key block, typed or pasted on stdin (never argv)
-		b, err := io.ReadAll(io.LimitReader(os.Stdin, 8192))
-		if err != nil {
-			return 2
-		}
-		path, body = "/recover", bytes.NewReader(b)
 	case "migrate-in":
 		path = "/migrate/in"
 	case "migrate-out":

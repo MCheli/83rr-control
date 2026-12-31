@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,6 +20,21 @@ type Entry struct {
 	Mountpoint  string `json:"mountpoint"`   // where the open folder appears
 	MigrateFrom string `json:"migrate_from"` // plain folder the migration empties into the vault
 	RestoreTo   string `json:"restore_to"`   // plain folder the reverse tool fills
+	// Display name shown on the signed-in page only (never in logs, metrics or the repo).
+	Display string `json:"display,omitempty"`
+}
+
+// InPlace: the plain folder is the mountpoint itself. It stays usable where it is
+// until its turn; then it is renamed aside (same filesystem) and the vault is
+// mounted at its path (see switch.go).
+func (e Entry) InPlace() bool { return e.MigrateFrom != "" && e.MigrateFrom == e.Mountpoint }
+
+// DisplayName: the configured display name or "Folder <label>".
+func (e Entry) DisplayName() string {
+	if e.Display != "" {
+		return e.Display
+	}
+	return "Folder " + e.Label
 }
 
 type Config struct {
@@ -36,9 +52,16 @@ type Config struct {
 	IOPriority string `json:"io_priority"`
 	// Override the drand endpoints (tests only, e.g. to prove behaviour when blocked).
 	DrandEndpoints []string `json:"drand_endpoints"`
+	// The md RAID device under the state directory (e.g. "md0"): the migration halts
+	// when a member is failed or missing and waits while a check/resync runs.
+	MDDevice string `json:"md_device"`
+	// After the migration finished cleanly and a final check passed: do the first
+	// lock by itself (as `ctl finish-setup`).
+	LockWhenDone bool `json:"lock_when_done"`
 }
 
 var labelRe = regexp.MustCompile(`^[A-Z]$`)
+var mdRe = regexp.MustCompile(`^md[0-9]{1,3}$`)
 
 func LoadConfig(stateDir string) (*Config, error) {
 	data, err := os.ReadFile(filepath.Join(stateDir, "config.json"))
@@ -67,8 +90,14 @@ func LoadConfig(stateDir string) (*Config, error) {
 	if c.MinFreeBytes == 0 {
 		c.MinFreeBytes = 50 << 30
 	}
+	if c.MDDevice != "" && !mdRe.MatchString(c.MDDevice) {
+		return nil, errors.New("config.json: md_device must look like md0")
+	}
 	seen := map[string]bool{}
 	for _, e := range c.Entries {
+		if len(e.Display) > 40 || strings.ContainsFunc(e.Display, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return nil, fmt.Errorf("config.json: entry %s has a display name that is too long or has control characters", e.Label)
+		}
 		if !labelRe.MatchString(e.Label) || seen[e.Label] {
 			return nil, errors.New("config.json: each entry needs a unique one-letter label")
 		}
@@ -82,7 +111,38 @@ func LoadConfig(stateDir string) (*Config, error) {
 			return nil, fmt.Errorf("config.json: entry %s has no mountpoint", e.Label)
 		}
 	}
+	if err := checkNoOverlap(stateDir, c.Entries); err != nil {
+		return nil, err
+	}
 	return &c, nil
+}
+
+// checkNoOverlap: the state directory and every folder the service moves from,
+// mounts on or restores to are separate trees (none inside another), so a move
+// can never pick up the service's own files or another entry's folder.
+func checkNoOverlap(stateDir string, entries []Entry) error {
+	type tree struct{ path, what string }
+	trees := []tree{{filepath.Clean(stateDir), "the state directory"}}
+	for _, e := range entries {
+		trees = append(trees, tree{e.Mountpoint, "entry " + e.Label + " mountpoint"})
+		if e.InPlace() {
+			trees = append(trees, tree{filepath.Join(filepath.Dir(e.Mountpoint), ".tl-aside-"+e.Label), "entry " + e.Label + " hidden folder"})
+		} else if e.MigrateFrom != "" {
+			trees = append(trees, tree{e.MigrateFrom, "entry " + e.Label + " migrate_from"})
+		}
+		if e.RestoreTo != "" {
+			trees = append(trees, tree{e.RestoreTo, "entry " + e.Label + " restore_to"})
+		}
+	}
+	within := func(a, b string) bool { return a == b || strings.HasPrefix(a, strings.TrimSuffix(b, "/")+"/") }
+	for i := range trees {
+		for j := range trees {
+			if i != j && within(trees[i].path, trees[j].path) {
+				return fmt.Errorf("config.json: %s is inside (or the same as) %s", trees[i].what, trees[j].what)
+			}
+		}
+	}
+	return nil
 }
 
 // Settings take effect at the next session start (the current lock is already sealed).
@@ -128,9 +188,15 @@ type StateFile struct {
 	Settings Settings `json:"settings"`
 	// Migrating: a migration (or its reverse) was running; resume it after a restart.
 	Migrating string `json:"migrating,omitempty"` // "", "in", "out"
-	// RecoveryConfirmed: the recovery key was shown and "I wrote it down" pressed
-	// (it is never stored; this only stops it being shown again).
-	RecoveryConfirmed bool `json:"recovery_confirmed,omitempty"`
+	// Paused by a person (ctl or the page): a restart does not resume.
+	Paused bool `json:"paused,omitempty"`
+	// Halted: the migration stopped at a problem (fixed vocabulary, see haltText).
+	// A restart does not resume; `ctl migrate-in` does, after a person looked.
+	Halted   string     `json:"halted,omitempty"`
+	HaltedAt *time.Time `json:"halted_at,omitempty"`
+	// Switch: per label, how far an in-place folder's switch got ("switching",
+	// "aside", "removed"); see switch.go. Written before each step it covers.
+	Switch map[string]string `json:"switch,omitempty"`
 }
 
 func loadState(stateDir string) StateFile {
@@ -145,7 +211,14 @@ func loadState(stateDir string) StateFile {
 	return st
 }
 
-func saveState(stateDir string, st StateFile) error {
+var stateMu sync.Mutex
+
+// updateState changes state.json under one lock (read, change, durable write).
+func updateState(stateDir string, f func(*StateFile)) error {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	st := loadState(stateDir)
+	f(&st)
 	data, _ := json.MarshalIndent(st, "", "  ")
 	return writeFileDurable(filepath.Join(stateDir, "state.json"), data, 0o600)
 }

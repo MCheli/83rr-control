@@ -75,7 +75,8 @@ in the logs, the metrics or the page names a folder or a file.
 ```
 /storage/.timelock/          root 0700
   config.json                server-side only (see below)
-  state.json                 settings for the next session; migration flag
+  state.json                 settings for the next session; the move's flag, pause, halt reason, switch stages
+  run.json                   the move's totals, done counts, speed samples (counts and bytes only)
   events.jsonl               times and kinds only (shown on the page)
   vaults/<A|B>/              gocryptfs cipher directories (no config inside)
   gens/<id>/                 <A|B>.conf, key.tlock (sealed), meta.json, each also as <name>.2
@@ -89,108 +90,160 @@ in the logs, the metrics or the page names a folder or a file.
 ```json
 {
   "entries": [
-    {"label": "A", "mountpoint": "/abs/folder-a", "migrate_from": "/abs/folder-a.plain", "restore_to": "/abs/folder-a.restored"},
-    {"label": "B", "mountpoint": "/abs/folder-b", "migrate_from": "/abs/folder-b.plain", "restore_to": "/abs/folder-b.restored"}
+    {"label": "A", "mountpoint": "/abs/folder-a", "migrate_from": "/abs/folder-a", "display": "<name on the page>"},
+    {"label": "B", "mountpoint": "/abs/folder-b", "migrate_from": "/abs/folder-b", "display": "<name on the page>"}
   ],
   "approved": false,
+  "md_device": "md0",
+  "lock_when_done": false,
   "skip_younger_than_minutes": 10,
   "io_priority": "idle",
   "min_free_bytes": 53687091200
 }
 ```
 
-Labels are one capital letter. `io_priority` is the migration's disk
-priority: `idle` (default; only uses the disk when nothing else wants it) or
-`best-effort` (normal, lowest level). `approved` must be `true` before the
-migration tools run. `test_mode` (seconds instead of days, a fake host-clock
-offset honoured) is for throwaway folders only.
+Labels are one capital letter. `display` (optional, at most 40 characters) is
+shown on the signed-in page only (never in logs, metrics or this repo);
+default "Folder A/B". An entry whose `migrate_from` equals its `mountpoint`
+is moved **in place** (see below); a different `migrate_from` is an existing
+plain folder elsewhere. `restore_to` (optional) is where `migrate-out` puts the
+files back. `md_device`: the md RAID under the state directory (see "Halts");
+if it is set and can't be read, the move refuses to start. `lock_when_done`:
+see "The end". `io_priority`: `idle` (default; only uses the disk when nothing
+else wants it) or `best-effort` (normal, lowest level). `approved` must be
+`true` before the move runs. `test_mode` (seconds instead of days, a fake
+host-clock offset, the `TIMELOCK_TEST_*` hooks) is for throwaway folders only.
 
 ## CLI (inside the pod)
 
 ```
 kubectl -n timelock exec deploy/timelock -- timelock ctl status
-  ... ctl setup          create both vaults, mount them (setting up, not locked yet)
-  ... ctl migrate-in     move migrate_from into the vaults (needs approved)
+  ... ctl setup          create both vaults (setting up, not locked yet)
+  ... ctl migrate-in     move the folders into the vaults (needs approved); also continues after a halt, once a person looked
+  ... ctl migrate-pause  pause within seconds (the file being copied starts again later); stays paused after a restart
+  ... ctl migrate-resume undo a pause (not a halt)
   ... ctl migrate-out    move everything back out to restore_to (needs approved; during a session or setup)
-  ... ctl migrate-stop   stop after the current file
-  ... ctl finish-setup   the first lock: setup.key destroyed, sealed for now + period
+  ... ctl finish-setup   the first lock by hand: setup.key destroyed, sealed for now + period
   ... ctl start | end    same checks as the page
+  ... ctl settings <period s> <session s>
   ... ctl events
-  ... ctl recovery-reveal | recovery-confirm   the optional recovery key (setting up only)
-  ... ctl recover < block                      open with the recovery key, no drand needed
 ```
 
-## Migration (one time) and undo
+## The move (one time)
 
-`migrate-in` moves one file at a time: skip files that are open (a write lease
-can't be taken) or changed in the last N minutes; copy at the configured IO
-priority to a hidden partial name, hashing the source while it is read (one
-read); fsync; keep mode, owner, times, subfolders and symlinks; move it into
-place without ever replacing an existing name; drop it from the page cache and
-read the copy back once through the mount, comparing SHA-256; check the source
-didn't change and still isn't open; only then unlink it. If the destination
-already holds a complete file with the same name: same content (a copy
-finished before a crash) means only the source is removed; different content
-is a **conflict**: never overwritten, both kept, counted on the page. A kill at any point leaves the source until its copy is
-verified; a restart resumes on its own (setting up remounts with `setup.key`).
-It stops when free space would fall below `min_free_bytes`. Progress (counts
-and bytes only) is on the page.
+Folders are done strictly in config order, one file at a time
+(`mover.go`, `switch.go`, `migrate.go`):
+
+- **In place**: an entry whose `migrate_from` is its `mountpoint` stays fully
+  usable at its own path until its turn (nothing is mounted there, its path is
+  not touched). At its turn the service records "switching" in `state.json`,
+  renames the folder to a hidden sibling (`.tl-aside-<label>`, same
+  filesystem: instant, no data copied), records "aside", makes the empty
+  root-owned, mode 000, immutable mountpoint and mounts the vault there. A kill
+  at any point is recovered from which of the two names exists. From then on,
+  files already moved are readable (and new files writable) at the normal path;
+  **files not moved yet are only in the hidden sibling** (readable there by the
+  same users as before) until their turn, minutes to hours later. There is no
+  union of the two (an overlay over a folder that changes underneath is too
+  fragile). Apps that open files by path see them appear one by one; an app
+  that held the folder open keeps seeing the hidden sibling through its open
+  handle.
+- **One file**: skip it if changed in the last N minutes or open elsewhere (no
+  write lease); copy it at the configured IO priority to a hidden partial name,
+  hashing the source while it is read (one read); fsync; owner and mode; check
+  the source didn't change meanwhile. Then make sure the check reads **the
+  disk**: gocryptfs's `-ctlsock` (EncryptPath) names the ciphertext file behind
+  the copy, which must have the copy's inode number and exactly the ciphertext
+  size for its plaintext size (18 + n + 32 per 4 KiB block); it is fdatasynced
+  and dropped from the page cache together with the FUSE file, and mincore must
+  show **no page** of either left (else a halt). Only then is the copy read back
+  through the mount and its SHA-256 compared. It gets its real name without ever
+  replacing one, the directory is fsynced on both levels (FUSE and the
+  ciphertext directory), the source is re-checked (size, mtime, inode, not open:
+  a write lease is held over the unlink) and counted durably; then its name is
+  renamed to a hidden one, which must still be the same inode with the lease
+  unbroken, and only that is unlinked (a file renamed onto the name, or opened,
+  meanwhile is never removed).
+- Names are opened one component at a time relative to their directory, with
+  `O_NOFOLLOW`, and a directory on another filesystem or mount (bind mounts
+  included: the mount ID is compared) is refused: nothing outside the configured
+  folder (or the vault) is ever followed. Symlinks are moved as symlinks.
+  `config.json` is refused if any of the folders (and the state directory) lies
+  inside another. The service's own names are `.tl-partial-`, `.tl-bad-` and
+  `.tl-moving-` followed by exactly 16 hex digits; anything else is a user file.
+- **Waiting**: files in use or changed recently are retried every 10 minutes
+  until none are left, by themselves.
+- **Halts** (the first problem stops everything): a checksum mismatch or a read
+  error of the copy (the copy is kept under a hidden `.tl-bad-*` name for a
+  look, once, not retried), any read or write error of a source or a copy, a
+  name the vault already has with other content, free space below
+  `min_free_bytes`, a failed or missing RAID member (`/sys/block/<md>/md`:
+  `degraded`, members' `state`, `raid_disks`, read before every file and every
+  ~30 s), the vault's mount or gocryptfs gone, pages that can't be evicted, a
+  special file. A halt keeps every source, saves its reason (a fixed code) in
+  `state.json`, shows it on the page in plain words and in the metrics, and is
+  **not** resumed by a restart: `ctl migrate-in` continues after a person looked
+  (a `.tl-bad-*` copy must be removed by that person first; the final check
+  refuses while one is there). A running RAID check or resync
+  (`sync_action` not idle, no member missing) only pauses; it goes on by itself
+  afterwards. A recovery after a failed disk halts (a member is missing).
+- A plain restart, crash, reboot or power cut (no halt) during setting up
+  **resumes by itself** (a move *out*, which runs during a session, has to be
+  started again):
+  partial copies are removed, a copy that already has its name is compared with
+  its source (from the disk) and only the source is removed. On SIGTERM the move
+  stops first, and a problem seen while the service stops (a mount ending with
+  it) is not a halt, except a checksum mismatch.
+- **Progress**: totals (files, bytes, per folder) are counted once when the run
+  first starts and kept in `run.json` across restarts; files that appear later
+  count on top. Speed counts copy and check ("work" = half a file's size for
+  each), over running time only; the time remaining is a range from the spread
+  of recent 1-hour (first: 10-minute) speeds, "Estimating" for the first 30
+  minutes or when the fastest is more than 4 times the slowest.
+
+**The end**: when every folder is done, a final pass checks that every old
+folder holds no file, that nothing counted at the start went missing, that
+every vault holds at least the files and bytes moved into it (files added
+through the mount meanwhile count on top), that no partial or set-aside copy is
+left and that every vault file opens and its last block reads. Then it removes
+the empty old folders (rmdir only). With `lock_when_done: true` it then does the
+first lock by itself (as `finish-setup`, retried for about an hour if drand is
+unreachable); if anything is off it halts instead (`final_check_failed`).
 
 Until the first lock the key must survive a reboot, or moved files would be
 lost, so it sits in `setup.key` (root 0600) and the page says "Setting up, not
-locked yet". `finish-setup` destroys it.
+locked yet". The first lock destroys it.
 
 **Undo**: during a session (or setup), `migrate-out` moves everything back to
-the `restore_to` folders with the same checks. Then remove the entries from
-`config.json` and restart; the empty vaults and `gens/` can be deleted.
-
-## Recovery key (optional)
-
-If drand quicknet ever shut down for good while the folders are locked, the
-sealed key could never be opened and the files would be lost. While setting up
-(and only then) the page offers **Show the recovery key**: both vaults'
-gocryptfs master keys as one printable block (with a CHECK line that catches
-typos), shown until **I wrote it down** is pressed. It is never logged, stored
-or put in an event, and after the first lock it can't be shown again (the
-setup key that reveals it is destroyed). `timelock ctl recover` reads a typed
-block from stdin and opens both vaults for one session, without drand. The
-first lock works without it. Trade-off: the master keys never change, so the
-paper opens the folders at any time; keep it away from the server.
+the `restore_to` folders with the same checks (the plain destination is synced,
+evicted and read back). The source is then the FUSE mount, which has no leases:
+a file kept open by an app is not noticed, so stop the apps first. Then remove the entries from `config.json` and restart;
+the empty vaults and `gens/` can be deleted.
 
 ## Speed
 
-Measured on the R630 (RAID 5, 3 × 3 GB files, end to end including fsyncs and
-the read-back check): moving **in** 18.5 MB/s at `idle` and 13 MB/s at
-`best-effort` while other work loaded the disk (pressure 4 % → 36 %); moving
-**out** (no encryption on write) 55 MB/s at `best-effort`. Moving in is bound by
-gocryptfs's encrypting write path through FUSE (one file at a time) and by
-whatever else uses the disk, more than by the idle priority. Plan about 1 TB
-per 15-20 hours in; a quiet night is the best time.
+SPEED_PLACEHOLDER
 
-## Go-live on the real folders (needs Mark's yes; not done)
+## Go-live on the real folders
 
-1. Stop apps that scan the folders and check free space
-   (peak extra space = the largest file).
-2. The original folder is the same path as the mountpoint, so for each folder:
-   `mv <folder> <folder>.plain` (a rename on the same filesystem: instant, no
-   data copied) and `mkdir <folder>` (empty). From this moment readers of
-   `<folder>` see an empty folder; after `ctl setup` they see the vault, which
-   fills file by file at the same relative paths as the move goes on (partial
-   copies are hidden dot-files). Library apps that scan meanwhile see files
-   missing and then back, at the same paths: their settings must keep missing
-   items (runbook). Network-share clients see the same.
-3. In homelab-k8s `apps/timelock/deployment.yaml` point the `folders` volume
-   (hostPath and mountPath, the same path) at the folders' parent;
-   write `config.json` (root 0600) with both entries and `"approved": true`.
-4. `ctl setup`, `ctl migrate-in`, wait until the page shows it finished with 0
-   skipped and 0 failed, check counts, `ctl finish-setup`.
+1. Stop apps that scan the folders and check free space (peak extra space =
+   the largest file, plus `min_free_bytes`).
+2. In MCheli/homelab-k8s `apps/timelock/deployment.yaml`, point the `folders`
+   volume (hostPath and mountPath, the same path) at the folders' parent, and
+   make sure `/sys` is visible (it is in a privileged pod). Write `config.json`
+   (root 0600) as above: both entries in place (`migrate_from` = `mountpoint`),
+   `"approved": true`, `"md_device": "md0"`, and `"lock_when_done"` as decided.
+3. `ctl setup`, then `ctl migrate-in`. Watch the page. Folder A switches at
+   once, folder B stays where it is until A is done.
+4. Without `lock_when_done`: when the page says Done, `ctl finish-setup`.
 5. Every pod that reads the folders needs `mountPropagation: HostToContainer`
    on that volume (otherwise it never sees the mounts), and its library app the
    settings in the private runbook (MCheli/homelab-k8s `docs/runbook.md`,
    "timelock"), so nothing is dropped while the folders are locked.
-6. If a folder sits inside a tree a backup copies, exclude its mountpoint there
-   first (a backup during a session would copy plain files), and know that
-   older backup snapshots keep plain copies until they expire.
+6. If a folder sits inside a tree a backup copies, exclude its mountpoint and
+   the hidden `.tl-aside-*` sibling there first (a backup during a session would
+   copy plain files), and know that older backup snapshots keep plain copies
+   until they expire.
 
 ## Weak spots
 
@@ -206,10 +259,11 @@ per 15-20 hours in; a quiet night is the best time.
 - **Root can stop the service and read files during a session**, or run the
   migration's reverse; the lock protects the time between sessions.
 - **drand quicknet must still exist when the round comes**. If it were shut
-  down for good, the sealed key could not be opened and, without a written-down
-  recovery key, the data would be lost.
+  down for good, the sealed key could not be opened and the data would be lost.
 - While a migration runs, `/proc/<pid>/fd` of the service shows the file being
   copied (root only).
+- The read-back check bypasses the page cache, not the md RAID's stripe cache
+  (a few MB of recent writes) or the disks' own write caches.
 - The host's `/proc/mounts` lists the real mountpoints while open (that is
   what a mount is). node-exporter excludes `fuse.gocryptfs` so they never reach
   metrics.
@@ -222,7 +276,18 @@ gocryptfs release), then `docker build timelock` (distroless static only).
 `go test ./...` (drand checks run online; `TIMELOCK_OFFLINE=1` skips them;
 `TIMELOCK_GOCRYPTFS=/path/to/gocryptfs` runs the re-key tests). The end-to-end
 proofs (kill loops, streaming, library-app behaviour) were run on throwaway folders on the R630
-on 2026-12-30; see the PR that added this folder.
+on 2026-12-30; see the PR that added this folder. The move's proofs (kill -9 at
+every named step of a file's move and of the folder switch, a corrupted
+ciphertext, a simulated degraded array, the free-space floor, restarts mid-file,
+`lock_when_done`) were run there on 2026-12-31; see that PR.
+
+Test mode only (`"test_mode": true`): `TIMELOCK_TEST_STEP_PAUSE_MS` (and
+`_ONLY=<prefix>`) pauses at each named step and logs it, for kill tests;
+`TIMELOCK_TEST_STAGING_ROOT` and `TIMELOCK_TEST_SYSFS_ROOT` point gocryptfs's
+staging folder and the md sysfs at throwaway places; `TIMELOCK_TEST_MIN_AGE_S`
+replaces the "recently changed" minutes; a file `test-corrupt-once` in the
+state directory flips one ciphertext byte on the disk of the next copy, between
+its fsync and its read-back.
 
 Versions (checked at the source 2026-12-30): Go 1.27.5 (go.mod), gocryptfs
 v2.7.0 (release asset sha256 `3e2e2a52…8dcf`, in `build-dist.sh`), tlock v1.2.0,

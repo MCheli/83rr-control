@@ -1,7 +1,7 @@
 // Unit tests for the lock page's formatting (app/utils/lock.ts; node --test).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { describeEvent, fmtDuration, fmtET, settingsForm } from '../app/utils/lock.ts'
+import { describeEvent, fmtDuration, fmtET, fmtRange, fmtRate, haltText, migrationState, settingsForm } from '../app/utils/lock.ts'
 
 test('times are New York time', () => {
   assert.equal(fmtET('2027-01-06T21:00:00Z'), 'Wed, Jan 6, 4:00:00 PM')
@@ -31,4 +31,29 @@ test('settings in the form units', () => {
 
 test('move results read as counts', () => {
   assert.equal(describeEvent({ t: '', kind: 'migration_ended', detail: 'in files=4 bytes=11653078 skipped=0 conflicts=0 failed=0 ' }), 'Move in ended: 4 files, 11.7 MB, 0 skipped, 0 conflicts, 0 failed')
+})
+
+test('time remaining as a range in plain words', () => {
+  assert.equal(fmtRange(2 * 86400 + 3600, 4 * 86400 - 3600), '2 to 4 days')
+  assert.equal(fmtRange(5 * 3600, 8 * 3600), '5 to 8 hours')
+  assert.equal(fmtRange(40 * 60, 55 * 60), '40 to 55 minutes')
+  assert.equal(fmtRange(3 * 86400, 3 * 86400), 'about 3 days')
+  assert.equal(fmtRange(undefined, 5), '')
+})
+
+test('speeds and stop reasons', () => {
+  assert.equal(fmtRate(14.2e6), '14.2 MB/s')
+  assert.equal(fmtRate(0), '–')
+  assert.match(haltText('checksum_mismatch'), /original was kept/)
+  assert.match(haltText('array_degraded'), /RAID/)
+  assert.equal(haltText('something_new'), 'Stopped (something_new).')
+  assert.match(describeEvent({ t: '', kind: 'migration_halted', detail: 'low_free_space' }), /STOPPED.*full/)
+})
+
+test('move states', () => {
+  const m = { state: 'paused', paused_by: 'array_check' } as any
+  assert.match(migrationState(m).title, /RAID array is being checked/)
+  assert.equal(migrationState({ ...m, paused_by: 'you' }).title, 'Paused by you')
+  assert.equal(migrationState({ state: 'stopped' } as any).tone, 'bad')
+  assert.equal(migrationState({ state: 'done', locked: true } as any).title, 'Done, and locked')
 })

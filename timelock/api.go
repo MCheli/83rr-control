@@ -178,16 +178,17 @@ func (a *API) Handler() http.Handler {
 		}
 		writeJSON(w, 200, map[string]bool{"locked": true})
 	}))
-	mux.HandleFunc("POST /v1/recovery/reveal", a.signed(func(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
-		block, err := a.e.RevealRecovery()
-		if err != nil {
-			errJSON(w, 409, safeErr(err))
+	mux.HandleFunc("POST /v1/migration/pause", a.signed(func(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
+		logf("migration pause requested")
+		if err := a.e.PauseMigration(); err != nil {
+			errJSON(w, 409, userMessage(err))
 			return
 		}
-		writeJSON(w, 200, map[string]string{"recovery_key": block})
+		writeJSON(w, 200, a.e.Status())
 	}))
-	mux.HandleFunc("POST /v1/recovery/confirm", a.signed(func(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
-		if err := a.e.ConfirmRecovery(); err != nil {
+	mux.HandleFunc("POST /v1/migration/resume", a.signed(func(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
+		logf("migration resume requested")
+		if err := a.e.ResumeMigration(); err != nil {
 			errJSON(w, 409, userMessage(err))
 			return
 		}
@@ -249,6 +250,7 @@ func (a *API) metrics(w http.ResponseWriter, r *http.Request) {
 		sw = 1
 	}
 	fmt.Fprintf(&b, "timelock_swap_disabled %d\n", sw)
+	writeMigrationMetrics(&b, s.Migration)
 	if s.OpensAt != nil {
 		fmt.Fprintln(&b, "# HELP timelock_opens_at_seconds When the current lock opens (unix seconds).")
 		fmt.Fprintln(&b, "# TYPE timelock_opens_at_seconds gauge")
@@ -289,30 +291,14 @@ func (a *API) serveCtl(path string) error {
 	mux.HandleFunc("POST /migrate/{dir}", func(w http.ResponseWriter, r *http.Request) {
 		after(w, a.e.StartMigration(r.PathValue("dir")))
 	})
-	mux.HandleFunc("POST /migrate-stop", func(w http.ResponseWriter, r *http.Request) {
-		a.e.StopMigration()
-		writeJSON(w, 200, a.e.Status())
-	})
+	mux.HandleFunc("POST /migrate-stop", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.PauseMigration()) })
+	mux.HandleFunc("POST /migrate-pause", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.PauseMigration()) })
+	mux.HandleFunc("POST /migrate-resume", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.ResumeMigration()) })
 	mux.HandleFunc("POST /start", func(w http.ResponseWriter, r *http.Request) {
 		res, err := a.e.Start(ctx)
 		reply(w, res, err)
 	})
 	mux.HandleFunc("POST /end", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.End("end_now")) })
-	mux.HandleFunc("POST /recovery-reveal", func(w http.ResponseWriter, r *http.Request) {
-		block, err := a.e.RevealRecovery()
-		reply(w, map[string]string{"recovery_key": block}, err)
-	})
-	mux.HandleFunc("POST /recovery-confirm", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.ConfirmRecovery()) })
-	mux.HandleFunc("POST /recover", func(w http.ResponseWriter, r *http.Request) {
-		b, err := io.ReadAll(io.LimitReader(r.Body, 8192))
-		if err != nil {
-			errJSON(w, 400, "bad body")
-			return
-		}
-		res, err := a.e.Recover(string(b))
-		wipe(b)
-		reply(w, res, err)
-	})
 	mux.HandleFunc("POST /settings", func(w http.ResponseWriter, r *http.Request) {
 		var s Settings
 		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
@@ -323,4 +309,52 @@ func (a *API) serveCtl(path string) error {
 	})
 	go func() { _ = http.Serve(l, mux) }()
 	return nil
+}
+
+// writeMigrationMetrics: counts, bytes, speed and state only (never a name).
+func writeMigrationMetrics(b *strings.Builder, m *MigrationStatus) {
+	gauge := func(name, help string, v any) {
+		fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n%s %v\n", name, help, name, name, v)
+	}
+	state := "none"
+	var files, filesT, bytes, bytesT, checks, last int64
+	var speed float64
+	halted := ""
+	if m != nil {
+		state = m.State
+		if m.State == "paused" && m.PausedBy == "array_check" {
+			state = "waiting_array"
+		}
+		files, filesT, bytes, bytesT, checks = m.FilesDone, m.FilesTotal, m.BytesDone, m.BytesTotal, m.ChecksFailed
+		speed = m.SpeedNow
+		halted = m.Halted
+		if m.LastProgress != nil {
+			last = m.LastProgress.Unix()
+		}
+	}
+	fmt.Fprintln(b, "# HELP timelock_migration_state The migration's state (1 for the current one).")
+	fmt.Fprintln(b, "# TYPE timelock_migration_state gauge")
+	for _, s := range []string{"none", "running", "paused", "waiting_array", "stopped", "done"} {
+		v := 0
+		if s == state {
+			v = 1
+		}
+		fmt.Fprintf(b, "timelock_migration_state{state=%q} %d\n", s, v)
+	}
+	fmt.Fprintln(b, "# HELP timelock_migration_halted 1 for the reason the migration stopped at a problem.")
+	fmt.Fprintln(b, "# TYPE timelock_migration_halted gauge")
+	for _, r := range HaltReasons {
+		v := 0
+		if r == halted {
+			v = 1
+		}
+		fmt.Fprintf(b, "timelock_migration_halted{reason=%q} %d\n", r, v)
+	}
+	gauge("timelock_migration_files_done", "Files moved so far.", files)
+	gauge("timelock_migration_files_total", "Files counted when the run started (or moved, if more).", filesT)
+	gauge("timelock_migration_bytes_done", "Bytes moved so far.", bytes)
+	gauge("timelock_migration_bytes_total", "Bytes counted when the run started (or moved, if more).", bytesT)
+	gauge("timelock_migration_speed_bytes_per_second", "End-to-end speed (copy and check) over the last 2 minutes.", int64(speed))
+	gauge("timelock_migration_checks_failed", "Copies that failed their read-back check.", checks)
+	gauge("timelock_migration_last_progress_seconds", "When the migration last made progress (unix seconds, 0 if never).", last)
 }

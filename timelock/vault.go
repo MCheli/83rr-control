@@ -175,6 +175,7 @@ type Mount struct {
 	cmd        *exec.Cmd
 	exited     chan struct{}
 	connID     uint32 // /sys/fs/fuse/connections/<id>
+	ctlSock    string // gocryptfs -ctlsock (EncryptPath, for the migration's read-back check)
 }
 
 // stagingDir is where gocryptfs itself mounts: a neutral path, so `ps` and
@@ -185,12 +186,6 @@ var stagingRoot = "/run/timelock"
 // MountVault starts gocryptfs in the foreground and waits until the mount is visible.
 func MountVault(label, cipherDir, conf, mountpoint string, k *Key) (*Mount, error) {
 	return mountVault(label, cipherDir, conf, mountpoint, nil, k.Bytes())
-}
-
-// MountWithMasterKey mounts with a recovery key (the vault's master key, hex) read
-// by gocryptfs from stdin: no password and no drand round needed.
-func MountWithMasterKey(label, cipherDir, conf, mountpoint string, masterHex []byte) (*Mount, error) {
-	return mountVault(label, cipherDir, conf, mountpoint, []string{"-masterkey=stdin"}, masterHex)
 }
 
 func mountVault(label, cipherDir, conf, mountpoint string, extra []string, secret []byte) (*Mount, error) {
@@ -204,8 +199,10 @@ func mountVault(label, cipherDir, conf, mountpoint string, extra []string, secre
 	if err := detachAll(staging); err != nil {
 		return nil, err
 	}
+	sock := staging + ".ctl"
+	_ = os.Remove(sock)
 	args := append([]string{"-fg", "-q", "-nosyslog", "-allow_other",
-		"-fsname", "timelock-" + label, "-config", conf}, extra...)
+		"-fsname", "timelock-" + label, "-config", conf, "-ctlsock", sock}, extra...)
 	cmd := exec.Command(gocryptfsBin, append(args, cipherDir, staging)...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -220,7 +217,7 @@ func mountVault(label, cipherDir, conf, mountpoint string, extra []string, secre
 	_, _ = stdin.Write(secret)       // nosemgrep: dangerous-command-write -- the password or master key on gocryptfs's stdin, no shell
 	_, _ = stdin.Write([]byte{'\n'}) // nosemgrep: dangerous-command-write
 	stdin.Close()
-	m := &Mount{Label: label, Mountpoint: mountpoint, staging: staging, cmd: cmd, exited: make(chan struct{})}
+	m := &Mount{Label: label, Mountpoint: mountpoint, staging: staging, cmd: cmd, exited: make(chan struct{}), ctlSock: sock}
 	var waitErr error
 	go func() { waitErr = cmd.Wait(); close(m.exited) }()
 	deadline := time.Now().Add(30 * time.Second)
@@ -347,48 +344,3 @@ func safeErr(err error) string {
 	}
 	return s
 }
-
-var xrayBin = "/usr/local/bin/gocryptfs-xray"
-
-// DumpMasterKey returns a vault's master key (64 hex characters) using its
-// password, through gocryptfs-xray (password on stdin, output kept in memory).
-func DumpMasterKey(conf string, k *Key) ([]byte, error) {
-	cmd := exec.Command(xrayBin, "-dumpmasterkey", conf)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, err
-	}
-	var out limitedBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = io.Discard
-	if err := spawn(cmd); err != nil {
-		stdin.Close()
-		return nil, classify(err)
-	}
-	_, _ = stdin.Write(k.Bytes())    // nosemgrep: dangerous-command-write -- the password on gocryptfs-xray's stdin, no shell
-	_, _ = stdin.Write([]byte{'\n'}) // nosemgrep: dangerous-command-write
-	stdin.Close()
-	if err := cmd.Wait(); err != nil {
-		out.wipe()
-		return nil, classify(err)
-	}
-	mk := []byte(strings.TrimSpace(string(out.b)))
-	out.wipe()
-	if len(mk) != 64 {
-		wipe(mk)
-		return nil, errors.New("unexpected master key format")
-	}
-	return mk, nil
-}
-
-type limitedBuffer struct{ b []byte }
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if len(l.b)+len(p) > 4096 {
-		return 0, errors.New("too much output")
-	}
-	l.b = append(l.b, p...)
-	return len(p), nil
-}
-
-func (l *limitedBuffer) wipe() { wipe(l.b) }
