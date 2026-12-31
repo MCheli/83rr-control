@@ -184,3 +184,15 @@ def test_lock_service_down_is_502(env):
         "http://timelock", TL_SECRET, httpx.Client(transport=httpx.MockTransport(down)))
     r = lockc.get("/api/lock/status")
     assert r.status_code == 502 and "unavailable" in r.json()["error"]
+
+
+def test_recovery_routes_need_csrf_and_are_not_cached(env):
+    server, lockc, google, tl, _ = env
+    handoff(server, lockc, google)
+    assert lockc.post("/api/lock/recovery/reveal").status_code == 403
+    csrf = lockc.get("/api/lock/me").json()["csrf_token"]
+    r = lockc.post("/api/lock/recovery/reveal", headers={"X-CSRF-Token": csrf})
+    assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+    assert tl.calls[-1][:2] == ("POST", "/v1/recovery/reveal")
+    r = lockc.post("/api/lock/recovery/confirm", headers={"X-CSRF-Token": csrf})
+    assert tl.calls[-1][:2] == ("POST", "/v1/recovery/confirm")

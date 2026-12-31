@@ -31,6 +31,9 @@ type Config struct {
 	SkipYoungerMinutes int `json:"skip_younger_than_minutes"`
 	// Stop the migration when free space would fall below this (default 50 GiB).
 	MinFreeBytes int64 `json:"min_free_bytes"`
+	// IO priority of the migration: "idle" (default: only uses the disk when nothing
+	// else wants it) or "best-effort" (normal priority, lowest level).
+	IOPriority string `json:"io_priority"`
 	// Override the drand endpoints (tests only, e.g. to prove behaviour when blocked).
 	DrandEndpoints []string `json:"drand_endpoints"`
 }
@@ -53,6 +56,13 @@ func LoadConfig(stateDir string) (*Config, error) {
 	}
 	if c.SkipYoungerMinutes == 0 {
 		c.SkipYoungerMinutes = 10
+	}
+	switch c.IOPriority {
+	case "":
+		c.IOPriority = "idle"
+	case "idle", "best-effort":
+	default:
+		return nil, errors.New("config.json: io_priority must be idle or best-effort")
 	}
 	if c.MinFreeBytes == 0 {
 		c.MinFreeBytes = 50 << 30
@@ -118,6 +128,9 @@ type StateFile struct {
 	Settings Settings `json:"settings"`
 	// Migrating: a migration (or its reverse) was running; resume it after a restart.
 	Migrating string `json:"migrating,omitempty"` // "", "in", "out"
+	// RecoveryConfirmed: the recovery key was shown and "I wrote it down" pressed
+	// (it is never stored; this only stops it being shown again).
+	RecoveryConfirmed bool `json:"recovery_confirmed,omitempty"`
 }
 
 func loadState(stateDir string) StateFile {

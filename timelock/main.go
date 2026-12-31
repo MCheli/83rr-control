@@ -34,6 +34,9 @@ func usage() {
   timelock ctl migrate-stop      stop a running move after the current file
   timelock ctl finish-setup      the first lock: destroy the setup key, seal for now + period
   timelock ctl start|end         start or end a session (same checks as the page)
+  timelock ctl recovery-reveal   show the recovery key (setting up only; the page is the usual place)
+  timelock ctl recovery-confirm  "I wrote it down": it can't be shown again
+  timelock ctl recover < block   open with the recovery key (if one was written down during setup)
   timelock version`)
 	os.Exit(2)
 }
@@ -82,6 +85,9 @@ func serve() {
 	}
 	if v := os.Getenv("TIMELOCK_GOCRYPTFS"); v != "" {
 		gocryptfsBin = v
+	}
+	if v := os.Getenv("TIMELOCK_GOCRYPTFS_XRAY"); v != "" {
+		xrayBin = v
 	}
 	e, err := NewEngine(dir)
 	if err != nil {
@@ -160,8 +166,15 @@ func ctl(cmd string) int {
 	switch cmd {
 	case "status", "events":
 		method, path = "GET", "/"+cmd
-	case "setup", "finish-setup", "start", "end", "migrate-stop":
+	case "setup", "finish-setup", "start", "end", "migrate-stop", "recovery-reveal", "recovery-confirm":
 		path = "/" + cmd
+	case "recover":
+		// the recovery key block, typed or pasted on stdin (never argv)
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, 8192))
+		if err != nil {
+			return 2
+		}
+		path, body = "/recover", bytes.NewReader(b)
 	case "migrate-in":
 		path = "/migrate/in"
 	case "migrate-out":

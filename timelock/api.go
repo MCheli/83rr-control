@@ -178,6 +178,21 @@ func (a *API) Handler() http.Handler {
 		}
 		writeJSON(w, 200, map[string]bool{"locked": true})
 	}))
+	mux.HandleFunc("POST /v1/recovery/reveal", a.signed(func(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
+		block, err := a.e.RevealRecovery()
+		if err != nil {
+			errJSON(w, 409, safeErr(err))
+			return
+		}
+		writeJSON(w, 200, map[string]string{"recovery_key": block})
+	}))
+	mux.HandleFunc("POST /v1/recovery/confirm", a.signed(func(w http.ResponseWriter, r *http.Request, _ string, _ []byte) {
+		if err := a.e.ConfirmRecovery(); err != nil {
+			errJSON(w, 409, userMessage(err))
+			return
+		}
+		writeJSON(w, 200, a.e.Status())
+	}))
 	mux.HandleFunc("PUT /v1/settings", a.signed(func(w http.ResponseWriter, r *http.Request, user string, body []byte) {
 		var s Settings
 		dec := json.NewDecoder(strings.NewReader(string(body)))
@@ -283,6 +298,21 @@ func (a *API) serveCtl(path string) error {
 		reply(w, res, err)
 	})
 	mux.HandleFunc("POST /end", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.End("end_now")) })
+	mux.HandleFunc("POST /recovery-reveal", func(w http.ResponseWriter, r *http.Request) {
+		block, err := a.e.RevealRecovery()
+		reply(w, map[string]string{"recovery_key": block}, err)
+	})
+	mux.HandleFunc("POST /recovery-confirm", func(w http.ResponseWriter, r *http.Request) { after(w, a.e.ConfirmRecovery()) })
+	mux.HandleFunc("POST /recover", func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(io.LimitReader(r.Body, 8192))
+		if err != nil {
+			errJSON(w, 400, "bad body")
+			return
+		}
+		res, err := a.e.Recover(string(b))
+		wipe(b)
+		reply(w, res, err)
+	})
 	mux.HandleFunc("POST /settings", func(w http.ResponseWriter, r *http.Request) {
 		var s Settings
 		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {

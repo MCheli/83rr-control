@@ -8,9 +8,10 @@ package main
 //	state.json          settings for the next session; migration flag
 //	events.jsonl        times and kinds only
 //	vaults/<L>/         gocryptfs cipher directories (no config inside)
-//	gens/<id>/          one generation: <L>.conf for every vault, key.tlock, meta.json
+//	gens/<id>/          one generation: <L>.conf for every vault, key.tlock, meta.json,
+//	                    each twice (<name> and <name>.2; meta.json holds their SHA-256)
 //	current -> gens/<id>  the one generation that matches the vaults' password
-//	setup.key           only while setting up (before the first lock)
+//	setup.key(.2)       only while setting up (before the first lock)
 //
 // Crash safety: a new generation is written completely (configs re-keyed from
 // copies, sealed key, meta, all fsynced) beside the current one, then `current`
@@ -55,6 +56,8 @@ type Meta struct {
 	Setup       bool      `json:"setup,omitempty"`
 	UnlockRound uint64    `json:"unlock_round,omitempty"`
 	Labels      []string  `json:"labels"`
+	// SHA-256 of every other file of the generation (each exists twice: <name> and <name>.2)
+	Sums map[string]string `json:"sums"`
 }
 
 type Engine struct {
@@ -96,7 +99,11 @@ func NewEngine(dir string) (*Engine, error) {
 		events: &EventLog{path: filepath.Join(dir, "events.jsonl")}}
 	if cfg.TestMode {
 		// test mode: log each step of a start, so kill tests can tell where they hit
-		e.stepHook = func(s string) { logf("step %s", s) }
+		pause := time.Duration(0)
+		if v, err := strconv.Atoi(os.Getenv("TIMELOCK_TEST_STEP_PAUSE_MS")); err == nil && v > 0 {
+			pause = time.Duration(v) * time.Millisecond // widens each step so kill tests can land inside it
+		}
+		e.stepHook = func(s string) { logf("step %s", s); time.Sleep(pause) }
 		if v := os.Getenv("TIMELOCK_TEST_CLOCK_OFFSET"); v != "" {
 			if off, err := time.ParseDuration(v); err == nil {
 				e.clockOffset = off
@@ -124,15 +131,11 @@ func (e *Engine) readCurrent() (string, *Meta, error) {
 		return "", nil, err
 	}
 	gdir := e.p(target)
-	data, err := os.ReadFile(filepath.Join(gdir, "meta.json"))
+	m, err := readMeta(gdir)
 	if err != nil {
 		return "", nil, err
 	}
-	var m Meta
-	if err := json.Unmarshal(data, &m); err != nil {
-		return "", nil, err
-	}
-	return gdir, &m, nil
+	return gdir, m, nil
 }
 
 func newID() string {
@@ -154,9 +157,9 @@ func (e *Engine) flip(id string) error {
 	return fsyncDir(e.dir)
 }
 
-func (e *Engine) writeMeta(gdir string, m *Meta) error {
+func (e *Engine) writeMeta(gdir string, m *Meta) ([]byte, error) {
 	data, _ := json.MarshalIndent(m, "", "  ")
-	return writeFileDurable(filepath.Join(gdir, "meta.json"), data, 0o400)
+	return data, writeTwin(filepath.Join(gdir, "meta.json"), data, 0o400)
 }
 
 // cleanupGens destroys every generation and leftover that is not `current`.
@@ -217,6 +220,9 @@ func (e *Engine) Boot() {
 	}
 	_, meta, err := e.readCurrent()
 	_, keyErr := os.Stat(e.p("setup.key"))
+	if keyErr != nil {
+		_, keyErr = os.Stat(e.p("setup.key") + twinSuffix)
+	}
 	switch {
 	case err != nil && keyErr == nil:
 		e.phase = PhaseSettingUp
@@ -245,7 +251,7 @@ func (e *Engine) Boot() {
 		}
 	default:
 		if keyErr == nil {
-			_ = secureDelete(e.p("setup.key")) // left over from the first lock
+			e.destroySetupKey() // left over from the first lock
 		}
 		e.phase = PhaseLocked
 		e.events.Add("boot", "locked")
@@ -273,7 +279,10 @@ func (e *Engine) broken(why string) {
 }
 
 func (e *Engine) readSetupKey() (*Key, error) {
-	data, err := os.ReadFile(e.p("setup.key"))
+	data, _, err := readTwin(e.p("setup.key"), func(b []byte) error {
+		_, err := KeyFromBytes([]byte(strings.TrimSpace(string(b))))
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -281,8 +290,16 @@ func (e *Engine) readSetupKey() (*Key, error) {
 	return KeyFromBytes([]byte(strings.TrimSpace(string(data))))
 }
 
+func (e *Engine) destroySetupKey() {
+	for _, p := range []string{e.p("setup.key"), e.p("setup.key") + twinSuffix} {
+		if err := secureDelete(p); err != nil {
+			logf("setup key not removed: %s", safeErr(err))
+		}
+	}
+}
+
 func (e *Engine) mountWithSetupKey() error {
-	gdir, _, err := e.readCurrent()
+	gdir, meta, err := e.readCurrent()
 	if err != nil {
 		return err
 	}
@@ -291,19 +308,25 @@ func (e *Engine) mountWithSetupKey() error {
 		return err
 	}
 	defer k.Destroy()
-	return e.mountAll(gdir, k)
+	return e.mountAll(gdir, meta, k)
 }
 
-func (e *Engine) mountAll(gdir string, k *Key) error {
+func (e *Engine) mountAll(gdir string, meta *Meta, k *Key) error {
 	var ms []*Mount
 	for _, en := range e.cfg.Entries {
 		var m *Mount
-		var err error
+		conf, _, err := genFile(gdir, meta, en.Label+".conf")
+		if err != nil {
+			for _, x := range ms {
+				_ = x.Kill()
+			}
+			return fmt.Errorf("vault %s: %w", en.Label, err)
+		}
 		for try := 0; try < 3; try++ {
 			if err = prepareMountpoint(en.Mountpoint); err != nil {
 				continue
 			}
-			m, err = MountVault(en.Label, e.p("vaults", en.Label), filepath.Join(gdir, en.Label+".conf"), en.Mountpoint, k)
+			m, err = MountVault(en.Label, e.p("vaults", en.Label), conf, en.Mountpoint, k)
 			if err == nil {
 				break
 			}
@@ -367,16 +390,18 @@ func (e *Engine) killMountsLocked() error {
 // rekey writes a new generation whose configs open with a fresh key sealed to
 // unlockRound, flips `current` to it and destroys the old one. It returns the
 // new key (caller destroys it).
-func (e *Engine) rekey(oldGen string, oldK *Key, latest, unlockRound uint64) (*Key, string, error) {
+func (e *Engine) rekey(oldGen string, oldMeta *Meta, oldK *Key, latest, unlockRound uint64) (*Key, string, *Meta, error) {
 	e.step("canary")
 	if err := e.drand.Canary(latest); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	newK, err := NewRandomKey()
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	fail := func(err error) (*Key, string, error) { newK.Destroy(); return nil, "", err }
+	fail := func(err error) (*Key, string, *Meta, error) { newK.Destroy(); return nil, "", nil, err }
+	sums := map[string]string{}
+	written := map[string][]byte{}
 	id := newID()
 	gdir := e.p("gens", id)
 	if err := os.Mkdir(gdir, 0o700); err != nil {
@@ -385,14 +410,27 @@ func (e *Engine) rekey(oldGen string, oldK *Key, latest, unlockRound uint64) (*K
 	for _, en := range e.cfg.Entries {
 		e.step("passwd-" + en.Label)
 		cipher := e.p("vaults", en.Label)
-		if err := ChangePassword(cipher, filepath.Join(oldGen, en.Label+".conf"),
-			filepath.Join(gdir, en.Label+".conf"), oldK, newK); err != nil {
+		oldConf, _, err := genFile(oldGen, oldMeta, en.Label+".conf")
+		if err != nil {
+			return fail(fmt.Errorf("vault %s: %w", en.Label, err))
+		}
+		name := en.Label + ".conf"
+		newConf := filepath.Join(gdir, name)
+		if err := ChangePassword(cipher, oldConf, newConf, oldK, newK); err != nil {
 			return fail(fmt.Errorf("vault %s: %w", en.Label, err))
 		}
 		e.step("check-" + en.Label)
-		if err := CheckPassword(cipher, filepath.Join(gdir, en.Label+".conf"), newK); err != nil {
+		if err := CheckPassword(cipher, newConf, newK); err != nil {
 			return fail(fmt.Errorf("vault %s check: %w", en.Label, err))
 		}
+		data, err := readBack(newConf)
+		if err != nil {
+			return fail(err)
+		}
+		if err := writeFileDurable(newConf+twinSuffix, data, 0o400); err != nil {
+			return fail(err)
+		}
+		sums[name], written[name] = sumHex(data), data
 	}
 	e.step("seal")
 	sealed, err := e.drand.Seal(newK.Bytes(), unlockRound)
@@ -402,15 +440,28 @@ func (e *Engine) rekey(oldGen string, oldK *Key, latest, unlockRound uint64) (*K
 	if r, err := SealedRound(sealed); err != nil || r != unlockRound {
 		return fail(errors.New("sealed blob has the wrong round"))
 	}
-	if err := writeFileDurable(filepath.Join(gdir, "key.tlock"), sealed, 0o400); err != nil {
+	if err := writeTwin(filepath.Join(gdir, "key.tlock"), sealed, 0o400); err != nil {
 		return fail(err)
 	}
+	sums["key.tlock"], written["key.tlock"] = sumHex(sealed), sealed
 	labels := []string{}
 	for _, en := range e.cfg.Entries {
 		labels = append(labels, en.Label)
 	}
 	e.step("meta")
-	if err := e.writeMeta(gdir, &Meta{ID: id, Created: time.Now().UTC(), UnlockRound: unlockRound, Labels: labels}); err != nil {
+	meta := &Meta{ID: id, Created: time.Now().UTC(), UnlockRound: unlockRound, Labels: labels, Sums: sums}
+	metaData, err := e.writeMeta(gdir, meta)
+	if err != nil {
+		return fail(err)
+	}
+	written["meta.json"] = metaData
+	e.step("verify")
+	for name, data := range written {
+		if err := verifyTwin(filepath.Join(gdir, name), data); err != nil {
+			return fail(err)
+		}
+	}
+	if _, err := readMeta(gdir); err != nil {
 		return fail(err)
 	}
 	if err := fsyncDir(gdir); err != nil {
@@ -428,7 +479,7 @@ func (e *Engine) rekey(oldGen string, oldK *Key, latest, unlockRound uint64) (*K
 	if err := e.cleanupGens(); err != nil {
 		logf("old generation not fully destroyed: %s", safeErr(err))
 	}
-	return newK, gdir, nil
+	return newK, gdir, meta, nil
 }
 
 // ---- start / end -----------------------------------------------------------
@@ -469,7 +520,7 @@ func (e *Engine) Start(ctx context.Context) (*StartResult, error) {
 		return nil, fmt.Errorf("%w: opens %s", ErrTooEarly, RoundTime(meta.UnlockRound).Format(time.RFC3339))
 	}
 	e.step("open-old")
-	sealed, err := os.ReadFile(filepath.Join(gdir, "key.tlock"))
+	_, sealed, err := genFile(gdir, meta, "key.tlock")
 	if err != nil {
 		return nil, err
 	}
@@ -493,14 +544,14 @@ func (e *Engine) Start(ctx context.Context) (*StartResult, error) {
 
 	startT := RoundTime(latest)
 	unlock := RoundAfter(startT.Add(time.Duration(st.Settings.PeriodSeconds) * time.Second))
-	newK, newGen, err := e.rekey(gdir, oldK, latest, unlock)
+	newK, newGen, newMeta, err := e.rekey(gdir, meta, oldK, latest, unlock)
 	if err != nil {
 		e.events.Add("start_failed", "rekey")
 		return nil, err
 	}
 	defer newK.Destroy()
 	e.step("mount")
-	if err := e.mountAll(newGen, newK); err != nil {
+	if err := e.mountAll(newGen, newMeta, newK); err != nil {
 		e.relockFails++
 		e.events.Add("start_failed", "mount")
 		e.killMountsLocked()
@@ -604,7 +655,10 @@ func (e *Engine) Setup() error {
 		return err
 	}
 	defer k.Destroy()
-	if err := writeFileDurable(e.p("setup.key"), k.Bytes(), 0o600); err != nil {
+	if err := writeTwin(e.p("setup.key"), k.Bytes(), 0o600); err != nil {
+		return err
+	}
+	if err := verifyTwin(e.p("setup.key"), k.Bytes()); err != nil {
 		return err
 	}
 	id := newID()
@@ -613,18 +667,38 @@ func (e *Engine) Setup() error {
 		return err
 	}
 	labels := []string{}
+	sums := map[string]string{}
+	written := map[string][]byte{}
 	for _, en := range e.cfg.Entries {
 		v := e.p("vaults", en.Label)
 		if err := os.MkdirAll(v, 0o700); err != nil {
 			return err
 		}
-		if err := InitVault(v, filepath.Join(gdir, en.Label+".conf"), k); err != nil {
+		name := en.Label + ".conf"
+		conf := filepath.Join(gdir, name)
+		if err := InitVault(v, conf, k); err != nil {
 			return fmt.Errorf("vault %s: %w", en.Label, err)
 		}
+		data, err := readBack(conf)
+		if err != nil {
+			return err
+		}
+		if err := writeFileDurable(conf+twinSuffix, data, 0o400); err != nil {
+			return err
+		}
+		sums[name], written[name] = sumHex(data), data
 		labels = append(labels, en.Label)
 	}
-	if err := e.writeMeta(gdir, &Meta{ID: id, Created: time.Now().UTC(), Setup: true, Labels: labels}); err != nil {
+	meta := &Meta{ID: id, Created: time.Now().UTC(), Setup: true, Labels: labels, Sums: sums}
+	metaData, err := e.writeMeta(gdir, meta)
+	if err != nil {
 		return err
+	}
+	written["meta.json"] = metaData
+	for name, data := range written {
+		if err := verifyTwin(filepath.Join(gdir, name), data); err != nil {
+			return err
+		}
 	}
 	if err := fsyncDir(e.p("gens")); err != nil {
 		return err
@@ -632,7 +706,7 @@ func (e *Engine) Setup() error {
 	if err := e.flip(id); err != nil {
 		return err
 	}
-	if err := e.mountAll(gdir, k); err != nil {
+	if err := e.mountAll(gdir, meta, k); err != nil {
 		e.broken("setup mount: " + safeErr(err))
 		return err
 	}
@@ -674,15 +748,13 @@ func (e *Engine) FinishSetup(ctx context.Context) (time.Time, error) {
 		return time.Time{}, err
 	}
 	unlock := RoundAfter(RoundTime(latest).Add(time.Duration(st.Settings.PeriodSeconds) * time.Second))
-	newK, _, err := e.rekey(gdir, k, latest, unlock)
+	newK, _, _, err := e.rekey(gdir, meta, k, latest, unlock)
 	if err != nil {
-		_ = e.mountAll(gdir, k)
+		_ = e.mountAll(gdir, meta, k)
 		return time.Time{}, err
 	}
 	newK.Destroy()
-	if err := secureDelete(e.p("setup.key")); err != nil {
-		logf("setup key not removed: %s", safeErr(err))
-	}
+	e.destroySetupKey()
 	st.Migrating = ""
 	_ = saveState(e.dir, st)
 	e.phase = PhaseLocked
@@ -710,6 +782,8 @@ type Status struct {
 	ServerTime     time.Time  `json:"server_time"`
 	SwapLimit      string     `json:"swap_limit"`
 	RelockFailures int        `json:"relock_failures"`
+	// The recovery key can still be shown (setting up, not yet confirmed).
+	RecoveryAvailable bool `json:"recovery_available"`
 }
 
 type DrandInfo struct {
@@ -751,6 +825,7 @@ func (e *Engine) Status() Status {
 	}
 	nl := e.now().Add(time.Duration(st.Settings.PeriodSeconds) * time.Second).UTC()
 	s.NextLockUntil = &nl
+	s.RecoveryAvailable = e.phase == PhaseSettingUp && !st.RecoveryConfirmed
 	if e.mig != nil {
 		p := e.mig.progress()
 		s.Migration = &p

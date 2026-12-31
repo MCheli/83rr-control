@@ -25,6 +25,9 @@ const notice = ref<string | null>(null)
 const now = ref(Date.now())
 const skew = ref(0) // server clock minus browser clock, ms
 const theme = useTheme()
+// The optional recovery key: only in "setting up", shown until "I wrote it down".
+const recoveryKey = ref<string | null>(null)
+const recoveryMsg = ref<string | null>(null)
 
 async function getJSON<T>(url: string): Promise<{ ok: boolean; status: number; data: T | any }> {
   const r = await fetch(url, { cache: 'no-store', credentials: 'same-origin' })
@@ -118,6 +121,19 @@ async function saveSettings() {
   settingsMsg.value = 'Saved. Takes effect from the next session on.'
   status.value = data
   loadEvents()
+}
+
+async function revealRecovery() {
+  recoveryMsg.value = null
+  const r = await post('/api/lock/recovery/reveal')
+  if (!r.ok) recoveryMsg.value = r.data?.error || 'Not available.'
+  else recoveryKey.value = r.data.recovery_key
+}
+async function confirmRecovery() {
+  const r = await post('/api/lock/recovery/confirm')
+  recoveryKey.value = null
+  recoveryMsg.value = r.ok ? 'Done. It can never be shown again.' : r.data?.error || 'Not saved.'
+  await Promise.all([loadStatus(), loadEvents()])
 }
 
 async function signOut() {
@@ -251,9 +267,25 @@ onBeforeUnmount(() => {
                 <div class="tnum text-[12.5px] text-muted">
                   {{ status.migration.files_done }} / {{ status.migration.files_total }} files · {{ fmtBytes(status.migration.bytes_done) }} / {{ fmtBytes(status.migration.bytes_total) }}
                   <span v-if="status.migration.skipped_open + status.migration.skipped_young"> · {{ status.migration.skipped_open + status.migration.skipped_young }} skipped (in use or recently changed)</span>
+                  <span v-if="status.migration.conflicts"> · {{ status.migration.conflicts }} name conflicts (left alone)</span>
                   <span v-if="status.migration.failed"> · {{ status.migration.failed }} failed</span>
                 </div>
               </div>
+              <div v-if="status.recovery_available || recoveryKey || recoveryMsg" class="rounded-lg border border-line-2 p-3" data-testid="recovery">
+                <div class="mb-1 text-[14px] font-medium">Recovery key (optional)</div>
+                <p class="mb-2 text-[12.5px] text-muted">
+                  If the drand time beacon ever shut down for good while locked, the folders could not be opened again. This key opens
+                  them without it, at any time, so write it on paper and keep it away from the server. It can be shown only now, while
+                  setting up, and only until you confirm. Locking works without it.
+                </p>
+                <template v-if="recoveryKey">
+                  <pre class="mb-2 overflow-x-auto rounded-md bg-surface-3 p-3 font-mono text-[12.5px] leading-relaxed whitespace-pre" data-testid="recovery-key">{{ recoveryKey }}</pre>
+                  <button class="btn btn-primary" data-testid="recovery-confirm" @click="confirmRecovery">I wrote it down</button>
+                </template>
+                <button v-else-if="status.recovery_available" class="btn" data-testid="recovery-reveal" @click="revealRecovery">Show the recovery key</button>
+                <p v-if="recoveryMsg" class="mt-2 text-[13px] text-fg-2">{{ recoveryMsg }}</p>
+              </div>
+
             </template>
 
             <template v-else-if="status.phase === 'not_set_up'">

@@ -23,8 +23,10 @@ export interface LockStatus {
     skipped_young: number
     skipped_other: number
     failed: number
+    conflicts?: number
   }
   test_mode?: boolean
+  recovery_available?: boolean
   server_time: string
 }
 
@@ -103,6 +105,9 @@ const EVENTS: Record<string, string> = {
   start_failed: 'Start failed',
   relock_failed: 'Relock FAILED',
   settings_changed: 'Settings changed',
+  recovery_key_shown: 'Recovery key shown',
+  recovery_key_confirmed: 'Recovery key written down',
+  recovery_failed: 'Recovery key refused',
   setup_started: 'Setup started',
   setup_finished: 'Setup finished (first lock)',
   migration_started: 'Move started',
@@ -122,6 +127,7 @@ const REASONS: Record<string, string> = {
   setting_up: 'setting up',
   locked: 'locked',
   setup_incomplete: 'setup incomplete',
+  recovery_key: 'with the recovery key',
 }
 
 export function describeEvent(e: LockEvent): string {

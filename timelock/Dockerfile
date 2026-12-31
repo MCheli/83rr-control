@@ -13,10 +13,10 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}"
 # The official static release of gocryptfs, checked against the release asset's sha256.
 ADD --checksum=sha256:3e2e2a5270921e01bfbb46ebc39b614d0146d6961a28de4ba9cc5d43534b8dcf \
     https://github.com/rfjakob/gocryptfs/releases/download/v2.7.0/gocryptfs_v2.7.0_linux-static_amd64.tar.gz /tmp/gocryptfs.tgz
-RUN tar -xzf /tmp/gocryptfs.tgz -C /out gocryptfs && /out/gocryptfs -version
+RUN tar -xzf /tmp/gocryptfs.tgz -C /out gocryptfs gocryptfs-xray && /out/gocryptfs -version
 
 FROM gcr.io/distroless/static-debian13@sha256:4c2cd1dee442c9a99924a378c7c126fac8fef14771579ef567c3f2bdd7a5122a
-COPY --from=build /out/timelock /out/gocryptfs /usr/local/bin/
+COPY --from=build /out/timelock /out/gocryptfs /out/gocryptfs-xray /usr/local/bin/
 # Runs as root on purpose: it mounts FUSE filesystems, sets chattr +i and mlocks
 # its memory. The Deployment makes it a privileged pod (see README.md).
 # nosemgrep: missing-user-entrypoint -- root is required (FUSE mounts, chattr +i, mlockall)

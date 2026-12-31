@@ -37,9 +37,15 @@ in the logs, the metrics or the page names a folder or a file.
      generation directory, check the new password opens them, seal it for
      `start + period` (start = the drand round time, not the host clock),
      write meta, fsync everything;
-  4. flip the `current` symlink to the new generation (one atomic rename);
-  5. destroy the old generation (overwrite, unlink);
-  6. only then mount both vaults (`allow_other`), bound onto the real
+  4. every file of the generation exists twice (`<name>` and `<name>.2`, same
+     directory, same secrecy, destroyed together; `meta.json` holds their
+     SHA-256): both copies are read back from disk with the page cache dropped
+     and compared before the flip, and reads fall back to copy 2 when copy 1 is
+     unreadable or damaged (the configs hold the only wrapped copy of each
+     vault's master key, so one bad block must not lose a vault);
+  5. flip the `current` symlink to the new generation (one atomic rename);
+  6. destroy the old generation (overwrite, unlink);
+  7. only then mount both vaults (`allow_other`), bound onto the real
      mountpoints, which propagate to the host and to other pods.
 
   A `kill -9` at any point leaves either the old generation current (its round
@@ -72,9 +78,9 @@ in the logs, the metrics or the page names a folder or a file.
   state.json                 settings for the next session; migration flag
   events.jsonl               times and kinds only (shown on the page)
   vaults/<A|B>/              gocryptfs cipher directories (no config inside)
-  gens/<id>/                 <A|B>.conf, key.tlock (sealed), meta.json
+  gens/<id>/                 <A|B>.conf, key.tlock (sealed), meta.json, each also as <name>.2
   current -> gens/<id>
-  setup.key                  ONLY while setting up, before the first lock
+  setup.key, setup.key.2     ONLY while setting up, before the first lock
   ctl.sock                   root-only control socket for the CLI
 ```
 
@@ -88,11 +94,14 @@ in the logs, the metrics or the page names a folder or a file.
   ],
   "approved": false,
   "skip_younger_than_minutes": 10,
+  "io_priority": "idle",
   "min_free_bytes": 53687091200
 }
 ```
 
-Labels are one capital letter. `approved` must be `true` before the
+Labels are one capital letter. `io_priority` is the migration's disk
+priority: `idle` (default; only uses the disk when nothing else wants it) or
+`best-effort` (normal, lowest level). `approved` must be `true` before the
 migration tools run. `test_mode` (seconds instead of days, a fake host-clock
 offset honoured) is for throwaway folders only.
 
@@ -107,16 +116,22 @@ kubectl -n timelock exec deploy/timelock -- timelock ctl status
   ... ctl finish-setup   the first lock: setup.key destroyed, sealed for now + period
   ... ctl start | end    same checks as the page
   ... ctl events
+  ... ctl recovery-reveal | recovery-confirm   the optional recovery key (setting up only)
+  ... ctl recover < block                      open with the recovery key, no drand needed
 ```
 
 ## Migration (one time) and undo
 
 `migrate-in` moves one file at a time: skip files that are open (a write lease
-can't be taken) or changed in the last N minutes; copy at idle IO priority to a
-hidden partial name; fsync; keep mode, owner, times, subfolders and symlinks;
-rename; drop both from the page cache; read the copy back through the mount
-and compare SHA-256; check the source didn't change and still isn't open; only
-then unlink it. A kill at any point leaves the source until its copy is
+can't be taken) or changed in the last N minutes; copy at the configured IO
+priority to a hidden partial name, hashing the source while it is read (one
+read); fsync; keep mode, owner, times, subfolders and symlinks; move it into
+place without ever replacing an existing name; drop it from the page cache and
+read the copy back once through the mount, comparing SHA-256; check the source
+didn't change and still isn't open; only then unlink it. If the destination
+already holds a complete file with the same name: same content (a copy
+finished before a crash) means only the source is removed; different content
+is a **conflict**: never overwritten, both kept, counted on the page. A kill at any point leaves the source until its copy is
 verified; a restart resumes on its own (setting up remounts with `setup.key`).
 It stops when free space would fall below `min_free_bytes`. Progress (counts
 and bytes only) is on the page.
@@ -129,12 +144,41 @@ locked yet". `finish-setup` destroys it.
 the `restore_to` folders with the same checks. Then remove the entries from
 `config.json` and restart; the empty vaults and `gens/` can be deleted.
 
+## Recovery key (optional)
+
+If drand quicknet ever shut down for good while the folders are locked, the
+sealed key could never be opened and the files would be lost. While setting up
+(and only then) the page offers **Show the recovery key**: both vaults'
+gocryptfs master keys as one printable block (with a CHECK line that catches
+typos), shown until **I wrote it down** is pressed. It is never logged, stored
+or put in an event, and after the first lock it can't be shown again (the
+setup key that reveals it is destroyed). `timelock ctl recover` reads a typed
+block from stdin and opens both vaults for one session, without drand. The
+first lock works without it. Trade-off: the master keys never change, so the
+paper opens the folders at any time; keep it away from the server.
+
+## Speed
+
+Measured on the R630 (RAID 5, 3 × 3 GB files, end to end including fsyncs and
+the read-back check): moving **in** 18.5 MB/s at `idle` and 13 MB/s at
+`best-effort` while other work loaded the disk (pressure 4 % → 36 %); moving
+**out** (no encryption on write) 55 MB/s at `best-effort`. Moving in is bound by
+gocryptfs's encrypting write path through FUSE (one file at a time) and by
+whatever else uses the disk, more than by the idle priority. Plan about 1 TB
+per 15-20 hours in; a quiet night is the best time.
+
 ## Go-live on the real folders (needs Mark's yes; not done)
 
 1. Stop apps that scan the folders and check free space
    (peak extra space = the largest file).
-2. For each folder: `mv <folder> <folder>.plain` (same filesystem, instant),
-   `mkdir <folder>` (empty).
+2. The original folder is the same path as the mountpoint, so for each folder:
+   `mv <folder> <folder>.plain` (a rename on the same filesystem: instant, no
+   data copied) and `mkdir <folder>` (empty). From this moment readers of
+   `<folder>` see an empty folder; after `ctl setup` they see the vault, which
+   fills file by file at the same relative paths as the move goes on (partial
+   copies are hidden dot-files). Library apps that scan meanwhile see files
+   missing and then back, at the same paths: their settings must keep missing
+   items (runbook). Network-share clients see the same.
 3. In homelab-k8s `apps/timelock/deployment.yaml` point the `folders` volume
    (hostPath and mountPath, the same path) at the folders' parent;
    write `config.json` (root 0600) with both entries and `"approved": true`.
@@ -156,12 +200,14 @@ the `restore_to` folders with the same checks. Then remove the entries from
   destroys the old generation at every start, but ext4 journalling, the RAID
   and any copy made of the state directory can keep old blocks. During a
   session, root can read the master key from gocryptfs's memory.
+- **Outside the lock**: apps that read the folders keep their own data
+  elsewhere (a library app's database, thumbnails, previews and their
+  backups); those are not locked and say what the folders hold.
 - **Root can stop the service and read files during a session**, or run the
   migration's reverse; the lock protects the time between sessions.
 - **drand quicknet must still exist when the round comes**. If it were shut
-  down for good, the sealed key could not be opened (the data would be lost).
-  Softening it without defeating the lock: keep `migrate-out` as the habit
-  before any long period; watch drand's announcements.
+  down for good, the sealed key could not be opened and, without a written-down
+  recovery key, the data would be lost.
 - While a migration runs, `/proc/<pid>/fd` of the service shows the file being
   copied (root only).
 - The host's `/proc/mounts` lists the real mountpoints while open (that is

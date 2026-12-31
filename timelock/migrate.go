@@ -44,6 +44,7 @@ type Progress struct {
 	SkippedYoung int64     `json:"skipped_young"`
 	SkippedOther int64     `json:"skipped_other"`
 	Failed       int64     `json:"failed"`
+	Conflicts    int64     `json:"conflicts"` // same name, different content at the destination: left alone
 	Updated      time.Time `json:"updated"`
 }
 
@@ -145,6 +146,7 @@ func (e *Engine) startMigrationLocked(dir string) {
 	entries := append([]Entry(nil), e.cfg.Entries...)
 	minAge := time.Duration(e.cfg.SkipYoungerMinutes) * time.Minute
 	minFree := e.cfg.MinFreeBytes
+	ioPriority := e.cfg.IOPriority
 	var gocryptfsPgids []int
 	for _, mt := range e.mounts {
 		if mt.cmd != nil && mt.cmd.Process != nil {
@@ -157,9 +159,13 @@ func (e *Engine) startMigrationLocked(dir string) {
 		// gocryptfs's process groups are lowered too while it runs.
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
-		_ = ioprioSet(ioprioWhoProcess, 0, ioprioIdle())
+		prio := ioprioIdle()
+		if ioPriority == "best-effort" {
+			prio = ioprioBestEffortLow()
+		}
+		_ = ioprioSet(ioprioWhoProcess, 0, prio)
 		for _, pg := range gocryptfsPgids {
-			_ = ioprioSet(ioprioWhoPgrp, pg, ioprioIdle())
+			_ = ioprioSet(ioprioWhoPgrp, pg, prio)
 		}
 		defer func() {
 			for _, pg := range gocryptfsPgids {
@@ -167,7 +173,7 @@ func (e *Engine) startMigrationLocked(dir string) {
 			}
 		}()
 		e.events.Add("migration_started", dir)
-		mv := &mover{m: m, minAge: minAge, minFree: minFree, stateDir: e.dir}
+		mv := &mover{m: m, minAge: minAge, minFree: minFree, stateDir: e.dir, step: e.stepHook}
 		// totals first
 		for _, en := range entries {
 			src, _ := pair(en, dir)
@@ -195,7 +201,7 @@ func (e *Engine) startMigrationLocked(dir string) {
 			}
 		}
 		pr := m.progress()
-		finished := reason == "" && pr.SkippedOpen == 0 && pr.SkippedYoung == 0 && pr.Failed == 0 && pr.SkippedOther == 0
+		finished := reason == "" && pr.SkippedOpen == 0 && pr.SkippedYoung == 0 && pr.Failed == 0 && pr.SkippedOther == 0 && pr.Conflicts == 0
 		m.update(func(p *Progress) {
 			p.Running = false
 			p.Finished = finished
@@ -208,8 +214,8 @@ func (e *Engine) startMigrationLocked(dir string) {
 			}
 			_ = saveState(e.dir, st)
 		}
-		e.events.Add("migration_ended", fmt.Sprintf("%s files=%d bytes=%d skipped=%d failed=%d %s",
-			dir, pr.FilesDone, pr.BytesDone, pr.SkippedOpen+pr.SkippedYoung+pr.SkippedOther, pr.Failed, reason))
+		e.events.Add("migration_ended", fmt.Sprintf("%s files=%d bytes=%d skipped=%d conflicts=%d failed=%d %s",
+			dir, pr.FilesDone, pr.BytesDone, pr.SkippedOpen+pr.SkippedYoung+pr.SkippedOther, pr.Conflicts, pr.Failed, reason))
 	}()
 }
 
@@ -221,6 +227,7 @@ func pair(en Entry, dir string) (string, string) {
 }
 
 type mover struct {
+	step     func(string) // test mode: named points of a move (see file())
 	m        *migration
 	minAge   time.Duration
 	minFree  int64
@@ -312,32 +319,57 @@ func (mv *mover) file(src, dst string, info os.FileInfo) string {
 		mv.m.update(func(p *Progress) { p.SkippedOpen++ })
 		return ""
 	}
-	var sfs unix.Statfs_t
-	if err := unix.Statfs(mv.stateDir, &sfs); err == nil {
-		free := int64(sfs.Bavail) * int64(sfs.Bsize)
-		if free-info.Size() < mv.minFree {
-			return "low_free_space"
+	var srcSum [32]byte
+	if d, err := os.Lstat(dst); err == nil {
+		// The destination already has this name. Copies are only ever renamed into
+		// place complete, so this is a finished copy from an interrupted run (same
+		// content: only the source is left to remove) or a different file: never
+		// overwritten, counted as a conflict and left for a person to sort out.
+		if !d.Mode().IsRegular() || d.Size() != info.Size() {
+			mv.m.update(func(p *Progress) { p.Conflicts++ })
+			return ""
 		}
-	}
-	srcSum, err := sha256File(src)
-	if err != nil {
-		mv.m.update(func(p *Progress) { p.Failed++ })
-		return ""
-	}
-	// A copy from an earlier run that is already complete is kept.
-	if dstSum, err := sha256File(dst); err != nil || dstSum != srcSum {
-		if err := copyDurable(src, dst, info); err != nil {
+		var err1, err2 error
+		srcSum, err1 = sha256File(src)
+		dropCache(dst)
+		dstSum, err2 := sha256File(dst)
+		if err1 != nil || err2 != nil {
+			mv.m.update(func(p *Progress) { p.Failed++ })
+			return ""
+		}
+		if dstSum != srcSum {
+			mv.m.update(func(p *Progress) { p.Conflicts++ })
+			return ""
+		}
+	} else {
+		var sfs unix.Statfs_t
+		if err := unix.Statfs(mv.stateDir, &sfs); err == nil {
+			free := int64(sfs.Bavail) * int64(sfs.Bsize)
+			if free-info.Size() < mv.minFree {
+				return "low_free_space"
+			}
+		}
+		// One read of the source: hashed while it is copied.
+		sum, err := copyDurable(src, dst, info, mv.hook)
+		if errors.Is(err, os.ErrExist) {
+			mv.m.update(func(p *Progress) { p.Conflicts++ })
+			return ""
+		}
+		if err != nil {
+			mv.m.update(func(p *Progress) { p.Failed++ })
+			return ""
+		}
+		srcSum = sum
+		// One read of the copy, from the disk (through the mount when moving in).
+		mv.hook("m-readback")
+		dropCache(dst)
+		got, err := sha256File(dst)
+		if err != nil || got != srcSum {
 			mv.m.update(func(p *Progress) { p.Failed++ })
 			return ""
 		}
 	}
 	dropCache(src)
-	dropCache(dst)
-	got, err := sha256File(dst)
-	if err != nil || got != srcSum {
-		mv.m.update(func(p *Progress) { p.Failed++ })
-		return ""
-	}
 	// The source must be exactly what was copied and still not open.
 	now, err := os.Lstat(src)
 	if err != nil || now.Size() != info.Size() || !now.ModTime().Equal(info.ModTime()) ||
@@ -345,25 +377,40 @@ func (mv *mover) file(src, dst string, info os.FileInfo) string {
 		mv.m.update(func(p *Progress) { p.SkippedOpen++ })
 		return ""
 	}
+	mv.hook("m-before-unlink")
 	if err := os.Remove(src); err != nil {
 		mv.m.update(func(p *Progress) { p.Failed++ })
 		return ""
 	}
 	_ = fsyncDir(filepath.Dir(src))
+	mv.hook("m-after-unlink")
 	mv.m.update(func(p *Progress) { p.FilesDone++; p.BytesDone += info.Size() })
 	return ""
 }
 
-func copyDurable(src, dst string, info os.FileInfo) error {
+// copyDurable copies src to a hidden partial file next to dst while hashing what
+// it read, fsyncs it, sets owner, mode and times, and moves it to dst without
+// ever replacing an existing file (os.ErrExist then). Returns the source's SHA-256.
+func (mv *mover) hook(name string) {
+	if mv.step != nil {
+		mv.step(name)
+	}
+}
+
+func copyDurable(src, dst string, info os.FileInfo, hook func(string)) ([32]byte, error) {
+	if hook == nil {
+		hook = func(string) {}
+	}
+	var sum [32]byte
 	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return sum, err
 	}
 	defer in.Close()
 	tmp := filepath.Join(filepath.Dir(dst), partialPrefix+newID())
 	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return err
+		return sum, err
 	}
 	ok := false
 	defer func() {
@@ -372,29 +419,61 @@ func copyDurable(src, dst string, info os.FileInfo) error {
 			_ = os.Remove(tmp)
 		}
 	}()
-	if _, err := io.Copy(out, in); err != nil {
-		return err
+	h := sha256.New()
+	tee := io.TeeReader(in, h)
+	buf := make([]byte, 1<<20)
+	if _, err := io.CopyBuffer(out, io.LimitReader(tee, 1<<20), buf); err != nil {
+		return sum, err
 	}
+	hook("m-copy") // the first MiB is written, the rest not yet
+	if _, err := io.CopyBuffer(out, tee, buf); err != nil {
+		return sum, err
+	}
+	copy(sum[:], h.Sum(nil))
 	if err := out.Sync(); err != nil {
-		return err
+		return sum, err
 	}
+	hook("m-fsynced")
 	st := info.Sys().(*syscall.Stat_t)
 	if err := out.Chown(int(st.Uid), int(st.Gid)); err != nil {
-		return err
+		return sum, err
 	}
 	if err := out.Chmod(info.Mode().Perm() | (info.Mode() & (os.ModeSetuid | os.ModeSetgid | os.ModeSticky))); err != nil {
-		return err
+		return sum, err
 	}
 	if err := out.Close(); err != nil {
-		return err
+		return sum, err
 	}
 	ok = true
 	setTimes(tmp, info)
-	if err := os.Rename(tmp, dst); err != nil {
+	if err := renameNoReplace(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
+		return sum, err
+	}
+	hook("m-renamed")
+	return sum, fsyncDir(filepath.Dir(dst))
+}
+
+// renameNoReplace moves tmp to dst only if dst does not exist (os.ErrExist otherwise).
+func renameNoReplace(tmp, dst string) error {
+	err := unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, unix.EEXIST) {
+		return os.ErrExist
+	}
+	if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOSYS) {
 		return err
 	}
-	return fsyncDir(filepath.Dir(dst))
+	// No RENAME_NOREPLACE on this filesystem: a hard link also refuses an existing name.
+	if err := os.Link(tmp, dst); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return os.ErrExist
+		}
+		return err
+	}
+	return os.Remove(tmp)
 }
 
 func mkdirLike(path string, info os.FileInfo) error {
@@ -485,8 +564,9 @@ const (
 	ioprioClassShift = 13
 )
 
-func ioprioIdle() int       { return 3 << ioprioClassShift }
-func ioprioBestEffort() int { return 2<<ioprioClassShift | 4 }
+func ioprioIdle() int          { return 3 << ioprioClassShift }
+func ioprioBestEffortLow() int { return 2<<ioprioClassShift | 7 }
+func ioprioBestEffort() int    { return 2<<ioprioClassShift | 4 }
 
 func ioprioSet(which, who, prio int) error {
 	_, _, e := unix.Syscall(unix.SYS_IOPRIO_SET, uintptr(which), uintptr(who), uintptr(prio))
