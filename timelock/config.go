@@ -115,11 +115,11 @@ func human(sec int64) string {
 	d := time.Duration(sec) * time.Second
 	switch {
 	case sec%86400 == 0:
-		return fmt.Sprintf("%d days", sec/86400)
+		return plural(sec/86400, "day")
 	case sec%3600 == 0:
-		return fmt.Sprintf("%d hours", sec/3600)
+		return plural(sec/3600, "hour")
 	case sec%60 == 0:
-		return fmt.Sprintf("%d minutes", sec/60)
+		return plural(sec/60, "minute")
 	}
 	return d.String()
 }
@@ -204,4 +204,11 @@ func (l *EventLog) Last(n int) []Event {
 		out = []Event{}
 	}
 	return out
+}
+
+func plural(n int64, unit string) string {
+	if n == 1 {
+		return "1 " + unit
+	}
+	return fmt.Sprintf("%d %ss", n, unit)
 }

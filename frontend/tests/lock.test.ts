@@ -28,3 +28,7 @@ test('settings in the form units', () => {
   assert.deepEqual(settingsForm({ period_s: 604800, session_s: 900 }, false), { period: 7, periodUnit: 'days', session: 15, sessionUnit: 'minutes' })
   assert.deepEqual(settingsForm({ period_s: 180, session_s: 60 }, true), { period: 3, periodUnit: 'minutes', session: 1, sessionUnit: 'minutes' })
 })
+
+test('move results read as counts', () => {
+  assert.equal(describeEvent({ t: '', kind: 'migration_ended', detail: 'in files=4 bytes=11653078 skipped=0 conflicts=0 failed=0 ' }), 'Move in ended: 4 files, 11.7 MB, 0 skipped, 0 conflicts, 0 failed')
+})
