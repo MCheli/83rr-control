@@ -20,7 +20,7 @@ test('durations', () => {
 test('events read as plain words, never more than the service sent', () => {
   assert.equal(describeEvent({ t: '', kind: 'locked', detail: 'timer' }), 'Locked (session time up)')
   assert.equal(describeEvent({ t: '', kind: 'start_refused', detail: 'too_early' }), 'Start refused (too early)')
-  assert.match(describeEvent({ t: '', kind: 'sealed', detail: 'until 2027-01-06T21:00:00Z' }), /Jan 6, 4:00:00 PM/)
+  assert.match(describeEvent({ t: '', kind: 'sealed', detail: 'until 2027-01-06T21:00:00Z' }), /^Next lock sealed, until .*Jan 6, 4:00:00 PM/)
 })
 
 test('settings in the form units', () => {

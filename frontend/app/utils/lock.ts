@@ -198,7 +198,7 @@ export function describeEvent(e: LockEvent, newer?: LockEvent): string {
   if (e.kind === 'migration_folder_done' || e.kind === 'folder_switched') return `${EVENTS[e.kind]} (folder ${e.detail})`
   if (e.kind === 'locked') return `Locked (${REASONS[e.detail || ''] || e.detail || 'locked'})`
   if (e.kind === 'boot') return `Service started: ${REASONS[e.detail || ''] || e.detail || ''}`
-  if (e.kind === 'sealed') return `Next lock sealed, ${(e.detail || '').replace(/^until /, 'until ').replace(/(\d{4}-\d\d-\d\dT[\d:]+Z)/, (m) => fmtET(m))}`
+  if (e.kind === 'sealed') return `Next lock sealed, ${(e.detail || '').replace(/(\d{4}-\d\d-\d\dT[\d:]+Z)/, (m) => fmtET(m))}`
   if (e.kind === 'migration_ended') {
     const m = /^(in|out) files=(\d+) bytes=(\d+) skipped=(\d+) conflicts=(\d+) failed=(\d+)/.exec(e.detail || '')
     if (m) return `Move ${m[1] === 'in' ? 'in' : 'out'} ended: ${m[2]} files, ${fmtBytes(+m[3])}, ${m[4]} skipped, ${m[5]} conflicts, ${m[6]} failed`
