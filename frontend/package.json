@@ -27,8 +27,13 @@
   },
   "pnpm": {
     "overrides": {
-      "@mapbox/node-pre-gyp>tar": "^8.1.7",
-      "readdir-glob>minimatch": "^11.0.8"
+      "@mapbox/node-pre-gyp>tar": "^8.2.2",
+      "readdir-glob>minimatch": "^11.0.25",
+      "glob@>=9.2.0 <15.0.14": "^15.0.14",
+      "minimatch@>=11.0.0 <11.0.25": "^11.0.25",
+      "@isaacs/nonrecursive-glob-match@<1.1.11": "^1.1.11",
+      "node-forge@<1.5.0": "^1.5.0",
+      "tar@>=8.0.0 <8.2.2": "^8.2.2"
     },
     "onlyBuiltDependencies": [
       "esbuild"
